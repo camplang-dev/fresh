@@ -1,0 +1,485 @@
+namespace Camp;
+
+/// The package archive (`design/PACKAGE_CONTRACT_DESIGN.md`, D3): a deterministic zip.
+/// @remarks Every entry is stored (method 0), has the fixed time stamp 1980-01-01 00:00, no extra field and no comment, and
+/// the entries are in ascending byte order. The same entries therefore
+/// always give the same bytes, whatever the machine, and the reader accepts only that form: an archive written by another
+/// tool, or one that was edited, is refused rather than interpreted.
+
+/// The largest package file, in bytes.
+internal inline uint PACKAGE_FILE_MAX_BYTES = 512 * 1024 * 1024;
+
+/// The most entries one archive may hold.
+public inline uint PACKAGE_ARCHIVE_MAX_ENTRIES = 4096;
+
+/// The longest entry path.
+internal inline uint PACKAGE_ARCHIVE_MAX_PATH = 255;
+
+/// The fixed MS-DOS date of every entry, 1980-01-01.
+internal inline uint PACKAGE_ARCHIVE_DOS_DATE = 33;
+
+/// One file to pack: its path inside the archive and its bytes.
+public struct PackageArchiveSource
+{
+	const char[] name;
+	const byte[] data;
+}
+
+/// Why an archive was refused.
+internal enum PackageArchiveStatus
+{
+	OK,
+	/// The bytes are not a zip of the form the writer produces, or they end early.
+	MALFORMED,
+	/// A feature the format does not use: compression, encryption, an extra field, a comment, several disks.
+	UNSUPPORTED,
+	/// An entry path that is empty, absolute, drive-qualified, uses `\`, `.` or `..`, or holds a character outside printable ASCII.
+	BAD_PATH,
+	/// The entries are not strictly ascending, or a path is repeated.
+	UNORDERED,
+	/// An entry's bytes do not match its checksum.
+	CRC_MISMATCH,
+	/// More entries than [PACKAGE_ARCHIVE_MAX_ENTRIES].
+	TOO_MANY_ENTRIES,
+}
+
+/// An archive that [readPackageArchive] has checked.
+internal struct PackageArchiveView
+{
+	uint entryCount;
+	nuint directoryOffset;
+}
+
+/// One entry of a checked archive; both slices point into the archive's bytes.
+internal struct PackageArchiveEntry
+{
+	const byte[] name;
+	const byte[] data;
+}
+
+/// The CRC-32 of [data], the checksum zip records.
+internal uint packageCrc32(const byte[] data)
+{
+	uint crc = uint.MAX;
+	for (nuint index = 0; index < data.length; index++)
+	{
+		crc ^= (uint)data[index];
+		for (uint bit = 0; bit < 8; bit++)
+			crc = (crc & 1) != 0 ? (crc >> 1) ^ 0xEDB88320u : crc >> 1;
+	}
+	return ~crc;
+}
+
+/// Rejects file names Windows would interpret as devices even inside an ordinary directory.
+bool isPackageArchiveDevice(const char[] stem)
+{
+	fixed char[4] upper = default;
+	if (stem.length != 3 && stem.length != 4)
+		return false;
+	for (nuint index = 0; index < stem.length; index++)
+	{
+		char letter = stem[index];
+		upper[index] = letter >= 'a' && letter <= 'z' ? (char)(letter - ('a' - 'A')) : letter;
+	}
+	if (stem.length == 3)
+		return packageTextEquals(upper[..3], "CON") || packageTextEquals(upper[..3], "PRN")
+			|| packageTextEquals(upper[..3], "AUX") || packageTextEquals(upper[..3], "NUL");
+	return upper[3] >= '0' && upper[3] <= '9'
+		&& (packageTextEquals(upper[..3], "COM") || packageTextEquals(upper[..3], "LPT"));
+}
+
+/// Reports whether [path] may name an archive entry: relative, `/`-separated, no empty, `.` or `..` segment, and printable ASCII
+/// without `\` or `:`.
+internal bool isPackageArchivePath(const char[] path)
+{
+	if (path.length == 0 || path.length > PACKAGE_ARCHIVE_MAX_PATH)
+		return false;
+	nuint segmentStart = 0;
+	for (nuint index = 0; index <= path.length; index++)
+	{
+		if (index == path.length || path[index] == '/')
+		{
+			nuint segmentLength = index - segmentStart;
+			if (segmentLength == 0 || path[index - 1] == '.' || path[index - 1] == ' ')
+				return false;
+			nuint stemEnd = segmentStart;
+			while (stemEnd < index && path[stemEnd] != '.') stemEnd++;
+			const char[] stem = path[segmentStart..stemEnd];
+			if (isPackageArchiveDevice(stem))
+				return false;
+			segmentStart = index + 1;
+			continue;
+		}
+		char letter = path[index];
+		if (letter < ' ' || letter > '~' || letter == '\\' || letter == ':' || letter == '*' || letter == '?'
+			|| letter == '<' || letter == '>' || letter == '|' || letter == (char)34)
+			return false;
+	}
+	return true;
+}
+
+/// Compares two paths byte by byte: negative when [left] sorts first.
+internal int comparePackageArchivePaths(const byte[] left, const byte[] right)
+{
+	nuint shared = left.length < right.length ? left.length : right.length;
+	for (nuint index = 0; index < shared; index++)
+		if (left[index] != right[index])
+			return left[index] < right[index] ? -1 : 1;
+	if (left.length == right.length)
+		return 0;
+	return left.length < right.length ? -1 : 1;
+}
+
+internal uint readPackageArchiveU16(const byte[] bytes, nuint offset) =>
+	(uint)bytes[offset] | ((uint)bytes[offset + 1] << 8);
+
+internal uint readPackageArchiveU32(const byte[] bytes, nuint offset) =>
+	readPackageArchiveU16(bytes, offset) | (readPackageArchiveU16(bytes, offset + 2) << 16);
+
+internal void writePackageArchiveU16(byte[] bytes, nuint offset, uint value)
+{
+	bytes[offset] = (byte)(value & 255);
+	bytes[offset + 1] = (byte)((value >> 8) & 255);
+}
+
+internal void writePackageArchiveU32(byte[] bytes, nuint offset, uint value)
+{
+	writePackageArchiveU16(bytes, offset, value & 65535);
+	writePackageArchiveU16(bytes, offset + 2, value >> 16);
+}
+
+int comparePackageSourcePaths(const char[] left, const char[] right)
+{
+	nuint shared = left.length < right.length ? left.length : right.length;
+	for (nuint index = 0; index < shared; index++)
+		if (left[index] != right[index])
+			return left[index] < right[index] ? -1 : 1;
+	return left.length < right.length ? -1 : left.length == right.length ? 0 : 1;
+}
+
+/// Packs files into a deterministic ZIP, sorting [sources] by path in place.
+/// Returns an empty array when a path is invalid or repeated, a limit is exceeded, or memory runs out.
+public escaped byte[] buildPackageArchive(PackageArchiveSource[] sources, within allocator)
+{
+	byte[] none = default;
+	if (sources.length == 0 || sources.length > PACKAGE_ARCHIVE_MAX_ENTRIES)
+		return none;
+	for (nuint index = 1; index < sources.length; index++)
+	{
+		PackageArchiveSource source = sources[index];
+		nuint before = index;
+		while (before != 0 && comparePackageSourcePaths(sources[before - 1].name, source.name) > 0)
+		{
+			sources[before] = sources[before - 1];
+			before--;
+		}
+		sources[before] = source;
+	}
+	nuint total = 22;
+	for (nuint index = 0; index < sources.length; index++)
+	{
+		PackageArchiveSource source = sources[index];
+		if (!isPackageArchivePath(source.name)
+			|| (index > 0 && packageTextEquals(sources[index - 1].name, source.name)))
+			return none;
+		nuint recordBytes = 76 + source.name.length * 2;
+		if (recordBytes > PACKAGE_FILE_MAX_BYTES - total
+			|| source.data.length > PACKAGE_FILE_MAX_BYTES - total - recordBytes)
+			return none;
+		total += recordBytes + source.data.length;
+	}
+	byte[] archive = new byte[total] { ? };
+	if (archive.elements == null)
+		return archive;
+	nuint offset = 0;
+	nuint localOffsets = 0;
+	nuint directoryStart = 0;
+	for (nuint index = 0; index < sources.length; index++)
+		directoryStart += 30 + sources[index].name.length + sources[index].data.length;
+	nuint directory = directoryStart;
+	for (nuint index = 0; index < sources.length; index++)
+	{
+		const char[] name = sources[index].name;
+		const byte[] data = sources[index].data;
+		uint crc = packageCrc32(data);
+		localOffsets = offset;
+		writePackageArchiveU32(archive, offset, 0x04034b50u);
+		writePackageArchiveU16(archive, offset + 4, 20);
+		writePackageArchiveU16(archive, offset + 6, 0);
+		writePackageArchiveU16(archive, offset + 8, 0);
+		writePackageArchiveU16(archive, offset + 10, 0);
+		writePackageArchiveU16(archive, offset + 12, PACKAGE_ARCHIVE_DOS_DATE);
+		writePackageArchiveU32(archive, offset + 14, crc);
+		writePackageArchiveU32(archive, offset + 18, (uint)data.length);
+		writePackageArchiveU32(archive, offset + 22, (uint)data.length);
+		writePackageArchiveU16(archive, offset + 26, (uint)name.length);
+		writePackageArchiveU16(archive, offset + 28, 0);
+		for (nuint letter = 0; letter < name.length; letter++) archive[offset + 30 + letter] = (byte)name[letter];
+		for (nuint byteIndex = 0; byteIndex < data.length; byteIndex++) archive[offset + 30 + name.length + byteIndex] = data[byteIndex];
+		offset += 30 + name.length + data.length;
+
+		writePackageArchiveU32(archive, directory, 0x02014b50u);
+		writePackageArchiveU16(archive, directory + 4, 20);
+		writePackageArchiveU16(archive, directory + 6, 20);
+		writePackageArchiveU16(archive, directory + 8, 0);
+		writePackageArchiveU16(archive, directory + 10, 0);
+		writePackageArchiveU16(archive, directory + 12, 0);
+		writePackageArchiveU16(archive, directory + 14, PACKAGE_ARCHIVE_DOS_DATE);
+		writePackageArchiveU32(archive, directory + 16, crc);
+		writePackageArchiveU32(archive, directory + 20, (uint)data.length);
+		writePackageArchiveU32(archive, directory + 24, (uint)data.length);
+		writePackageArchiveU16(archive, directory + 28, (uint)name.length);
+		writePackageArchiveU16(archive, directory + 30, 0);
+		writePackageArchiveU16(archive, directory + 32, 0);
+		writePackageArchiveU16(archive, directory + 34, 0);
+		writePackageArchiveU16(archive, directory + 36, 0);
+		writePackageArchiveU32(archive, directory + 38, 0);
+		writePackageArchiveU32(archive, directory + 42, (uint)localOffsets);
+		for (nuint letter = 0; letter < name.length; letter++) archive[directory + 46 + letter] = (byte)name[letter];
+		directory += 46 + name.length;
+	}
+	writePackageArchiveU32(archive, directory, 0x06054b50u);
+	writePackageArchiveU16(archive, directory + 4, 0);
+	writePackageArchiveU16(archive, directory + 6, 0);
+	writePackageArchiveU16(archive, directory + 8, (uint)sources.length);
+	writePackageArchiveU16(archive, directory + 10, (uint)sources.length);
+	writePackageArchiveU32(archive, directory + 12, (uint)(directory - directoryStart));
+	writePackageArchiveU32(archive, directory + 16, (uint)directoryStart);
+	writePackageArchiveU16(archive, directory + 20, 0);
+	return archive;
+}
+
+/// Gives the entry at [offset] in the central directory of [archive], after checking that its header and its local
+/// header are exactly what [buildPackageArchive] writes. [next] is where the following central header starts.
+internal PackageArchiveStatus readPackageArchiveHeader(
+	const byte[] archive,
+	nuint offset,
+	nuint directoryEnd,
+	out scoped(archive) PackageArchiveEntry entry,
+	out nuint next,
+	bool checkCrc = true)
+{
+	entry = default;
+	next = offset;
+	if (offset + 46 > directoryEnd)
+		return MALFORMED;
+	if (readPackageArchiveU32(archive, offset) != 0x02014b50u)
+		return MALFORMED;
+	if (readPackageArchiveU16(archive, offset + 4) != 20 || readPackageArchiveU16(archive, offset + 6) != 20)
+		return UNSUPPORTED;
+	if (readPackageArchiveU16(archive, offset + 8) != 0 || readPackageArchiveU16(archive, offset + 10) != 0
+		|| readPackageArchiveU16(archive, offset + 12) != 0 || readPackageArchiveU16(archive, offset + 14) != PACKAGE_ARCHIVE_DOS_DATE)
+		return UNSUPPORTED;
+	uint crc = readPackageArchiveU32(archive, offset + 16);
+	uint compressedSize = readPackageArchiveU32(archive, offset + 20);
+	uint size = readPackageArchiveU32(archive, offset + 24);
+	nuint nameLength = (nuint)readPackageArchiveU16(archive, offset + 28);
+	if (readPackageArchiveU16(archive, offset + 30) != 0 || readPackageArchiveU16(archive, offset + 32) != 0
+		|| readPackageArchiveU16(archive, offset + 34) != 0 || readPackageArchiveU16(archive, offset + 36) != 0
+		|| readPackageArchiveU32(archive, offset + 38) != 0)
+		return UNSUPPORTED;
+	if (compressedSize != size)
+		return MALFORMED;
+	nuint local = (nuint)readPackageArchiveU32(archive, offset + 42);
+	if (offset + 46 + nameLength > directoryEnd)
+		return MALFORMED;
+	if (local > offset || offset - local < 30 + nameLength
+		|| (nuint)size > offset - local - 30 - nameLength)
+		return MALFORMED;
+	if (readPackageArchiveU32(archive, local) != 0x04034b50u
+		|| readPackageArchiveU16(archive, local + 4) != 20 || readPackageArchiveU16(archive, local + 6) != 0
+		|| readPackageArchiveU16(archive, local + 8) != 0 || readPackageArchiveU16(archive, local + 10) != 0
+		|| readPackageArchiveU16(archive, local + 12) != PACKAGE_ARCHIVE_DOS_DATE
+		|| readPackageArchiveU32(archive, local + 14) != crc
+		|| readPackageArchiveU32(archive, local + 18) != size || readPackageArchiveU32(archive, local + 22) != size
+		|| (nuint)readPackageArchiveU16(archive, local + 26) != nameLength || readPackageArchiveU16(archive, local + 28) != 0)
+		return MALFORMED;
+	entry.name = archive[offset + 46..offset + 46 + nameLength];
+	for (nuint index = 0; index < nameLength; index++)
+		if (archive[local + 30 + index] != entry.name[index])
+			return MALFORMED;
+	entry.data = archive[local + 30 + nameLength..local + 30 + nameLength + (nuint)size];
+	next = offset + 46 + nameLength;
+	return !checkCrc || packageCrc32(entry.data) == crc ? OK : CRC_MISMATCH;
+}
+
+/// Checks [archive] completely: its structure, every checksum, every path and the order of the entries.
+/// @remarks Nothing is extracted and nothing is allocated; the entries are read afterwards with [nextPackageArchiveEntry].
+internal PackageArchiveStatus readPackageArchive(const byte[] archive, out PackageArchiveView view)
+{
+	view = default;
+	if (archive.length < 22)
+		return MALFORMED;
+	nuint end = archive.length - 22;
+	if (readPackageArchiveU32(archive, end) != 0x06054b50u)
+		return MALFORMED;
+	if (readPackageArchiveU16(archive, end + 4) != 0 || readPackageArchiveU16(archive, end + 6) != 0
+		|| readPackageArchiveU16(archive, end + 20) != 0)
+		return UNSUPPORTED;
+	uint count = readPackageArchiveU16(archive, end + 8);
+	if (count != readPackageArchiveU16(archive, end + 10) || count == 0)
+		return MALFORMED;
+	if (count > PACKAGE_ARCHIVE_MAX_ENTRIES)
+		return TOO_MANY_ENTRIES;
+	nuint directorySize = (nuint)readPackageArchiveU32(archive, end + 12);
+	nuint directoryStart = (nuint)readPackageArchiveU32(archive, end + 16);
+	if (directoryStart > end || directorySize != end - directoryStart)
+		return MALFORMED;
+	nuint position = directoryStart;
+	PackageArchiveEntry previous = default;
+	for (uint index = 0; index < count; index++)
+	{
+		PackageArchiveEntry entry;
+		nuint next;
+		PackageArchiveStatus status = readPackageArchiveHeader(archive, position, end, out entry, out next);
+		if (status != OK)
+			return status;
+		fixed char[PACKAGE_ARCHIVE_MAX_PATH] pathText = default;
+		if (entry.name.length > pathText.length)
+			return BAD_PATH;
+		for (nuint letter = 0; letter < entry.name.length; letter++) pathText[letter] = (char)entry.name[letter];
+		if (!isPackageArchivePath(pathText[..entry.name.length]))
+			return BAD_PATH;
+		if (index > 0 && comparePackageArchivePaths(previous.name, entry.name) >= 0)
+			return UNORDERED;
+		previous = entry;
+		position = next;
+	}
+	if (position != end)
+		return MALFORMED;
+	view.entryCount = count;
+	view.directoryOffset = directoryStart;
+	return OK;
+}
+
+/// Reads the next entry of a checked archive. The caller starts at the central directory.
+internal bool nextPackageArchiveEntry(
+	const byte[] archive,
+	nuint position,
+	out scoped(archive) PackageArchiveEntry entry,
+	out nuint next)
+{
+	return readPackageArchiveHeader(archive, position, archive.length - 22, out entry, out next, false) == OK;
+}
+
+/// Finds an image by name in a checked archive.
+internal bool findPackageArchiveEntry(
+	const byte[] archive,
+	PackageArchiveView view,
+	const char[] path,
+	out scoped(archive) PackageArchiveEntry entry)
+{
+	entry = default;
+	nuint position = view.directoryOffset;
+	for (uint index = 0; index < view.entryCount; index++)
+	{
+		nuint next;
+		if (!nextPackageArchiveEntry(archive, position, out entry, out next))
+			return false;
+		if (packageUtf8Equals(entry.name, path))
+			return true;
+		position = next;
+	}
+	entry = default;
+	return false;
+}
+
+/// Looks for a named central directory entry, including in a source ZIP the bootstrap compressed.
+/// No entries are read or extracted here. Only fresh's checked, stored ZIP entries are extractable.
+internal bool probePackageZip(const byte[] archive, const char[] imagePath, out bool hasImage)
+{
+	hasImage = false;
+	if (archive.length < 22)
+		return false;
+	nuint end = archive.length - 22;
+	nuint limit = end > 65535 ? end - 65535 : 0;
+	while (readPackageArchiveU32(archive, end) != 0x06054b50u
+		|| readPackageArchiveU16(archive, end + 20) != archive.length - end - 22)
+	{
+		if (end == limit) return false;
+		end--;
+	}
+	if (readPackageArchiveU16(archive, end + 4) != 0 || readPackageArchiveU16(archive, end + 6) != 0)
+		return false;
+	uint count = readPackageArchiveU16(archive, end + 10);
+	nuint position = (nuint)readPackageArchiveU32(archive, end + 16);
+	if (position > end || readPackageArchiveU32(archive, end + 12) != end - position)
+		return false;
+	for (uint index = 0; index < count; index++)
+	{
+		if (end - position < 46 || readPackageArchiveU32(archive, position) != 0x02014b50u)
+			return false;
+		nuint length = (nuint)readPackageArchiveU16(archive, position + 28);
+		nuint record = 46 + length + (nuint)readPackageArchiveU16(archive, position + 30)
+			+ (nuint)readPackageArchiveU16(archive, position + 32);
+		if (record > end - position)
+			return false;
+		if (packageUtf8Equals(archive[position + 46..position + 46 + length], imagePath))
+			hasImage = true;
+		position += record;
+	}
+	return position == end;
+}
+
+/// Finds the package's image in a ZIP or recognizes an older, standalone image.
+internal const char[] findPackagePayload(
+	const byte[] bytes,
+	const char[] name,
+	out PackageArchiveView archive,
+	out scoped(bytes) const byte[] image,
+	within allocator)
+{
+	image = bytes;
+	archive = default;
+	if (!isPackageZip(bytes))
+		return "";
+	image = default;
+	PackageArchiveView checked;
+	PackageArchiveStatus status = readPackageArchive(bytes, out checked);
+	if (status != OK)
+		return "the ZIP is not a readable Camp package archive";
+	PackageArchiveEntry entry;
+	string path = new $"bin/wir/{name}.wir" finally delete;
+	if (name.length != 0)
+	{
+		if (!findPackageArchiveEntry(bytes, checked, path, out entry))
+			return "the ZIP has no built image under bin/wir/";
+	}
+	else
+	{
+		entry = default;
+		nuint position = checked.directoryOffset;
+		for (uint index = 0; index < checked.entryCount; index++)
+		{
+			PackageArchiveEntry candidate;
+			nuint next;
+			if (!nextPackageArchiveEntry(bytes, position, out candidate, out next))
+				return "the ZIP is not a readable Camp package archive";
+			position = next;
+			if (!isPackageZipImage(candidate.name))
+				continue;
+			if (entry.data.elements != null)
+				return "the ZIP contains more than one built image under bin/wir/";
+			entry = candidate;
+		}
+		if (entry.data.elements == null)
+			return "the ZIP has no built image under bin/wir/";
+	}
+	archive = checked;
+	image = entry.data;
+	return "";
+}
+
+internal bool isPackageZip(const byte[] bytes) =>
+	bytes.length >= 4 && (readPackageArchiveU32(bytes, 0) == 0x04034b50u
+		|| readPackageArchiveU32(bytes, 0) == 0x06054b50u);
+
+bool isPackageZipImage(const byte[] path)
+{
+	if (path.length <= 12 || !packageUtf8Equals(path[..8], "bin/wir/")
+		|| !packageUtf8Equals(path[path.length - 4..], ".wir"))
+		return false;
+	for (nuint index = 8; index < path.length - 4; index++)
+		if (path[index] == (byte)'/') return false;
+	return true;
+}

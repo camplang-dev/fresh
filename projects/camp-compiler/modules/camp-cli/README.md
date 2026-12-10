@@ -426,30 +426,30 @@ never overwrites: an existing `NAME` is reported and left alone. The project run
 `campc restore PROJECT.campbuild [--use-source NAME LOCATION]... [--upgrade [NAME]] [--offline] [--dry-run]` is the one command that
 installs packages. It reads the root module's `--use` directives from the build file and source preludes (a conditional `--use{FORMULA}` counts too, so the lock serves
 every configuration), keeps what `packages.ini` already locks unless `--upgrade` names it, and for every other package selects the
-highest unyanked version a directory feed lists, downloads each package file beside its final place as `NAME.wir.partial` and renames it when its file hash, its manifest, its Camp,
-API-schema and WIR-format majors and its content hash verify (a download that does not verify is deleted after the error is
-reported), installs `packages/NAME/VERSION/NAME.wir`, follows the manifest's `use` list, and writes `packages.ini` last. `--offline`
-uses only the project's `packages` folder; `--dry-run` writes nothing, not even a scratch file. The per-source catalog serial and
-every listed file hash are kept in one file, `packages/feeds.ini`, so a rolled-back catalog or a changed listed hash is refused. A
-`cache/pkg` or `cache/feeds` folder of the older layout is not read; restore says so and leaves it to be deleted. `build`, `run` and `test` never restore;
-a missing or mismatched entry names this command. `--use-source NAME LOCATION` takes two arguments on the command line.
+highest unyanked version a directory feed lists. It checks the ZIP hash and verifies the image and package manifest,
+then installs the directory at `packages/NAME/VERSION/` and writes `packages.ini` last. The built image is at
+`bin/wir/NAME.wir` inside that directory. Restore follows the manifest's `use` list. A source-only ZIP needs to be
+published again with fresh so it includes the image. `--offline` uses only the project's installed packages.
+`--dry-run` writes nothing. Build, run and test consume installed packages.
+A missing or mismatched entry names this command. `--use-source NAME LOCATION` takes two arguments on the command line.
 In a build file or `#build` line, omit `LOCATION` to refer to an already configured source. Feed declarations accumulate.
 Relative locations resolve from the file containing them, or from the working directory on the command line.
 `https://` URLs keep their spelling. The CLI currently supports directory feeds (queue Q-12).
 
 ### Package (B10P.3)
 
-`campc package PROJECT.campbuild [-o DIR] [--dry-run]` builds the project into `NAME_VERSION.wir` (default directory `bin` beside the
-project), one file: the portable image with the manifest in its `camp.package` metadata set. The project's `package.ini` beside the
-build file is the authoring manifest: `name`, `version`, optional `identity`, `description`, `license` and `source-url`; an unknown or
-repeated key is refused, so a secret cannot ride along. The package holds no source and no documentation. A package may not use
-`--reference` or `--project-reference` (D3): package the dependency and `--use` it. The project's `--name` must be the package's name.
-The file records no path, time, user or host, so the same inputs give the same bytes on every host. The manifest lists every `--use`
-of the build file. A missing `identity` is minted once and written into `package.ini` (queue Q-13) only after the package has been
-built and checked, so a refused pack leaves the project unchanged; `--dry-run` builds nothing and writes nothing.
-`campc package verify FILE.wir` checks a package file the way restore does. `campc package publish FILE.wir --to DIR` adds the version to a
-directory feed under an exclusive `.publish` lock file, writing the package file, then the version's catalog line and a new serial, each by
-atomic move; a published version is never replaced (`version exists`), and a failed publish leaves no partial package.
+`campc package PROJECT.campbuild [-o DIR] [--dry-run]` builds `NAME_VERSION.zip`, in `bin` beside the project
+by default. The ZIP contains project files and `bin/wir/NAME.wir`, whose `camp.package` metadata keeps the
+manifest and doc comments. The project needs files under `src/` so the bootstrap can install it from the same ZIP.
+Packing excludes generated `bin/`, `cache/`, `pub/`, `packages/` and `packages.ini`. It sorts paths and uses fixed
+timestamps. The authoring `package.ini` records `name`, `version` and optional `identity`, `description`, `license`
+and `source-url`. An unknown or repeated authoring key is refused. Fresh mints a missing identity and records it
+after packing. A package may not reference a project or image outside itself. The project's `--name` must match
+the package name.
+
+`campc package verify FILE.zip` checks the ZIP and image as restore does. `campc package publish FILE.zip --to DIR`
+writes the ZIP and then updates the bootstrap-compatible `versions.ini` under the feed's publish lock. A published
+version is never replaced.
 `campc package yank NAME VERSION --reason TEXT --in DIR` and `unyank NAME VERSION --in DIR` (both take `--dry-run`) mark a version, which blocks only new selection; locks that already
 name it keep working. `https://` feeds are not available yet (queue Q-12).
 The scenario group `camp-scenarios/cli/06-packages` runs these commands end to end (pack, publish, restore, consume, refusals, yank).
@@ -476,7 +476,7 @@ source values report both locations, and repeatable options accumulate.
   declarations and are excluded from executable loading.
 - `--use NAME[@VERSION][:static|:shared|:api]` binds a locked installed package. The CLI
   reads `packages.ini` beside the build file and compares the installed
-  `packages/NAME/VERSION/NAME.wir` package's identity, version and stored image hash, together with its
+  `packages/NAME/VERSION/bin/wir/NAME.wir` package's identity, version and stored image hash, together with its
   Camp/API-schema/WIR contracts. Reading never restores or downloads a package;
   an unavailable or invalid package names `campc restore`. A conditional
   `--use{FORMULA}` is read only when its final configuration selects it.

@@ -73,15 +73,15 @@ internal bool isValidPackageName(const char[] name)
 	return true;
 }
 
-/// Reports whether [identity] is a package identity: 32 lowercase hexadecimal digits.
+/// Reports whether [identity] is nonempty text that fits on one INI line.
 internal bool isValidPackageIdentity(const char[] identity)
 {
-	if (identity.length != 32)
+	if (identity.length == 0)
 		return false;
 	for (nuint index = 0; index < identity.length; index++)
-		if (!((identity[index] >= '0' && identity[index] <= '9') || (identity[index] >= 'a' && identity[index] <= 'f')))
+		if (identity[index] == '\r' || identity[index] == '\n' || identity[index] == '\0')
 			return false;
-	return true;
+	return trimPackageText(identity).length != 0;
 }
 
 /// Reports whether [text] is a SHA-256 in lowercase or uppercase hexadecimal.
@@ -102,10 +102,8 @@ internal bool isPackageHashText(const char[] text)
 internal enum PackageCatalogStatus
 {
 	OK,
-	/// The text is not a catalog: a bad line, a missing required key, an unknown key or section, a bad value.
+	/// The catalog has an invalid section, key or value.
 	MALFORMED,
-	/// The catalog's `format` is not 1.
-	FORMAT_UNSUPPORTED,
 	/// Nothing the catalog lists satisfies the request.
 	NO_MATCH,
 	/// Versions satisfy the request, and every one is yanked.
@@ -119,6 +117,7 @@ internal struct PackageCatalogEntry
 	const char[] sha256;
 	const char[] source;
 	const char[] uses;
+	const char[] compiler;
 	bool yanked;
 	const char[] yankReason;
 }
@@ -128,7 +127,6 @@ internal struct PackageCatalogHeader
 {
 	const char[] name;
 	const char[] identity;
-	uint serial;
 	uint entryCount;
 }
 
@@ -141,145 +139,219 @@ internal nuint nextPackageLine(const char[] text, nuint start, out scoped(text) 
 	return end < text.length ? end + 1 : text.length + 1;
 }
 
-/// Reads every section of [text] and records the header and, when [wanted] is below the entry count, entry [wanted].
-/// @remarks The reader is strict: an unknown key or section, a repeated key or a malformed value is `MALFORMED`, and a
-/// `format` other than 1 is `FORMAT_UNSUPPORTED`. It never reads past the text and allocates nothing.
+/// The first catalog problem, with the section and key as written.
+internal struct PackageCatalogProblem
+{
+	const char[] section;
+	const char[] key;
+	const char[] message;
+}
+
+bool packageCatalogKeyEquals(const char[] left, const char[] right)
+{
+	if (left.length != right.length)
+		return false;
+	for (nuint index = 0; index < left.length; index++)
+	{
+		char a = left[index];
+		char b = right[index];
+		if (a >= 'A' && a <= 'Z') a = (char)(a + ('a' - 'A'));
+		if (b >= 'A' && b <= 'Z') b = (char)(b + ('a' - 'A'));
+		if (a != b)
+			return false;
+	}
+	return true;
+}
+
+/// Reads a bootstrap-format catalog and returns the requested entry without copying its text.
 internal PackageCatalogStatus readPackageCatalog(
 	const char[] text,
 	uint wanted,
 	out scoped(text) PackageCatalogHeader header,
 	out scoped(text) PackageCatalogEntry entry)
 {
+	PackageCatalogProblem ignored;
+	return readPackageCatalogDetail(text, wanted, out header, out entry, out ignored);
+}
+
+/// Reads the catalog and returns the first problem, if any.
+internal PackageCatalogStatus readPackageCatalogDetail(
+	const char[] text,
+	uint wanted,
+	out scoped(text) PackageCatalogHeader header,
+	out scoped(text) PackageCatalogEntry entry,
+	out scoped(text) PackageCatalogProblem problem)
+{
 	header = default;
 	entry = default;
+	problem = default;
 	bool sawHeader = false;
-	bool sawFormat = false;
 	bool inHeader = false;
-	bool inEntry = false;
-	bool haveSerial = false;
-	bool haveSource = false;
-	bool haveHash = false;
+	const char[] section = "";
 	PackageCatalogEntry current = default;
-	PackageVersionNumber currentVersion = default;
 	nuint position = 0;
+	nuint sectionBody = 0;
 	while (position <= text.length)
 	{
+		nuint lineStart = position;
 		const char[] line;
 		position = nextPackageLine(text, position, out line);
 		if (line.length == 0 || line[0] == '#' || line[0] == ';')
 			continue;
 		if (line[0] == '[')
 		{
-			if (inEntry && (!haveSource || !haveHash))
-				return MALFORMED;
-			if (inEntry && header.entryCount - 1 == wanted)
-				entry = current;
+			if (current.version.length != 0)
+			{
+				if (current.sha256.length == 0 || current.source.length == 0)
+				{
+					problem = { section, current.sha256.length == 0 ? "sha256" : "src", "missing required key" };
+					return MALFORMED;
+				}
+				if (header.entryCount - 1 == wanted) entry = current;
+			}
 			if (line.length < 3 || line[line.length - 1] != ']')
+			{
+				problem = { "", "", "invalid section header" };
 				return MALFORMED;
-			const char[] section = line[1..line.length - 1];
-			if (packageTextEquals(section, "package"))
+			}
+			section = trimPackageText(line[1..line.length - 1]);
+			inHeader = packageCatalogKeyEquals(section, "package");
+			if (inHeader)
 			{
 				if (sawHeader)
+				{
+					problem = { section, "", "duplicate section" };
 					return MALFORMED;
+				}
 				sawHeader = true;
-				inHeader = true;
-				inEntry = false;
+				current = default;
 			}
 			else
 			{
-				if (!sawHeader || !sawFormat || !haveSerial || header.name.length == 0 || header.identity.length == 0)
+				PackageVersionNumber version;
+				if (!parsePackageVersion(section, out version))
+				{
+					problem = { section, "", "expected a version with three numeric components" };
 					return MALFORMED;
-				if (!parsePackageVersion(section, out currentVersion))
-					return MALFORMED;
-				inHeader = false;
-				inEntry = true;
-				haveSource = false;
-				haveHash = false;
+				}
+				// Check section duplication on validation, not on indexed reads of an already validated catalog.
+				if (wanted == uint.MAX)
+				{
+					for (nuint earlier = 0; earlier < lineStart;)
+					{
+						const char[] previous;
+						earlier = nextPackageLine(text, earlier, out previous);
+						if (previous.length >= 3 && previous[0] == '[' && previous[previous.length - 1] == ']'
+							&& packageTextEquals(trimPackageText(previous[1..previous.length - 1]), section))
+						{
+							problem = { section, "", "duplicate section" };
+							return MALFORMED;
+						}
+					}
+				}
 				current = default;
 				current.version = section;
 				header.entryCount++;
 			}
+			sectionBody = position;
 			continue;
 		}
 		nuint separator = 0;
 		while (separator < line.length && line[separator] != '=') separator++;
-		if (separator == 0 || separator == line.length)
+		if (section.length == 0 || separator == 0 || separator == line.length)
+		{
+			problem = { section, "", section.length == 0 ? "key/value pair appears before any section" : "expected key=value" };
 			return MALFORMED;
+		}
 		const char[] key = trimPackageText(line[..separator]);
 		const char[] value = trimPackageText(line[separator + 1..]);
+		if (wanted == uint.MAX)
+		{
+			for (nuint earlier = sectionBody; earlier < lineStart;)
+			{
+				const char[] previous;
+				earlier = nextPackageLine(text, earlier, out previous);
+				if (previous.length == 0 || previous[0] == '#' || previous[0] == ';')
+					continue;
+				nuint equals = 0;
+				while (equals < previous.length && previous[equals] != '=') equals++;
+				if (packageCatalogKeyEquals(trimPackageText(previous[..equals]), key))
+				{
+					problem = { section, key, "duplicate key" };
+					return MALFORMED;
+				}
+			}
+		}
 		if (inHeader)
 		{
-			if (packageTextEquals(key, "format"))
-			{
-				if (sawFormat)
-					return MALFORMED;
-				sawFormat = true;
-				if (!packageTextEquals(value, "1"))
-					return FORMAT_UNSUPPORTED;
-			}
-			else if (packageTextEquals(key, "name"))
-			{
-				if (header.name.length != 0 || !isValidPackageName(value))
-					return MALFORMED;
+			if (packageCatalogKeyEquals(key, "name"))
 				header.name = value;
-			}
-			else if (packageTextEquals(key, "identity"))
-			{
-				if (header.identity.length != 0 || !isValidPackageIdentity(value))
-					return MALFORMED;
+			else if (packageCatalogKeyEquals(key, "identity"))
 				header.identity = value;
-			}
-			else if (packageTextEquals(key, "serial"))
-			{
-				if (haveSerial || !readPackageVersionPart(value, out header.serial))
-					return MALFORMED;
-				haveSerial = true;
-			}
-			else
-				return MALFORMED;
 		}
-		else if (inEntry)
+		else if (packageCatalogKeyEquals(key, "sha256"))
 		{
-			if (packageTextEquals(key, "sha256"))
+			if (value.length != 0 && !isPackageHashText(value))
 			{
-				if (haveHash || !isPackageHashText(value))
-					return MALFORMED;
-				haveHash = true;
-				current.sha256 = value;
-			}
-			else if (packageTextEquals(key, "src"))
-			{
-				if (haveSource || value.length == 0)
-					return MALFORMED;
-				haveSource = true;
-				current.source = value;
-			}
-			else if (packageTextEquals(key, "use"))
-			{
-				if (current.uses.length != 0)
-					return MALFORMED;
-				current.uses = value;
-			}
-			else if (packageTextEquals(key, "yanked"))
-			{
-				if (current.yanked)
-					return MALFORMED;
-				current.yankReason = value;
-				current.yanked = value.length != 0;
-			}
-			else
+				problem = { section, key, "expected 64 hexadecimal digits for" };
 				return MALFORMED;
+			}
+			current.sha256 = value;
 		}
-		else
-			return MALFORMED;
+		else if (packageCatalogKeyEquals(key, "src"))
+			current.source = value;
+		else if (packageCatalogKeyEquals(key, "use"))
+			current.uses = value;
+		else if (packageCatalogKeyEquals(key, "compiler"))
+			current.compiler = value;
+		else if (packageCatalogKeyEquals(key, "yanked"))
+		{
+			current.yankReason = value;
+			current.yanked = value.length != 0;
+		}
 	}
-	if (inEntry && (!haveSource || !haveHash))
+	if (current.version.length != 0)
+	{
+		if (current.sha256.length == 0 || current.source.length == 0)
+		{
+			problem = { section, current.sha256.length == 0 ? "sha256" : "src", "missing required key" };
+			return MALFORMED;
+		}
+		if (header.entryCount - 1 == wanted) entry = current;
+	}
+	if (!sawHeader)
+	{
+		problem = { "", "", "missing [package] section" };
 		return MALFORMED;
-	if (inEntry && header.entryCount - 1 == wanted)
-		entry = current;
-	if (!sawHeader || !sawFormat || !haveSerial || header.name.length == 0 || header.identity.length == 0)
+	}
+	if (header.name.length == 0 || header.identity.length == 0)
+	{
+		problem = { "package", header.name.length == 0 ? "name" : "identity", "missing required key" };
 		return MALFORMED;
+	}
 	return OK;
+}
+
+/// Writes a problem after the command prefix.
+internal void writePackageCatalogProblem(CharWriter error, const char[] path, PackageCatalogProblem problem)
+{
+	error.write(path);
+	error.write(": ");
+	if (problem.section.length != 0)
+	{
+		error.write("section [");
+		error.write(problem.section);
+		error.write("]: ");
+	}
+	error.write(problem.message);
+	if (problem.key.length != 0)
+	{
+		error.write(" '");
+		error.write(problem.key);
+		error.write("'");
+	}
+	error.write(".");
+	error.newLine();
 }
 
 /// Chooses the version a request selects from a catalog.
@@ -308,15 +380,6 @@ internal PackageCatalogStatus selectPackageCatalogVersion(
 		status = readPackageCatalog(text, index, out unused, out entry);
 		if (status != OK)
 			return status;
-		for (uint earlier = 0; earlier < index; earlier++)
-		{
-			PackageCatalogHeader unusedHeader;
-			PackageCatalogEntry other;
-			if (readPackageCatalog(text, earlier, out unusedHeader, out other) != OK)
-				return MALFORMED;
-			if (packageTextEquals(other.version, entry.version))
-				return MALFORMED;
-		}
 		if (!packageVersionMatches(request, entry.version))
 			continue;
 		if (entry.yanked && !allowYanked)

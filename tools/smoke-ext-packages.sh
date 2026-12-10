@@ -30,7 +30,7 @@ for name in ext-ansiterm ext-argparser ext-json; do
 	grep -q '^identity=' "$project/package.ini" || { echo "smoke-ext-packages: $name/package.ini has no identity; run campc package once and commit it" >&2; exit 1; }
 	echo "smoke-ext-packages: $name"
 	env -u CAMP_HOME "$campc" package "$project/package.campbuild" -o "$work/out-$name" < /dev/null
-	package="$(ls "$work/out-$name"/*.wir)"
+	package="$(ls "$work/out-$name"/*.zip)"
 	env -u CAMP_HOME "$campc" package verify "$package" < /dev/null
 	env -u CAMP_HOME "$campc" package publish "$package" --to "$work/feed" < /dev/null
 	mkdir -p "$work/package-$name" "$work/source-$name"

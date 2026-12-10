@@ -32,8 +32,8 @@ declaration and diagnostic projection before a consumer can query them.
 ## The v1 contract model (B10P.1)
 
 `design/PACKAGE_CONTRACT_DESIGN.md` fixes the package contract. This module holds the part of it that needs no file or
-network: the strict `versions.ini` catalog reader and version selection (highest unyanked match, yanked versions only for
-an exact locked restore), name, identity, version and hash validation, replay and changed-hash detection by catalog serial,
+network: the bootstrap-compatible `versions.ini` catalog reader and version selection (highest unyanked match, yanked versions only for
+an exact locked restore), name, identity, version and hash validation, hash checks against the lock,
 the restore plan (cache, download, offline, withdrawn or changed package files), the independent Camp, API-schema and WIR-format
 contract check, the credential rule (a source's token variable `CAMP_SOURCE_TOKEN_<NAME>`, HTTP 401 and 403 as a missing
 credential, acceptable source locations), the authoring `package.ini` check that refuses any key outside its set, and the
@@ -42,17 +42,12 @@ package command words. Each is a pure function over values the caller already re
 
 ## Package file and restore (B10P.2)
 
-A package is one `.wir` (`design/PACKAGE_CONTRACT_DESIGN.md`, D3): `NAME_VERSION.wir`, whose `camp.package` metadata set
-(`camp-metadata`) holds the manifest, so there is no archive layer and no `package.ini` in the package. `camp_package_manifest.camp`
-reads that manifest from an image (`readPackageManifest`); `camp_package_inspect.camp` is the complete check (`inspectPackageImage`:
-the image reads, its content hash and Camp metadata verify, the manifest is complete, and the Camp language, API-schema and WIR-format
-majors are the compiler's) and `hashPackageFile`, the SHA-256 of a package file. `camp_package_restore.camp` holds the text-only
-helpers (a build file's `--use` lines, a `use=` list, a lock section). `camp_package_restore_engine.camp` is `restorePackages`, the
-public entry the CLI's `restore` command calls: it needs `STD_FILE`, reads directory feeds, and is the only code here that writes
-files into a project. It installs `packages/NAME/VERSION/NAME.wir`, keeps the serial and the listed hashes of every source in one
-file, `packages/feeds.ini`, writes each download as `NAME.wir.partial` beside its final place and renames it when it verifies, and
-deletes a download that does not verify after reporting why. Tests of the engine run against feeds and projects under
-`tmp/camp-packages-restore-*`.
+A package is `NAME_VERSION.zip`, with project files under their original paths and the built image at
+`bin/wir/NAME.wir`. `camp_package_archive.camp` reads and writes the stored ZIP entries in sorted order, with fixed
+timestamps. The image's `camp.package` metadata contains its manifest. `camp_package_inspect.camp` checks the complete
+image and hashes the archive. `camp_package_restore_engine.camp` verifies the archive hash and image, extracts to a
+staging directory, installs it as `packages/NAME/VERSION/`, and writes `packages.ini` after all packages verify.
+Fresh uses the bootstrap's `versions.ini` format and keeps no separate feed state.
 
 Restore, install, upgrade and `package verify` request the full WIR content-hash,
 WIR semantics and Camp metadata checks. Ordinary build, run and test consumption
@@ -63,7 +58,7 @@ remain part of ordinary consumption.
 ### Consumption and its memory bound
 
 Build, run, test and the editor consume packages through the CLI's `--use` (see `camp-cli`), never through this module's engine: they
-read `packages.ini` and the installed `packages/NAME/VERSION/NAME.wir` and write nothing. The bound B10P.2 names is
+read `packages.ini` and the installed `packages/NAME/VERSION/bin/wir/NAME.wir` and write nothing. The bound B10P.2 names is
 structural, and the tests check it: each selected package contributes exactly one read of its portable image (the manifest is in it), the image is kept once (`CampCliReferences.keepImage`, the same image reached again through a `use=` list is skipped by its
 content hash), and nothing of an unselected conditional `--use` or of an uninstalled version is opened.
 A service `--budget` does not bound this: sixteen packages built under 300 KB, so the figure is not part of the contract.
@@ -75,10 +70,10 @@ Tests: `cliUseConsumesManyPackages`, `cliUseFollowsAPackagesOwnDependencies`, `c
 `readPackageAuthoring` reads a project's authoring `package.ini` strictly (only `name`, `identity`, `version`, `description`,
 `license`, `source-url`, each once). `checkPackageProject` refuses a project with no name or version and one whose build file
 references a project or a `.wir` outside itself (D3), and `findPackageBuildUse` lists every `--use` of the build file for the
-manifest's `use` rows. `campc package` (in `camp-cli`) builds the project with that manifest and writes `NAME_VERSION.wir`, so identical
+manifest's `use` rows. `campc package` (in `camp-cli`) builds the project with that manifest and writes `NAME_VERSION.zip`, so identical
 inputs give identical bytes and hash on every host. `mintPackageIdentity` makes the 128-bit identity when the author has none.
 `publishPackageFile`, `yankPackageVersion` and `verifyPackageFile` work on a directory feed under the exclusive
-`<feed>/.publish` lock file: the package file and then the catalog (with a higher serial) are written by atomic move, a published
+`<feed>/<name>/.publish` lock file: the package file and then the catalog are written by atomic move, a published
 version is never replaced, and a failed or interrupted publish leaves no catalog line that names a missing file.
 
 ### Network feeds and the transport

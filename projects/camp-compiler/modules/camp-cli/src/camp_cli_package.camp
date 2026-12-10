@@ -2,16 +2,15 @@ requires (HAS_ATOMIC && STD_FILE);
 
 namespace Camp;
 
-/// `campc package` (`design/PACKAGE_CONTRACT_DESIGN.md`, sections 4 and 6): builds a project into its package `.wir`, verifies one,
-/// and publishes, yanks and unyanks over a directory feed. The package is the one `.wir` the build writes, with the manifest in
-/// its `camp.package` metadata set. Packing is the one place `campc` writes a project's `package.ini`, and only to add the
+/// `campc package` (`design/PACKAGE_CONTRACT_DESIGN.md`, sections 4 and 6): packs project sources and the built image, verifies packages,
+/// and publishes, yanks and unyanks over a directory feed. The image keeps its manifest in the `camp.package` metadata set. Packing is the one place `campc` writes a project's `package.ini`, and only to add the
 /// identity it mints the first time; it never publishes and never touches the lock or the `packages` folder.
 
 /// The most `--use` lines a package may carry.
 internal inline uint CAMP_CLI_PACKAGE_MAX_USES = 64;
 
 internal const char[] campCliPackageUsage() =>
-	"Usage: campc package PROJECT.campbuild [-o DIR] [--dry-run] | verify FILE.wir | publish FILE.wir --to FEED [--dry-run] | yank NAME VERSION --reason TEXT --in FEED [--dry-run] | unyank NAME VERSION --in FEED [--dry-run]";
+	"Usage: campc package PROJECT.campbuild [-o DIR] [--dry-run] | verify FILE.zip | publish FILE.zip --to FEED [--dry-run] | yank NAME VERSION --reason TEXT --in FEED [--dry-run] | unyank NAME VERSION --in FEED [--dry-run]";
 
 internal CampCliResult campCliPackageUsageError(CampCliWriters writers, const char[] problem)
 {
@@ -23,6 +22,147 @@ internal CampCliResult campCliPackageUsageError(CampCliWriters writers, const ch
 	return { 2, INVALID_ARGUMENT };
 }
 
+/// The files of a project, read once: paths inside the archive and their bytes.
+internal escaped class CampCliPackageFiles
+{
+	Allocator* ownerAllocator;
+	fixed string[PACKAGE_ARCHIVE_MAX_ENTRIES - 2] archivePaths;
+	fixed string[PACKAGE_ARCHIVE_MAX_ENTRIES - 2] diskPaths;
+	fixed uint[PACKAGE_ARCHIVE_MAX_ENTRIES - 1] starts;
+	uint count;
+	nuint totalBytes;
+	escaped byte[] store;
+
+	CampCliPackageFiles(within this.allocator)
+	{
+		this.ownerAllocator = this.allocator;
+	}
+
+	~CampCliPackageFiles()
+	{
+		within (this.ownerAllocator)
+		{
+			for (uint index = 0; index < this.count; index++)
+			{
+				delete this.archivePaths[index];
+				delete this.diskPaths[index];
+			}
+			delete this.store;
+		}
+	}
+
+	/// Notes a file to pack; false when there are too many files or bytes.
+	internal bool add(const char[] archivePath, const char[] diskPath)
+	{
+		if (this.count == this.archivePaths.length)
+			return false;
+		IoError sizeError = default;
+		string disk = copyCampCliText(diskPath) finally delete;
+		if (disk == null)
+			return false;
+		ulong size = FileSystem.getSize(disk, catch sizeError);
+		if (sizeError != default || size > (512 * 1024 * 1024) || this.totalBytes + (nuint)size > (512 * 1024 * 1024))
+			return false;
+		within (this.ownerAllocator)
+		{
+			this.archivePaths[this.count] = copyCampCliText(archivePath);
+			this.diskPaths[this.count] = copyCampCliText(diskPath);
+		}
+		if (this.archivePaths[this.count] == null || this.diskPaths[this.count] == null)
+		{
+			within (this.ownerAllocator)
+			{
+				delete this.archivePaths[this.count];
+				delete this.diskPaths[this.count];
+			}
+			return false;
+		}
+		this.starts[this.count] = (uint)this.totalBytes;
+		this.totalBytes += (nuint)size;
+		this.count++;
+		this.starts[this.count] = (uint)this.totalBytes;
+		return true;
+	}
+
+	/// Reads every noted file into one store; false when one cannot be read whole.
+	internal bool load()
+	{
+		if (this.totalBytes == 0)
+			return true;
+		within (this.ownerAllocator)
+		{
+			this.store = new byte[this.totalBytes];
+		}
+		if (this.store.elements == null)
+			return false;
+		for (uint index = 0; index < this.count; index++)
+		{
+			CampCliBinaryReadResult read = readCampCliBinaryFile(this.diskPaths[index]);
+			byte[] bytes = read.bytes finally delete;
+			nuint expected = (nuint)(this.starts[index + 1] - this.starts[index]);
+			if (expected == 0)
+				continue;
+			if (read.status != OK || bytes.length != expected)
+				return false;
+			for (nuint offset = 0; offset < expected; offset++)
+				this.store[this.starts[index] + offset] = bytes[offset];
+		}
+		return true;
+	}
+
+	internal scoped(this) const byte[] dataOf(uint index) => this.store[this.starts[index]..this.starts[index + 1]];
+}
+
+/// Excludes generated output and the authoring manifest, which is added with its final identity.
+bool campCliPackageSkipsRootEntry(const char[] name) =>
+	name.compareTo("bin", true) == 0 || name.compareTo("cache", true) == 0
+		|| name.compareTo("pub", true) == 0 || name.compareTo("packages", true) == 0
+		|| name.compareTo("packages.ini", true) == 0 || name.compareTo("package.ini", true) == 0;
+
+/// Notes the source tree and supporting files that will travel with the built image.
+bool campCliCollectPackageTree(
+	CampCliPackageFiles* files,
+	string directory,
+	const char[] archivePrefix,
+	const char[] output,
+	uint depth,
+	within allocator)
+{
+	if (depth > 16)
+		return false;
+	try
+	{
+		foreach (string entry in FileSystem.iterateDirectory(directory))
+		{
+			const char[] name = entry;
+			if (campCliTextEquals(name, ".") || campCliTextEquals(name, "..")
+				|| (depth == 0 && campCliPackageSkipsRootEntry(name)))
+				continue;
+			string disk = campCliJoinPath(directory, name) finally delete;
+			string archive = archivePrefix.length == 0 ? copyCampCliText(name)
+				: new $"{archivePrefix}/{name}";
+			finally delete archive;
+			if (disk == null || archive == null)
+				return false;
+			if (campCliTextEquals(disk, output))
+				continue;
+			if (FileSystem.isDirectory(disk))
+			{
+				if (!FileSystem.isDirectory(disk, noFollow: true)
+					|| !campCliCollectPackageTree(files, disk, archive, output, depth + 1))
+					return false;
+			}
+			else if (!files.add(archive, disk))
+				return false;
+		}
+	}
+	catch (IoError listError)
+	{
+		return false;
+	}
+	return true;
+}
+
 /// Runs `campc package ...` over [args], the words after `package`.
 internal CampCliResult runCampCliPackage(string[] args, CampCliWriters writers, within allocator)
 {
@@ -32,7 +172,7 @@ internal CampCliResult runCampCliPackage(string[] args, CampCliWriters writers, 
 	if (campCliTextEquals(first, "verify"))
 	{
 		if (args.length != 2)
-			return campCliPackageUsageError(writers, "verify takes one FILE.wir");
+			return campCliPackageUsageError(writers, "verify takes one FILE.zip");
 		if (verifyPackageFile(args[1], writers.output, writers.error))
 			return { 0, OK };
 		return { 1, FAILED };
@@ -93,7 +233,7 @@ internal CampCliResult runCampCliPackageFeed(string[] args, CampCliWriters write
 	if (publish)
 	{
 		if (positionals != 1)
-			return campCliPackageUsageError(writers, "publish takes one FILE.wir");
+			return campCliPackageUsageError(writers, "publish takes one FILE.zip");
 		PackagePublishRequest request = { positionalOne, feed, dryRun };
 		if (publishPackageFile(request, writers.output, writers.error))
 			return { 0, OK };
@@ -116,7 +256,7 @@ internal void writeCampCliPackageProblem(CampCliWriters writers, const char[] pr
 	writers.error.newLine();
 }
 
-/// Packs a project: builds it, then writes `NAME_VERSION.wir` into the output directory by rename.
+/// Packs a project: builds it, then writes `NAME_VERSION.zip` into the output directory by rename.
 internal CampCliResult runCampCliPackageProject(string[] args, CampCliWriters writers, within allocator)
 {
 	const char[] project = default;
@@ -170,7 +310,13 @@ internal CampCliResult runCampCliPackageProject(string[] args, CampCliWriters wr
 		writeCampCliPackageProblem(writers, describePackageAssembleStatus(checked));
 		return { 1, FAILED };
 	}
-	string packageName = new $"{authoring.name}_{authoring.version}.wir" finally delete;
+	string sourceDirectory = campCliJoinPath(directory, "src") finally delete;
+	if (sourceDirectory == null || !FileSystem.isDirectory(sourceDirectory, noFollow: true))
+	{
+		writeCampCliPackageProblem(writers, "the project needs a src/ directory so the bootstrap can install it");
+		return { 1, FAILED };
+	}
+	string packageName = new $"{authoring.name}_{authoring.version}.zip" finally delete;
 	string packageDirectory = outputDirectory.length == 0 ? campCliJoinPath(directory, "bin") : copyCampCliText(outputDirectory);
 	string packagePath = packageName == null || packageDirectory == null ? null : campCliJoinPath(packageDirectory, packageName);
 	delete packageDirectory;
@@ -207,7 +353,7 @@ internal bool campCliPackageModuleName(const byte[] image, char[] name, out nuin
 	return artifact.copyModuleName(name, out length) == OK;
 }
 
-/// Builds the project into the package `.wir` at [packagePath]; the project's `package.ini` gains an identity, once everything
+/// Builds the project and packs the ZIP at [packagePath]; the project's `package.ini` gains an identity, once everything
 /// else has worked, when it has none.
 internal CampCliResult campCliPackageBuildAndWrite(
 	CampCliWriters writers,
@@ -290,21 +436,65 @@ internal CampCliResult campCliPackageBuildAndWrite(
 		return { 1, FAILED };
 	}
 	for (nuint index = 0; index < 64; index++) imageHash[index] = written.wirHash[index];
+	string authoringInArchive = identityMinted
+		? new $"{authoringText}\nidentity={minted[..]}\n" : copyCampCliText(authoringText);
+	finally delete authoringInArchive;
+	if (authoringInArchive == null)
+		return { 1, RESOURCE_LIMIT };
+	const char[] authoringChars = authoringInArchive;
+	byte[] authoringBytes = new byte[authoringChars.length] finally delete;
+	if (authoringBytes.elements == null)
+		return { 1, RESOURCE_LIMIT };
+	for (nuint index = 0; index < authoringChars.length; index++) authoringBytes[index] = (byte)authoringChars[index];
+
+	fixed char[4096] working = default;
+	nuint cwdLength = Env.getCurrentDirectory(buffer: working[..]);
+	if (cwdLength == 0 || cwdLength >= working.length)
+		return { 1, FAILED };
+	string root = campCliLexicalPath(working[..cwdLength], directory) finally delete;
+	string output = campCliLexicalPath(working[..cwdLength], packagePath) finally delete;
+	CampCliPackageFiles* files = new CampCliPackageFiles() finally delete;
+	if (root == null || output == null || files == null
+		|| !campCliCollectPackageTree(files, root, "", output, 0) || !files.load())
+	{
+		writeCampCliPackageProblem(writers, "the project files could not all be read or fit in the package");
+		return { 1, FAILED };
+	}
+	string archiveImage = new $"bin/wir/{authoring.name}.wir" finally delete;
+	PackageArchiveSource[] inputs = new PackageArchiveSource[files.count + 2] finally delete;
+	if (archiveImage == null || inputs.elements == null)
+		return { 1, RESOURCE_LIMIT };
+	inputs[0] = { "package.ini", authoringBytes };
+	inputs[1] = { archiveImage, image };
+	bool hasSource = false;
+	for (uint index = 0; index < files.count; index++)
+	{
+		const char[] path = files.archivePaths[index];
+		if (path.length > 4 && campCliTextEquals(path[..4], "src/"))
+			hasSource = true;
+		inputs[index + 2] = { path, files.dataOf(index) };
+	}
+	if (!hasSource)
+	{
+		writeCampCliPackageProblem(writers, "the project needs at least one file under src/ so the bootstrap can install it");
+		return { 1, FAILED };
+	}
+	byte[] archive = buildPackageArchive(inputs) finally delete;
+	if (archive.elements == null)
+	{
+		writeCampCliPackageProblem(writers, "the project files could not be packed into a ZIP");
+		return { 1, FAILED };
+	}
 	fixed char[64] fileHash = default;
-	hashPackageFile(image, fileHash[..]);
-	// The identity joins package.ini only once everything else has worked, so a refused pack leaves the project as it was.
+	hashPackageFile(archive, fileHash[..]);
+	if (!writePackageFile(packagePath, archive))
+	{
+		writeCampCliPackageProblem(writers, "the package file could not be written");
+		return { 1, FAILED };
+	}
 	if (identityMinted)
 	{
-		List<char>* withIdentity = new List<char>() finally delete;
-		withIdentity.CharWriter.write(authoringText);
-		if (authoringText.length != 0 && authoringText[authoringText.length - 1] != '\n')
-			withIdentity.CharWriter.write("\n");
-		withIdentity.CharWriter.write("identity=");
-		withIdentity.CharWriter.write(minted[..]);
-		withIdentity.CharWriter.write("\n");
-		byte[] identityBytes = new byte[withIdentity.Length] finally delete;
-		for (nuint index = 0; index < withIdentity.Length && identityBytes.elements != null; index++) identityBytes[index] = (byte)withIdentity.getItem(index);
-		if (identityBytes.elements == null || writeCampCliBinaryFile(authoringPath, identityBytes) != OK)
+		if (writeCampCliBinaryFile(authoringPath, authoringBytes) != OK)
 		{
 			writeCampCliPackageProblem(writers, "package.ini could not be updated with the new identity");
 			return { 1, FAILED };
@@ -312,11 +502,6 @@ internal CampCliResult campCliPackageBuildAndWrite(
 		writers.output.write("package: wrote a new identity to ");
 		writers.output.write(authoringPath);
 		writers.output.newLine();
-	}
-	if (!writePackageFile(packagePath, image))
-	{
-		writeCampCliPackageProblem(writers, "the package file could not be written");
-		return { 1, FAILED };
 	}
 	writers.output.write("package: wrote ");
 	writers.output.write(packagePath);
