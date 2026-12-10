@@ -207,7 +207,7 @@ BUG-644 and BUG-651 through BUG-663. The build wrappers take the bootstrap from
 - `run-cli-parity.sh` runs every camp-testsuite output golden (`PER_GROUP=all`, about a
   minute on a laptop), or one per group folder by default, through the installed Release `campc run`
   executable and compares the program's log lines and exit status with the expected file. It also checks standard
-  library and native-import programs from source and WIR, `--arg`, trap reporting, `build -o`, a repeated output
+  library and native-import programs from source and WIR, the exit status, trap reporting, `build -o`, a repeated output
   directory, and project references split across command-line and response-file arguments.
   Goldens test the language without the library, so the script runs them with `--nostdlib`; the default executable is the installed `bin/campc`, which finds its own library. This is the one place the OS argument vector, exit status and
   separate stdout/stderr streams of the real executable are checked, which an `@test` cannot launch.

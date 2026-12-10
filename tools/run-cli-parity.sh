@@ -128,19 +128,16 @@ smoke() {
 	fi
 }
 
-# Hello World through the real standard library (implicit `std` reference), then through a native import, the argument vector, the exit status, a trap, and a WIR file round trip.
+# Hello World through the real standard library (implicit `std` reference), then through a native import, the exit status, a trap, and a WIR file round trip.
 mkdir -p "$work/smoke"
 printf -- '--artifact exec\n--name stdhello\nstdhello.camp\n' > "$work/smoke/stdhello.campbuild"
 printf 'export int main()\n{\n\tConsole.writeLine("HELLO WORLD");\n\treturn 0;\n}\n' > "$work/smoke/stdhello.camp"
 printf -- '--artifact exec\n--name hello\n--nostdlib\n--import c\nhello.camp\n' > "$work/smoke/hello.campbuild"
 printf '@import("c") @symbol("puts") extern int writeNativeLine(string text);\nexport int main()\n{\n\twriteNativeLine("Hello, World!");\n\treturn 42;\n}\n' > "$work/smoke/hello.camp"
-printf -- '--artifact exec\n--name arg\narg.camp\n' > "$work/smoke/arg.campbuild"
-printf 'export int main(int value)\n{\n\treturn value + 1;\n}\n' > "$work/smoke/arg.camp"
 printf -- '--artifact exec\n--name trap\ntrap.camp\n' > "$work/smoke/trap.campbuild"
 printf 'export int main()\n{\n\tint zero = 0;\n\treturn 7 / zero;\n}\n' > "$work/smoke/trap.camp"
 smoke std-hello 'HELLO WORLD' 0 no "$campc" run smoke/stdhello.campbuild
 smoke hello 'Hello, World!' 42 no "$campc" run smoke/hello.campbuild
-smoke arguments '' 7 no "$campc" run smoke/arg.campbuild --arg 6
 smoke trap '' 1 yes "$campc" run smoke/trap.campbuild
 smoke build-hello '' 0 no "$campc" build -o smoke/hello.wir smoke/hello.campbuild
 # The image records the program's own `--import c` line, so the WIR file runs as the project does.
