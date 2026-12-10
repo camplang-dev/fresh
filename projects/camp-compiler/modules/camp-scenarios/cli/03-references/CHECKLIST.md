@@ -1,5 +1,7 @@
 # References: project references, compiled `.wir` references, modules run apart — `cli/03-references/`
 
+The existing **cli-03-03-referencedInterfaces** also checks a referenced function alias selected by a target fact as a direct call, an equal function value, a saved `fn` or `delegate`, an argument, a chained alias and an erased address (hq#919).
+
 - [x] **cli-03-01-referencedProjectsRebuild** — A project that references another project builds it to its own `.wir` and reuses that `.wir` until its inputs or the compiler change.
 - [x] **cli-03-02-compiledWirReferences** — A compiled `.wir` binds to a build by `-r` or a `--reference` directive, shows only what its project made visible, is named in diagnostics by module and declaration, and is refused when it is missing or unreadable;.
 - [x] **cli-03-03-referencedInterfaces** — A project reference makes the interface of the referenced project visible to the consumer (types, methods, constants, string results, a project with no function and a static variable both modules share), and each referenced project is built to a module named by its `--name`, not by the folder of its build file.
