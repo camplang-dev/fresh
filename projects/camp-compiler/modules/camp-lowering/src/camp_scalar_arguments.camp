@@ -1480,7 +1480,7 @@ internal void scalarAttachNativeImport(ScalarBodyState* state, LoweringInstructi
 }
 
 /// Reports whether calls to [signature] leave the program for a native symbol: an extern
-/// declaration, or the `create` generated for an extern constructor.
+/// declaration, or a generated `create` supplied by native code or a compiled module.
 internal bool scalarSignatureIsNative(ScalarLoweringState* state, SemanticSignatureId signature)
 {
 	if (state == null || signature.isNone())
@@ -1494,6 +1494,9 @@ internal bool scalarSignatureIsNative(ScalarLoweringState* state, SemanticSignat
 	SymbolDescriptor generated = scalarFindSymbol(state, selected.getSymbol());
 	if (generated.getContract().getOrigin() != SymbolOriginKind.DECLARATION_EXPANSION)
 		return false;
+	if (generated.getName().compareTo("create") == 0 && scalarOwnerIsClass(state, selected)
+		&& scalarCompiledModuleName(state, generated.document).length != 0)
+		return true;
 	SemanticSignatureId source = state.signatures.findBySymbol(
 		generated.getContract().getSourceOrigin());
 	return !source.isNone()
@@ -1502,53 +1505,48 @@ internal bool scalarSignatureIsNative(ScalarLoweringState* state, SemanticSignat
 			& (uint)SemanticCallableFlags.EXTERN) != 0;
 }
 
-/// Reports whether [destroy] is the generated `destroy` of a class that another module owns and whose constructors
-/// retain an allocator. Only that module knows where such an object came from, so its `destroy` releases it.
+/// Reports whether an owning delete must go through the defining module's generated `destroy`.
 internal bool scalarProviderOwnsRelease(ScalarLoweringState* state, SymbolId destroy)
 {
-	if (state == null || (uint)destroy == 0)
-		return false;
 	SemanticSignatureId id = state.signatures.findBySymbol(destroy);
 	if (id.isNone())
 		return false;
 	SemanticSignatureDescriptor signature = state.signatures.getSignature(id);
 	if (scalarIsExternClassIteratorDestroy(state, destroy))
 		return true;
-	if (((uint)signature.getFlags() & (uint)SemanticCallableFlags.GENERATED) == 0
-		|| ((uint)signature.getFlags() & (uint)SemanticCallableFlags.STATIC) != 0
-		|| signature.getParameterCount() != 1
-		|| scalarFindSymbol(state, destroy).getContract().getOrigin() != SymbolOriginKind.DECLARATION_EXPANSION
-		|| scalarCompiledModuleName(state, scalarFindSymbol(state, destroy).document).length == 0)
-		return false;
-	for (uint index = 0; index < state.signatures.getSignatureCount(); index++)
-	{
-		SemanticSignatureDescriptor candidate = state.signatures.getSignatureAt(index);
-		if (candidate.getKind() != SemanticCallableKind.CONSTRUCTOR || candidate.getOwner() != signature.getOwner())
-			continue;
-		for (uint ordinal = 0; ordinal < candidate.getParameterCount(); ordinal++)
-			if (state.signatures.getParameter(candidate.getId(), ordinal).retainsAllocator())
-				return true;
-	}
-	return false;
+	SymbolDescriptor generated = scalarFindSymbol(state, destroy);
+	return ((uint)signature.getFlags() & (uint)SemanticCallableFlags.GENERATED) != 0
+		&& ((uint)signature.getFlags() & (uint)SemanticCallableFlags.STATIC) == 0
+		&& generated.getContract().getOrigin() == SymbolOriginKind.DECLARATION_EXPANSION
+		&& generated.getName().compareTo("destroy") == 0
+		&& scalarOwnerIsClass(state, signature)
+		&& scalarCompiledModuleName(state, generated.document).length != 0;
 }
 
-/// Calls the `destroy` that the module owning the class exports, with the object as its receiver.
-internal bool scalarEmitProviderDestroy(
+/// Calls the lifecycle entry point with the receiver and its declared allocation context, if any.
+internal void scalarEmitDestroyCall(
 	ScalarBodyState* state,
 	SymbolId destroy,
 	LoweringValueId target,
 	LoweringBlockId block,
-	LoweringOriginId origin)
+	LoweringOriginId origin,
+	SemanticExecutableValueId context,
+	bool provider)
 {
 	SemanticSignatureId id = state.shared.signatures.findBySymbol(destroy);
+	LoweringValueId allocator = (LoweringValueId)0;
+	bool hasWithin = !id.isNone() && scalarLifecycleWithinValue(state,
+		state.shared.signatures.getSignature(id), block, origin, out allocator, context, boundContext: true);
+	if (state.shared.failed)
+		return;
 	LoweringOperandId first = state.shared.builder.appendOperand(LoweringOperandKind.SYMBOL, (uint)destroy);
 	state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)target);
-	LoweringInstructionId call = scalarEmitVoid(state, block, LoweringOpcode.CALL_EXTERN, origin, first, 2);
-	if ((uint)call == 0 || id.isNone())
-		return false;
-	CallSpecResult spec = default;
-	scalarAttachNativeImport(state, call, destroy, id, spec);
-	return !state.shared.failed;
+	if (hasWithin)
+		state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)allocator);
+	LoweringInstructionId call = scalarEmitVoid(state, block,
+		provider ? LoweringOpcode.CALL_EXTERN : LoweringOpcode.DESTROY, origin, first, hasWithin ? 3 : 2);
+	if (provider && (uint)call != 0)
+		scalarAttachNativeImport(state, call, destroy, id, default);
 }
 
 internal void scalarAttachSharedNativeImport(ScalarLoweringState* shared, SemanticSignatureId failedBody,
@@ -1688,6 +1686,16 @@ internal void scalarAttachNamedNativeImport(ScalarLoweringState* shared, Semanti
 				|| scalarIsErasedGenericType(shared, declaredResult.relatedType)))
 			shared.builder.setInstructionImportResultScalar(instruction,
 				makeLoweringScalarType(LoweringScalarKind.POINTER, 0, true));
+		else if (declaredResult.getKind() == SemanticTypeKind.POINTER
+			&& ((uint)selected.getFlags() & (uint)SemanticCallableFlags.GENERATED) != 0
+			&& declaration.getName().compareTo("create") == 0 && scalarOwnerIsClass(shared, selected))
+		{
+			// An owning create returns the provider's class pointer even if the caller views it
+			// as a base or as a shadow immediately afterward.
+			LoweringScalarType resultScalar = default;
+			if (scalarClassifyType(shared, resultType, out resultScalar))
+				shared.builder.setInstructionImportResultScalar(instruction, resultScalar);
+		}
 		SemanticTypeId memberOwner = shared.types.findBySymbol(selected.getOwner());
 		bool member = !memberOwner.isNone()
 			&& selected.getDeclarationForm() == SemanticCallableDeclarationForm.ORDINARY_MEMBER
