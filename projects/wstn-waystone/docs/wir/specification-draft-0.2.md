@@ -3917,6 +3917,12 @@ Defined signatures support up to 127 fixed parameters. This association is
 retained in metadata-only companions; the `FUNCTIONS` record remains 60 bytes.
 Readers reject the former 84-byte format rather than guessing its layout.
 
+Format 0.8 is the version of an image that may import a native library's global variable and
+that may carry a bound floating-point type, a `BOUND_INT` list of `F32` and `F64` arms with literals held at the lowest
+precision among the arms (Section 9.2.1). Both are additions that a 0.7 reader cannot verify, so the minor moves and every
+reader accepts exactly 0.8: an image of another format version is rejected with `UNSUPPORTED_FORMAT_VERSION`, "the image
+has a format version this tool does not read", and must be rebuilt.
+
 ## 48.2 Feature declarations
 
 Modules declare required and optional features. A consumer must reject an unknown required feature before executing or compiling the module.
