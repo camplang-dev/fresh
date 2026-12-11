@@ -1,0 +1,152 @@
+namespace Camp;
+
+/// What the system says about a process that a lock file names.
+internal enum CampCliProcessState
+{
+	/// No such process: the one that took the lock is gone.
+	GONE,
+	/// The process exists. `start` is its start time in the system's own unit, or zero when it cannot be read.
+	ALIVE,
+}
+
+requires (OS_WINDOWS)
+{
+	@symbol("GetCurrentProcessId")
+	extern _winapi uint campCliWindowsProcessId();
+	@symbol("OpenProcess")
+	extern _winapi void* campCliWindowsOpenProcess(uint access, int inherit, uint processId);
+	@symbol("GetProcessTimes")
+	extern _winapi int campCliWindowsProcessTimes(void* process, ulong* creation, ulong* exit, ulong* kernel, ulong* user);
+	@symbol("GetExitCodeProcess")
+	extern _winapi int campCliWindowsExitCode(void* process, uint* code);
+	@symbol("CloseHandle")
+	extern _winapi int campCliWindowsCloseHandle(void* handle);
+	@symbol("GetLastError")
+	extern _winapi uint campCliWindowsLastError();
+	@symbol("Sleep")
+	extern _winapi void campCliWindowsSleep(uint milliseconds);
+}
+
+requires (SYSABI_DARWIN || SYSABI_GLIBC)
+{
+	@symbol("getpid")
+	extern int campCliPosixProcessId();
+	@symbol("usleep")
+	extern int campCliPosixSleep(uint microseconds);
+}
+
+requires (SYSABI_DARWIN)
+{
+	@symbol("proc_pidinfo")
+	extern int campCliDarwinProcessInfo(int processId, int flavor, ulong argument, void* buffer, int size);
+	@symbol("kill")
+	extern int campCliDarwinKill(int processId, int signal);
+	@symbol("__error")
+	extern int* campCliDarwinErrno();
+}
+
+/// The identifier of this process.
+internal ulong campCliCurrentProcessId()
+{
+	if (configured(OS_WINDOWS))
+		return campCliWindowsProcessId();
+	if (configured(SYSABI_DARWIN || SYSABI_GLIBC))
+		return (ulong)campCliPosixProcessId();
+	return 0;
+}
+
+/// Pauses this process for about [milliseconds].
+internal void campCliSleepMilliseconds(uint milliseconds)
+{
+	if (configured(OS_WINDOWS))
+		campCliWindowsSleep(milliseconds);
+	else if (configured(SYSABI_DARWIN || SYSABI_GLIBC))
+		campCliPosixSleep(milliseconds * 1000);
+}
+
+/// Whether the process [processId] exists, and when it started. Two processes with the same identifier never have the same
+/// start time, so a lock file that records both survives the reuse of an identifier.
+/// - start: The start time in the system's own unit; zero when the system would not say.
+internal CampCliProcessState campCliProcessState(ulong processId, out ulong start, within Allocator* allocator)
+{
+	start = 0;
+	if (configured(SYSABI_DARWIN))
+	{
+		// `struct proc_bsdinfo`, 136 bytes: the start time is the pair of 64-bit words at offsets 120 and 128.
+		fixed ulong[17] info = default;
+		int size = campCliDarwinProcessInfo((int)processId, 3, 0, (void*)&info[0], 136);
+		if (size < 136)
+		{
+			// Another user's process cannot be inspected but still exists: signal 0 only asks whether it can be signalled.
+			bool exists = campCliDarwinKill((int)processId, 0) == 0 || *campCliDarwinErrno() == 1;
+			return exists ? CampCliProcessState.ALIVE : CampCliProcessState.GONE;
+		}
+		start = info[15] * 1000000 + info[16];
+		return CampCliProcessState.ALIVE;
+	}
+	if (configured(SYSABI_GLIBC))
+	{
+		string path = new $"/proc/{processId}/stat" finally delete;
+		if (path == null)
+			return CampCliProcessState.ALIVE;
+		if (!FileSystem.exists(path))
+			return CampCliProcessState.GONE;
+		// A file in `/proc` reports no size, so it is read the way a stream is.
+		fixed byte[1024] bytes = default;
+		nuint count = 0;
+		IoError error = default;
+		FileHandle file = FileHandle.open(path, READ, OPEN_EXISTING, default, catch error);
+		if (error != default)
+			return error == IoError.NOT_FOUND ? CampCliProcessState.GONE : CampCliProcessState.ALIVE;
+		finally file.close();
+		file.read(bytes[..], out count, catch error);
+		if (error != default || count == 0)
+			return CampCliProcessState.ALIVE;
+		// `pid (comm) state ppid ...`: the name may hold spaces and parentheses, so the fields count from the last ')'.
+		// The start time is the 22nd field, the 20th after the name.
+		const char[] text = { .elements = (const char*)&bytes[0], .length = count };
+		nuint close = text.length;
+		while (close != 0 && text[close - 1] != ')')
+			close--;
+		if (close == 0)
+			return CampCliProcessState.ALIVE;
+		uint field = 0;
+		nuint index = close;
+		while (index < text.length)
+		{
+			while (index < text.length && text[index] == ' ')
+				index++;
+			nuint begin = index;
+			while (index < text.length && text[index] != ' ' && text[index] != '\n')
+				index++;
+			if (++field == 20)
+			{
+				ulong value = 0;
+				for (nuint digit = begin; digit < index && text[digit] >= '0' && text[digit] <= '9'; digit++)
+					value = value * 10 + (ulong)(text[digit] - '0');
+				start = value;
+				break;
+			}
+		}
+		return CampCliProcessState.ALIVE;
+	}
+	if (configured(OS_WINDOWS))
+	{
+		// PROCESS_QUERY_LIMITED_INFORMATION; a process that cannot be opened for lack of rights still exists.
+		void* handle = campCliWindowsOpenProcess(0x1000, 0, (uint)processId);
+		if (handle == null)
+			return campCliWindowsLastError() == 87 ? CampCliProcessState.GONE : CampCliProcessState.ALIVE;
+		finally campCliWindowsCloseHandle(handle);
+		uint code = 0;
+		if (campCliWindowsExitCode(handle, &code) != 0 && code != 259)
+			return CampCliProcessState.GONE;
+		ulong creation = 0;
+		ulong exited = 0;
+		ulong kernel = 0;
+		ulong user = 0;
+		if (campCliWindowsProcessTimes(handle, &creation, &exited, &kernel, &user) != 0)
+			start = creation;
+		return CampCliProcessState.ALIVE;
+	}
+	return CampCliProcessState.ALIVE;
+}

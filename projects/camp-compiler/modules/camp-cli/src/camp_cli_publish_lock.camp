@@ -1,0 +1,210 @@
+namespace Camp;
+
+/// How long a build waits before it tells the user which process it waits for.
+internal inline uint CAMP_CLI_LOCK_NOTE_MILLISECONDS = 3000;
+/// How often a waiting build looks at the lock again.
+internal inline uint CAMP_CLI_LOCK_POLL_MILLISECONDS = 50;
+/// How long a lock file without a readable owner is waited for. A creator writes its identity at once after creating the
+/// file, so a file that stays empty this long belongs to a process that died in between.
+internal inline uint CAMP_CLI_LOCK_UNOWNED_MILLISECONDS = 2000;
+
+/// A hold on the publication lock of one native target folder, the file `build/publish.lock`. Every build that writes the
+/// folder (programs, static and shared libraries) and every `clean` of it hold the lock; a read of a finished publication
+/// does not. The file names its owner by process identifier and start time; a lock whose owner is gone is taken over, and no
+/// lock is ever taken over for its age.
+internal struct CampCliPublishLock
+{
+	/// The path of the lock file, or null when this value holds nothing.
+	escaped string path;
+	/// The owner recorded in the file.
+	ulong processId;
+	ulong start;
+	/// Whether taking the lock had to wait for another process, which has finished its build since.
+	bool waited;
+}
+
+/// Writes the lock file for this process. It is created exclusively, so exactly one process creates it.
+internal IoError campCliCreatePublishLock(const char[] path, ulong processId, ulong start, within allocator)
+{
+	string text = new $"process {processId}\nstart {start}\n" finally delete;
+	string file = copyCampCliText(path) finally delete;
+	if (text == null || file == null)
+		return IoError.NO_MEMORY;
+	IoError error = default;
+	FileHandle handle = FileHandle.open(file, WRITE, CREATE, default, catch error);
+	if (error != default)
+		return error;
+	const char[] content = text;
+	handle.write({ .elements = (const byte*)content.elements, .length = content.length }, catch error);
+	handle.close();
+	if (error != default)
+		FileSystem.deleteFile(file, catch error);
+	return error;
+}
+
+/// Reads the owner a lock file names. False while the file holds no complete record.
+bool campCliReadPublishLock(const char[] path, out ulong processId, out ulong start, within allocator)
+{
+	processId = 0;
+	start = 0;
+	string file = copyCampCliText(path) finally delete;
+	if (file == null || !FileSystem.exists(file))
+		return false;
+	CampCliBinaryReadResult read = readCampCliBinaryFile(file);
+	finally delete read.bytes;
+	if (read.status != OK)
+		return false;
+	const char[] text = { .elements = (const char*)read.bytes.elements, .length = read.bytes.length };
+	uint found = 0;
+	nuint index = 0;
+	while (index < text.length)
+	{
+		nuint end = index;
+		while (end < text.length && text[end] != '\n')
+			end++;
+		const char[] line = text[index..end];
+		bool process = line.length > 8 && campCliTextEquals(line[..8], "process ");
+		bool begin = line.length > 6 && campCliTextEquals(line[..6], "start ");
+		if ((process || begin) && end < text.length)
+		{
+			ulong value = 0;
+			for (nuint digit = process ? 8 : 6; digit < line.length; digit++)
+			{
+				if (line[digit] < '0' || line[digit] > '9')
+					return false;
+				value = value * 10 + (ulong)(line[digit] - '0');
+			}
+			if (process)
+				processId = value;
+			else
+				start = value;
+			found++;
+		}
+		index = end + 1;
+	}
+	return found == 2;
+}
+
+/// Removes a lock that its owner no longer holds. Two processes may find the same dead owner: the lock file is first moved
+/// aside, which only one of them can do, and put back if it turns out to name somebody else.
+///
+/// The race is not closed. A process that read the dead owner a moment ago can move aside the lock a faster process has
+/// created in the meantime; it reads that file, finds a live owner and puts it back, but a third process that creates the
+/// lock between the move and the put-back makes the put-back fail, and the lock the second process holds is deleted. The
+/// window is the time of one move, one read of a two-line file and one existence check, about a hundred microseconds on a
+/// local disk, and it needs three processes that reach a dead owner's lock within that time. A second compiler holding the
+/// folder then runs beside the first, which is the situation without any lock. Closing it needs an exclusive take-over
+/// marker with its own owner and recovery, which is more than a window this small is worth.
+void campCliTakeOverPublishLock(const char[] path, bool owned, ulong processId, ulong start, ulong ownProcess,
+	within allocator)
+{
+	string aside = new $"{path}.stale-{ownProcess}" finally delete;
+	string file = copyCampCliText(path) finally delete;
+	if (aside == null || file == null)
+		return;
+	IoError error = default;
+	FileSystem.moveFile(file, aside, true, catch error);
+	if (error != default)
+		return;
+	ulong movedProcess = 0;
+	ulong movedStart = 0;
+	bool readable = campCliReadPublishLock(aside, out movedProcess, out movedStart);
+	bool same = owned ? readable && movedProcess == processId && movedStart == start : !readable;
+	if (!same && !FileSystem.exists(file))
+		FileSystem.moveFile(aside, file, false, catch error);
+	if (FileSystem.exists(aside))
+		FileSystem.deleteFile(aside, catch error);
+}
+
+/// Takes the lock of a native target folder, waiting while a live process holds it.
+/// - path: The lock file, `<target folder>/build/publish.lock`. Its folder must exist; when it does not, or cannot be written
+///   (a read-only installation), nobody can be writing there and the build goes on without a hold.
+/// - error: Receives one note after a few seconds of waiting, naming the process.
+/// - lock: Holds the lock until [campCliReleasePublishLock]. It holds nothing when this process already holds the lock for
+///   an outer build of the same folder.
+internal void campCliAcquirePublishLock(CampCliPublishLock* lock, const char[] path, CharWriter error, within allocator)
+{
+	lock.path = null;
+	lock.waited = false;
+	ulong ownProcess = campCliCurrentProcessId();
+	ulong ownStart = 0;
+	campCliProcessState(ownProcess, out ownStart);
+	uint waited = 0;
+	uint unowned = 0;
+	bool noted = false;
+	for (;;)
+	{
+		IoError made = campCliCreatePublishLock(path, ownProcess, ownStart);
+		if (made == default)
+		{
+			lock.path = copyCampCliText(path);
+			lock.processId = ownProcess;
+			lock.start = ownStart;
+			lock.waited = waited != 0;
+			return;
+		}
+		if (made != IoError.ALREADY_EXISTS)
+			return;
+		ulong holder = 0;
+		ulong holderStart = 0;
+		if (!campCliReadPublishLock(path, out holder, out holderStart))
+		{
+			string present = copyCampCliText(path) finally delete;
+			if (present == null || !FileSystem.exists(present))
+				continue;
+			if (unowned >= CAMP_CLI_LOCK_UNOWNED_MILLISECONDS)
+			{
+				campCliTakeOverPublishLock(path, false, 0, 0, ownProcess);
+				unowned = 0;
+				continue;
+			}
+			unowned += CAMP_CLI_LOCK_POLL_MILLISECONDS;
+		}
+		else
+		{
+			unowned = 0;
+			if (holder == ownProcess && holderStart == ownStart)
+				return;
+			ulong liveStart = 0;
+			CampCliProcessState state = campCliProcessState(holder, out liveStart);
+			bool gone = state == CampCliProcessState.GONE
+				|| holderStart != 0 && liveStart != 0 && liveStart != holderStart;
+			if (gone)
+			{
+				campCliTakeOverPublishLock(path, true, holder, holderStart, ownProcess);
+				continue;
+			}
+			if (!noted && waited >= CAMP_CLI_LOCK_NOTE_MILLISECONDS)
+			{
+				noted = true;
+				const char[] suffix = "/build/publish.lock";
+				const char[] folder = campCliTextEndsWith(path, suffix) ? path[..path.length - suffix.length] : path;
+				string note = new $"campc: waiting for process {holder} to finish writing {folder}" finally delete;
+				if (note != null)
+				{
+					error.write(note);
+					error.newLine();
+				}
+			}
+		}
+		campCliSleepMilliseconds(CAMP_CLI_LOCK_POLL_MILLISECONDS);
+		waited += CAMP_CLI_LOCK_POLL_MILLISECONDS;
+	}
+}
+
+/// Gives the lock up. A lock file that no longer names this process, or that is gone already (a `clean` removed the folder),
+/// is left alone.
+internal void campCliReleasePublishLock(CampCliPublishLock* lock, within allocator)
+{
+	if (lock.path == null)
+		return;
+	ulong holder = 0;
+	ulong holderStart = 0;
+	if (campCliReadPublishLock(lock.path, out holder, out holderStart) && holder == lock.processId && holderStart == lock.start)
+	{
+		IoError error = default;
+		FileSystem.deleteFile(lock.path, catch error);
+	}
+	delete lock.path;
+	lock.path = null;
+}

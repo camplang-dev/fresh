@@ -222,6 +222,12 @@ Bundled Std builds in the compiler installation's `lib/std/bin/<native target>[_
 installation is read-only it falls back to `build/deps/std_static/` of the consumer. Package sources, payloads and
 locks are not build outputs.
 The native C tree and canonical header are under `build/src/<module-name>/`.
+Every build that writes a native target folder (programs, static and shared libraries) and every `clean` of it takes the lock
+`build/publish.lock` in the folder's work folder; a read of a finished publication does not. The file names its owner by process
+identifier and start time. A second process waits while the owner lives, and after a few seconds says on the error stream which
+process it waits for. A lock whose owner is gone, or whose identifier a newer process now has (the start times differ), is taken
+over at once; a lock is never taken over for its age. A folder that cannot be written (a read-only installation) is built without a
+lock. `clean` removes the lock with the folder.
 A module's static library for a flagset lives once in the module's own folder, `bin/<target>[_<variants>][_<flags>]_static_<PROFILE>/`,
 and every consumer with that flagset links it. The folder name carries the settled flag names, not their formulas. The compiled
 objects are kept under the digest of the generated C tree, the toolchain and the target's facts: a consumer that writes

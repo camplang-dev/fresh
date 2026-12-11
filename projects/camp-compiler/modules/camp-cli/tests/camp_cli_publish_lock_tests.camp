@@ -1,0 +1,164 @@
+requires (TEST_MODULE);
+
+namespace Camp;
+
+
+// The publication lock of a native target folder, against real processes: an owner that is gone or whose identifier was
+// reused is taken over at once, a live owner is waited for (and named after a few seconds), and two `campc` processes
+// that build the same folder at the same time publish it once. The last part starts the `campc` that `tools/build-debug.sh`
+// builds next to the compiler's sources (`bin/campc`); it is skipped where that file is missing, and it needs a current one.
+requires (SYSABI_GLIBC || SYSABI_DARWIN)
+internal void checkCampCliPublishLock(within Allocator* allocator, thrown Assertion*)
+{
+	const char[] target = campNativeHostCompilerTargetName();
+	fixed char[4096] working = default;
+	nuint workingLength = Env.getCurrentDirectory(buffer: working[..]);
+	assert(workingLength != 0 && workingLength < working.length);
+	string root = new $"tmp/cli-native/publish-lock" finally delete;
+	string absolute = new $"{working[..workingLength]}/{root}" finally delete;
+	IoError ioError = default;
+	if (FileSystem.exists(root))
+		FileSystem.deleteDirectory(root, true, catch ioError);
+	assert(ioError == default);
+	FileSystem.createDirectory(root, true, catch ioError);
+	assert(ioError == default);
+	string project = new $"{root}/twin.campbuild" finally delete;
+	writeCampCliVerbatimFixture(project, "--nostdlib\n--name twin\ntwin.camp\n");
+	writeCampCliVerbatimFixture(new $"{root}/twin.camp" finally delete, "export int main() => 23;");
+	string lock = new $"{root}/bin/{target}_DEBUG/build/publish.lock" finally delete;
+	string aside = new $"{lock}.stale-{campCliCurrentProcessId()}" finally delete;
+	string source = new $"{root}/twin.camp" finally delete;
+	campCliCheckLockBuild(project, source, 1, target, "waiting", false, allocator);
+	assert(!FileSystem.exists(lock));
+
+	// An owner that is gone.
+	ulong gone = campCliLockHelperProcess(absolute, "quick", "echo $$ > '{pidFile}'\n", allocator);
+	assert(gone != 0);
+	ulong start = 0;
+	assert(campCliProcessState(gone, out start) == CampCliProcessState.GONE);
+	assert(campCliCreatePublishLock(lock, gone, 1) == default);
+	campCliCheckLockBuild(project, source, 2, target, "waiting", false, allocator);
+	assert(!FileSystem.exists(lock) && !FileSystem.exists(aside));
+
+	// A process identifier that another process has taken over since: the start time differs.
+	ulong own = campCliCurrentProcessId();
+	ulong ownStart = 0;
+	assert(campCliProcessState(own, out ownStart) == CampCliProcessState.ALIVE && ownStart != 0);
+	assert(campCliCreatePublishLock(lock, own, ownStart + 1) == default);
+	campCliCheckLockBuild(project, source, 3, target, "waiting", false, allocator);
+	assert(!FileSystem.exists(lock) && !FileSystem.exists(aside));
+
+	// This process holds the lock itself, as an outer build of the same folder does: the nested build goes on.
+	assert(campCliCreatePublishLock(lock, own, ownStart) == default);
+	campCliCheckLockBuild(project, source, 4, target, "waiting", false, allocator);
+	assert(FileSystem.exists(lock));
+	FileSystem.deleteFile(lock, catch ioError);
+	assert(ioError == default);
+
+	// A live owner is waited for, and named once the wait is long.
+	ulong holder = campCliLockHelperProcess(absolute, "hold", "sleep 5 </dev/null >/dev/null 2>&1 &\necho $! > '{pidFile}'\n",
+		allocator);
+	assert(holder != 0);
+	ulong holderStart = 0;
+	assert(campCliProcessState(holder, out holderStart) == CampCliProcessState.ALIVE);
+	assert(campCliCreatePublishLock(lock, holder, holderStart) == default);
+	string named = new $"waiting for process {holder} to finish writing" finally delete;
+	campCliCheckLockBuild(project, source, 5, target, named, true, allocator);
+	assert(campCliProcessState(holder, out holderStart) == CampCliProcessState.GONE);
+	assert(!FileSystem.exists(lock));
+
+	// Two `campc` processes that start together: one writes the folder, the other finds it done.
+	string campc = new $"{working[..workingLength]}/../campc" finally delete;
+	if (!FileSystem.exists(campc))
+		return;
+	string race = new $"{absolute}/race" finally delete;
+	FileSystem.createDirectory(race, true, catch ioError);
+	assert(ioError == default);
+	writeCampCliVerbatimFixture(new $"{race}/race.campbuild" finally delete, "--nostdlib\n--name race\nrace.camp\n");
+	writeCampCliVerbatimFixture(new $"{race}/race.camp" finally delete, "export int main() => 5;");
+	string script = new $"{absolute}/race.sh" finally delete;
+	writeCampCliVerbatimFixture(script, new $"#!/bin/sh\ncd '{race}'\n('{campc}' build race.campbuild --target {target} > first.log 2>&1; echo $? > first.code) &\n('{campc}' build race.campbuild --target {target} > second.log 2>&1; echo $? > second.code) &\nwait\n" finally delete);
+	assert(chmod(script, 493) == 0);
+	int status = 0;
+	assert(campNativeRunProgram(script, out status).succeeded() && status == 0);
+	string first = campCliReadLockLog(race, "first.log", allocator) finally delete;
+	string second = campCliReadLockLog(race, "second.log", allocator) finally delete;
+	assert(first != null && second != null);
+	string firstCode = campCliReadLockLog(race, "first.code", allocator) finally delete;
+	string secondCode = campCliReadLockLog(race, "second.code", allocator) finally delete;
+	assert(firstCode != null && secondCode != null && campCliTextEquals(firstCode.trim(), "0")
+		&& campCliTextEquals(secondCode.trim(), "0"));
+	assert(campCliTextContains(first, "generate C") != campCliTextContains(second, "generate C"));
+	assert(!FileSystem.exists(new $"{race}/bin/{target}_DEBUG/build/publish.lock" finally delete));
+	int result = 0;
+	string program = new $"{race}/bin/{target}_DEBUG/race" finally delete;
+	assert(campNativeRunProgram(program, out result).succeeded() && result == 5);
+}
+
+// Builds [project] after changing its source to return [value], and checks whether the error stream holds [needle].
+requires (SYSABI_GLIBC || SYSABI_DARWIN)
+void campCliCheckLockBuild(const char[] project, const char[] source, uint value, const char[] target,
+	const char[] needle, bool present, within allocator, thrown Assertion*)
+{
+	string diagnostic = campCliBuildForLock(project, source, value, target, allocator) finally delete;
+	assert(diagnostic != null && campCliTextContains(diagnostic, needle) == present);
+}
+
+// Runs `campc build` of [project] in this process and returns what it wrote to the error stream.
+requires (SYSABI_GLIBC || SYSABI_DARWIN)
+escaped string campCliBuildForLock(const char[] project, const char[] source, uint value, const char[] target,
+	within allocator, thrown Assertion*)
+{
+	string fixture = copyCampCliText(source) finally delete;
+	writeCampCliVerbatimFixture(fixture, new $"export int main() => {value};" finally delete);
+	List<char>* messages = new List<char>() finally delete;
+	List<char>* errors = new List<char>() finally delete;
+	fixed string[5] args = { "build", "--quiet", (string)project.elements, "--target", (string)target.elements };
+	CampCliResult result = runCampCliArgs(args[..], { messages.CharWriter, errors.CharWriter });
+	assert(result.exitCode == 0 && result.status == OK);
+	char[] text = errors.copyArray() finally delete;
+	return new $"{text}";
+}
+
+// Starts a short script, waits for it, and returns the process identifier it wrote: `body` runs with `{pidFile}` naming
+// the file that receives it.
+requires (SYSABI_GLIBC || SYSABI_DARWIN)
+ulong campCliLockHelperProcess(const char[] directory, const char[] name, const char[] body, within allocator, thrown Assertion*)
+{
+	string pidFile = new $"{directory}/{name}.pid" finally delete;
+	string script = new $"{directory}/{name}.sh" finally delete;
+	string text = campCliExpandPidFile(body, pidFile) finally delete;
+	assert(pidFile != null && script != null && text != null);
+	writeCampCliVerbatimFixture(script, new $"#!/bin/sh\n{text}" finally delete);
+	assert(chmod(script, 493) == 0);
+	int status = 0;
+	assert(campNativeRunProgram(script, out status).succeeded() && status == 0);
+	CampCliBinaryReadResult read = readCampCliBinaryFile(pidFile);
+	finally delete read.bytes;
+	assert(read.status == OK);
+	ulong value = 0;
+	for (nuint index = 0; index < read.bytes.length && read.bytes[index] >= (byte)'0' && read.bytes[index] <= (byte)'9'; index++)
+		value = value * 10 + (ulong)(read.bytes[index] - (byte)'0');
+	return value;
+}
+
+// Replaces the `{pidFile}` in [body].
+escaped string campCliExpandPidFile(const char[] body, const char[] pidFile, within allocator)
+{
+	const char[] marker = "{pidFile}";
+	for (nuint index = 0; index + marker.length <= body.length; index++)
+		if (campCliTextEquals(body[index..index + marker.length], marker))
+			return new $"{body[..index]}{pidFile}{body[index + marker.length..]}";
+	return copyCampCliText(body);
+}
+
+requires (SYSABI_GLIBC || SYSABI_DARWIN)
+escaped string campCliReadLockLog(const char[] directory, const char[] name, within allocator, thrown Assertion*)
+{
+	string path = new $"{directory}/{name}" finally delete;
+	CampCliBinaryReadResult read = readCampCliBinaryFile(path);
+	finally delete read.bytes;
+	assert(read.status == OK);
+	const char[] text = { .elements = (const char*)read.bytes.elements, .length = read.bytes.length };
+	return copyCampCliText(text);
+}
