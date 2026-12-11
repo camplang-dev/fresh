@@ -21,7 +21,7 @@ Sources: [S05] in full; [S03] — lifetime erasure; [S06] — Generic Boundaries
 - [x] **12-1-15-stackallocDerivedEscape** (E, PASSING) — Slices, casts, and locals derived from stackalloc preserve its restricted origin.
 - [x] **12-1-16-allocationLifetimeContract** (E, PASSING) — A new result whose allocator return lifetime is unsafe/unknown cannot be assumed escaped. A default `malloc` that is not declared `escaped` needs a program of its own and is not covered.
 - [x] **12-1-17-outLifetimeWrite** (E, PASSING) — A callee's produced out relation must fit the caller's destination storage.
-- [x] **12-1-18-structInterfaceTemporaryEscape** (E, PASSING) — A scoped indirect interface carrier cannot escape merely because its vtable is static.
+- [x] **12-1-18-structInterfaceTemporaryEscape** (E, PASSING) — A scoped indirect interface carrier cannot escape merely because its vtable is static or its struct is on the heap. Returning the carrier names the enclosing function and explains returning the struct pointer or an explicitly stored interface pointer; global stores retain the escaped-storage diagnostic (hq#791).
 - [x] **12-1-19-classInterfaceReceiverLifetime** (E, PASSING) — Stored class interface slots remain bounded by the class receiver's lifetime.
 - [x] **12-1-20-boundMethodContextEscape** (E, PASSING) — A bound method reference cannot retain a receiver beyond its valid lifetime. Indirect delegate out values retain the context; binding a free function that can fill an out value requires the written input/output relation on both signatures.
 - [x] **12-1-21-erasedValueLifetime** (E, PASSING) — Void-represented erasure does not bypass pointer-bearing return/retention rules. Yielding a stackalloc address from a generic or erased iterator is not covered.
