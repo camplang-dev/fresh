@@ -40,6 +40,7 @@ Sources: [S14] — Configuration Queries; [S11] — Availability Requirements; [
 - [x] **02-1-33-defaultModeLibrary** (E, PASSING) — A static library with no mode option is explicit by default, so an unguarded use of a gated declaration is rejected (BETA-029). Bootstrap-first: the same error.
 - [x] **02-1-34-defaultModeExecutable** (O, PASSING) — A root that declares `main`, with no mode option and no `--artifact`, is implicit by default: the unguarded use is accepted and runs (BETA-029). Bootstrap-first: the same output.
 - [x] **02-1-36-importedImplicitRequirements** (O, PASSING) — Cross-module: a consumer under `--implicit-requires` uses imported declarations that carry a declaration, group, file or module requirement without a guard; the uses are accepted and run (BETA-029). Bootstrap-first: the same output.
+- [x] **02-1-37-unconditionalLibraryBodyError** (E, PASSING) — A static library under a false module requirement reports an unconditional body error with the function name and the original diagnostic. A second function reads a field excluded by the build flag. The Release bootstrap rejects the false module requirement before compiling either body. Approved fixture in camp/hq#820 (QA-236).
 
 ### 02-2. Requirement syntax and declaration variants
 
