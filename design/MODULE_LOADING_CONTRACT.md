@@ -268,6 +268,8 @@ owner decision 7 itself and never assumes the image already left declarations ou
    artifacts built for one target; for portable WIR the formula is what is fixed. A source project
    reference can have a flag configured by its consumer; that configuration is part of
    its build fingerprint (section 9).
+   *Proposed change (camp/hq#774, not yet accepted):* `design/OPEN_FLAGS_DESIGN.md` keeps flags open in the image and lets
+   consumers configure a `.wir` reference; when accepted it replaces this item.
 
    *Spelling (B9.5):* the record is the `camp.flags` metadata set (`camp-metadata-v1.md`,
    "`camp.flags` tables"): one `flag` row per declared flag with its name, its default,

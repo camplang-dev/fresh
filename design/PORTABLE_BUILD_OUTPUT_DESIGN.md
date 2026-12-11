@@ -164,7 +164,8 @@ target-dependent value is folded into metadata.
   referencing block's predicate to imply the entity's. An inactive arm then contributes
   no binding, layout, import or reachability obligation, so it need not verify on a
   target where it is inactive.
-- **Project flags (`--declare`, `--configure`).** A flag is a *formula over target
+- **Project flags (`--declare`, `--configure`).** *Proposed change (camp/hq#774, not yet accepted):*
+  `OPEN_FLAGS_DESIGN.md` stops this substitution and keeps flags as atoms of the image. A flag is a *formula over target
   atoms and other flags*. The producer substitutes each flag's formula (or its default
   constant) into every predicate that mentions it, so the `PREDICATES` section holds
   target atoms only and no format change is needed. The module also records each flag in
