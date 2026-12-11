@@ -389,6 +389,12 @@ adding a language-level import. Command-line paths are relative to the working
 directory; build-file paths are relative to that build file and conditional
 directives use its final configuration. Selected raw-file contents join native
 build fingerprints. The option requires a native target.
+
+Repeat `--runtime-path DIRECTORY` on the command line, in a build file, or in a `#build` directive to add loader
+search directories to native executables and shared libraries on Linux and macOS. Paths starting with `$ORIGIN`,
+`@loader_path`, or `@executable_path` pass through to the linker. Other relative paths are resolved from the working
+directory, build file, or source file that supplies the option. The option has no effect on Windows.
+
 The build-argument grammar also reserves `--framework`/`-f`, `--reference`/`-r`,
 and `--include`; each currently gives an explicit owning-stage
 diagnostic rather than being ignored (`-f`: B10N). `-r`/`--reference` binds a compiled `.wir` (below). In a build file the same
