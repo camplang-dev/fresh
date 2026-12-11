@@ -2056,6 +2056,84 @@ uint expressionArrangeNamedArguments(
 	return binding.slotCount;
 }
 
+/// Keeps source binding separate from the compact value list used by overload selection.
+/// Compiler defaults take source slots even when their explicit expressions look like values.
+uint expressionArrangeCompilerArguments(SemanticSignatureSet* signatures, SyntaxTree* tree,
+	SyntaxNodeDescriptor list, SyntaxNodeDescriptor[] written, SemanticTypeId[] types,
+	const char[] calleeName, SymbolId calleeOwner, out bool arranged,
+	SemanticFoldedValue[] foldValues = default)
+{
+	arranged = false;
+	if (calleeName.length == 0 && (uint)calleeOwner == 0) return (uint)written.length;
+	SemanticSignatureId chosen = default;
+	SemanticArgumentBinding binding = default;
+	finally { binding.release(); }
+	uint failures = uint.MAX;
+	uint next = calleeName.length == 0 ? 0 : signatures.nextInvokerNamed(0, calleeName);
+	for (uint index = 0; calleeName.length == 0 ? index < signatures.getSignatureCount() : next != 0; index++)
+	{
+		SemanticSignatureDescriptor* candidate = signatures.signatureRefAt(calleeName.length == 0 ? index : next - 1);
+		if (calleeName.length != 0) next = signatures.nextInvokerNamed(next, calleeName);
+		if (calleeName.length == 0 && ((uint)calleeOwner == 0 || candidate.getOwner() != calleeOwner
+			|| candidate.getKind() != SemanticCallableKind.CONSTRUCTOR)) continue;
+		bool compilerSlots = false;
+		for (uint ordinal = 0; ordinal < candidate.getParameterCount(); ordinal++)
+		{
+			SemanticParameterKind kind = signatures.getParameter(candidate.getId(), ordinal).getKind();
+			compilerSlots = compilerSlots || kind == SemanticParameterKind.WITHIN
+				|| kind == SemanticParameterKind.SIZEOF || kind == SemanticParameterKind.TYPENAMEOF
+				|| kind == SemanticParameterKind.VTABLEOF;
+		}
+		if (!compilerSlots) continue;
+		SemanticArgumentNames names = semanticSignatureArgumentNames(signatures, candidate.getId(),
+			semanticSourceArgumentsIncludeThis(tree, list, candidate));
+		names.includeCompilerSlots = true;
+		SemanticArgumentBinding attempt = default;
+		finally { attempt.release(); }
+		semanticBindArguments(tree, written, (uint)written.length, &names,
+			SEMANTIC_ARGUMENT_BINDING_CAPACITY, &attempt);
+		if (attempt.resourceFailed) return 0;
+		uint rejected = 0;
+		for (uint source = 0; source < attempt.count; source++)
+			if (attempt.getSlot(source) >= SEMANTIC_ARGUMENT_BINDING_CAPACITY) rejected++;
+		if (rejected >= failures) continue;
+		failures = rejected;
+		chosen = candidate.getId();
+		binding.release();
+		binding = attempt;
+		attempt = default;
+	}
+	if (chosen.isNone()) return (uint)written.length;
+	arranged = true;
+	SemanticTypeId[] original = stackalloc SemanticTypeId[written.length];
+	SemanticFoldedValue[] folds = stackalloc SemanticFoldedValue[written.length];
+	for (uint source = 0; source < written.length; source++)
+	{
+		original[source] = types[source];
+		if (source < foldValues.length) folds[source] = foldValues[source];
+	}
+	SemanticSignatureDescriptor* selected = signatures.signatureRef(chosen);
+	uint count = 0;
+	bool includeThis = semanticSourceArgumentsIncludeThis(tree, list, selected);
+	for (uint ordinal = 0; ordinal < selected.getParameterCount(); ordinal++)
+	{
+		SemanticParameterDescriptor parameter = signatures.getParameter(chosen, ordinal);
+		SemanticParameterKind kind = parameter.getKind();
+		if (kind != SemanticParameterKind.VALUE && kind != SemanticParameterKind.WITHIN
+			&& !(includeThis && kind == SemanticParameterKind.THIS)) continue;
+		if (((uint)parameter.getFlags() & (uint)SemanticParameterFlags.THROWN) != 0) continue;
+		uint source = semanticSourceParameterArgument(signatures, selected, tree, list, &binding, ordinal);
+		if (source == uint.MAX && ((uint)parameter.getFlags() & (uint)SemanticParameterFlags.PREP) != 0) break;
+		if (source == uint.MAX && kind == SemanticParameterKind.VALUE && !parameter.hasDefault()) return 0;
+		if (count >= types.length) return 0;
+		types[count] = source == uint.MAX ? parameter.getType() : original[source];
+		if (count < foldValues.length)
+			foldValues[count] = source == uint.MAX || source >= foldValues.length ? default : folds[source];
+		count++;
+	}
+	return count;
+}
+
 SyntaxNodeDescriptor expressionNthDirectExpression(
 	SyntaxTree* tree,
 	SyntaxNodeDescriptor parent,
@@ -2496,9 +2574,6 @@ internal uint expressionCallArgumentTypes(
 	SyntaxNodeDescriptor list = writtenList.id != (SyntaxId)0 ? writtenList
 		: bodyDirectNode(tree, call, SyntaxNodeKind.ARGUMENT_LIST, 0);
 	uint count = 0;
-	uint sizeWritten = 0;
-	uint nameWritten = 0;
-	uint witnessWritten = 0;
 	SyntaxNodeDescriptor[] written = stackalloc SyntaxNodeDescriptor[semanticArgumentStorageCount(tree, list)];
 	uint writtenCount = 0;
 	bool rangeWritten = false;
@@ -2510,19 +2585,6 @@ internal uint expressionCallArgumentTypes(
 			continue;
 		// A `catch` argument supplies the thrown slot, which takes no position among the values.
 		if (bodyArgumentIsCatch(tree, child.node))
-			continue;
-		// An argument written as a capability supplies a capability slot, not an ordinary
-		// parameter, whenever some callable of that name declares such a slot for it.
-		SemanticParameterKind capability = semanticArgumentCapabilityKind(tree, child.node);
-		uint wanted = 0;
-		if (capability == SemanticParameterKind.SIZEOF)
-			wanted = ++sizeWritten;
-		else if (capability == SemanticParameterKind.TYPENAMEOF)
-			wanted = ++nameWritten;
-		else if (capability == SemanticParameterKind.VTABLEOF)
-			wanted = ++witnessWritten;
-		if (wanted != 0 && semanticCandidatesDeclareCapability(signatures, calleeName,
-			calleeOwner, capability, wanted))
 			continue;
 		SyntaxNodeDescriptor expression = expressionFirstDescendant(tree, child.node);
 		// `out T name` declares its storage at the call; the argument has the declared type.
@@ -2570,9 +2632,15 @@ internal uint expressionCallArgumentTypes(
 		else destination[count++] = type;
 	}
 	if (!rangeWritten && writtenCount == count)
-		count = expressionArrangeNamedArguments(signatures, tree, written[..writtenCount],
-			destination, calleeName, calleeOwner,
+	{
+		bool arranged = false;
+		count = expressionArrangeCompilerArguments(signatures, tree, list, written[..writtenCount],
+			destination, calleeName, calleeOwner, out arranged,
 			folds != null ? folds.values[..] : default);
+		if (!arranged)
+			count = expressionArrangeNamedArguments(signatures, tree, written[..writtenCount],
+				destination, calleeName, calleeOwner, folds != null ? folds.values[..] : default);
+	}
 	if (folds != null)
 		folds.count = count < folds.values.length ? count : (uint)folds.values.length;
 	// Unwritten postponed slots and the completion supplied by await are unknown types.

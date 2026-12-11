@@ -24,6 +24,8 @@ internal struct SemanticArgumentNames
 	SyntaxNodeDescriptor written;
 	/// A flattened top-level receiver call also names and fills its `this` slot.
 	bool includeThis;
+	/// Source calls can explicitly fill compiler defaults in their declared slots.
+	bool includeCompilerSlots;
 }
 
 /// Names the value parameters of a declared callable.
@@ -379,8 +381,10 @@ internal uint semanticArgumentNameSlot(SemanticArgumentNames* names, const char[
 	{
 		SemanticParameterDescriptor parameter = names.signatures.getParameter(
 			names.signature, ordinal);
-		if (parameter.getKind() != SemanticParameterKind.VALUE
+		if (!names.includeCompilerSlots && parameter.getKind() != SemanticParameterKind.VALUE
 			&& !(names.includeThis && parameter.getKind() == SemanticParameterKind.THIS))
+			continue;
+		if (!names.includeThis && parameter.getKind() == SemanticParameterKind.THIS)
 			continue;
 		if (parameter.getName().compareTo(name) == 0)
 			return slot;
@@ -419,7 +423,8 @@ internal void semanticBindArguments(
 			for (uint ordinal = 0; ordinal < signature.getParameterCount(); ordinal++)
 			{
 				SemanticParameterKind kind = names.signatures.getParameter(names.signature, ordinal).getKind();
-				if (kind == SemanticParameterKind.VALUE || names.includeThis && kind == SemanticParameterKind.THIS) parameters++;
+				if (names.includeCompilerSlots && (kind != SemanticParameterKind.THIS || names.includeThis)
+					|| kind == SemanticParameterKind.VALUE || names.includeThis && kind == SemanticParameterKind.THIS) parameters++;
 			}
 		}
 		if (parameters > capacity) capacity = parameters;
@@ -453,10 +458,18 @@ internal void semanticBindArguments(
 			else if (binding.getWritten(slot) != uint.MAX)
 				slot = SEMANTIC_ARGUMENT_DUPLICATE;
 		}
+		else if (names.includeCompilerSlots && bodyArgumentIsCatch(tree, arguments[index]))
+		{
+			slot = 0;
+			while (slot < capacity && (binding.getWritten(slot) != uint.MAX
+				|| !semanticSourceArgumentSlotIsThrown(names, slot))) slot++;
+			if (slot >= slotLimit || slot >= capacity) slot = SEMANTIC_ARGUMENT_EXCESS;
+		}
 		else
 		{
 			slot = 0;
-			while (slot < capacity && binding.getWritten(slot) != uint.MAX)
+			while (slot < capacity && (binding.getWritten(slot) != uint.MAX
+				|| names.includeCompilerSlots && semanticSourceArgumentSlotIsThrown(names, slot)))
 				slot++;
 			if (slot >= slotLimit || slot >= capacity)
 				slot = SEMANTIC_ARGUMENT_EXCESS;
@@ -471,6 +484,63 @@ internal void semanticBindArguments(
 				binding.slotCount = slot + 1;
 		}
 	}
+}
+
+/// Tests a source slot's catch contract without changing its place in the declared list.
+bool semanticSourceArgumentSlotIsThrown(SemanticArgumentNames* names, uint slot)
+{
+	if (names.hasCallable || names.signatures == null || names.signature.isNone()) return false;
+	SemanticSignatureDescriptor* signature = names.signatures.signatureRef(names.signature);
+	uint current = 0;
+	for (uint ordinal = 0; ordinal < signature.getParameterCount(); ordinal++)
+	{
+		SemanticParameterDescriptor parameter = names.signatures.getParameter(names.signature, ordinal);
+		if (!names.includeThis && parameter.getKind() == SemanticParameterKind.THIS) continue;
+		if (current++ == slot)
+			return ((uint)parameter.getFlags() & (uint)SemanticParameterFlags.THROWN) != 0;
+	}
+	return false;
+}
+
+/// Whether this call writes the receiver of a top-level receiver function explicitly.
+internal bool semanticSourceArgumentsIncludeThis(SyntaxTree* tree, SyntaxNodeDescriptor list,
+	SemanticSignatureDescriptor* signature)
+{
+	if (signature.getDeclarationForm() != SemanticCallableDeclarationForm.TOP_LEVEL_RECEIVER)
+		return false;
+	SyntaxNodeDescriptor call = tree.getParent(list.id);
+	SyntaxNodeDescriptor postfix = tree.getParent(call.id);
+	return bodyDirectNode(tree, postfix, SyntaxNodeKind.MEMBER_POSTFIX, 0).id == (SyntaxId)0;
+}
+
+/// Binds all source parameters, including compiler defaults, before any ABI expansion.
+internal void semanticBindSignatureSourceArguments(SemanticSignatureSet* signatures,
+	SemanticSignatureDescriptor* signature, SyntaxTree* tree, SyntaxNodeDescriptor list,
+	SemanticArgumentBinding* binding)
+{
+	SyntaxNodeDescriptor[] arguments = stackalloc SyntaxNodeDescriptor[semanticArgumentStorageCount(tree, list)];
+	uint count = semanticCollectArguments(tree, list, default, arguments[..]);
+	SemanticArgumentNames names = semanticSignatureArgumentNames(signatures, signature.getId(),
+		semanticSourceArgumentsIncludeThis(tree, list, signature));
+	names.includeCompilerSlots = true;
+	semanticBindArguments(tree, arguments[..], count, &names, SEMANTIC_ARGUMENT_BINDING_CAPACITY, binding);
+}
+
+/// The written argument for source parameter [ordinal], or uint.MAX when omitted.
+internal uint semanticSourceParameterArgument(SemanticSignatureSet* signatures,
+	SemanticSignatureDescriptor* signature, SyntaxTree* tree, SyntaxNodeDescriptor list,
+	SemanticArgumentBinding* binding, uint ordinal)
+{
+	uint slot = 0;
+	bool includeThis = semanticSourceArgumentsIncludeThis(tree, list, signature);
+	for (uint index = 0; index < signature.getParameterCount(); index++)
+	{
+		if (!includeThis && signatures.getParameter(signature.getId(), index).getKind() == SemanticParameterKind.THIS)
+			continue;
+		if (index == ordinal) return binding.getWritten(slot);
+		slot++;
+	}
+	return uint.MAX;
 }
 
 /// Marks actual candidate arities of a postponed call. Bit zero means one parameter, so the
@@ -538,7 +608,7 @@ internal uint semanticArgumentTypeStorageCount(SemanticSignatureSet* signatures,
 		if (maximum + receiver > capacity) capacity = maximum + receiver;
 	}
 	if (awaited && written + 1 > capacity) capacity = written + 1;
-	if (named && !postponed && signatures != null)
+	if (!postponed && signatures != null && (named || name.length != 0 || (uint)owner != 0))
 	{
 		uint candidate = name.length == 0 ? 0 : signatures.nextInvokerNamed(0, name);
 		for (uint index = 0; name.length == 0 ? index < signatures.getSignatureCount() : candidate != 0; index++)
@@ -549,9 +619,16 @@ internal uint semanticArgumentTypeStorageCount(SemanticSignatureSet* signatures,
 			if (matches)
 			{
 				uint count = 0;
+				bool compilerSlots = false;
 				for (uint ordinal = 0; ordinal < signature.getParameterCount(); ordinal++)
-					if (signatures.getParameter(signature.getId(), ordinal).getKind() == SemanticParameterKind.VALUE) count++;
-				if (count > capacity) capacity = count;
+				{
+					SemanticParameterKind kind = signatures.getParameter(signature.getId(), ordinal).getKind();
+					if (kind == SemanticParameterKind.VALUE || kind == SemanticParameterKind.WITHIN) count++;
+					compilerSlots = compilerSlots || kind == SemanticParameterKind.WITHIN
+						|| kind == SemanticParameterKind.SIZEOF || kind == SemanticParameterKind.TYPENAMEOF
+						|| kind == SemanticParameterKind.VTABLEOF;
+				}
+				if ((named || compilerSlots) && count > capacity) capacity = count;
 			}
 			if (name.length != 0) candidate = signatures.nextInvokerNamed(candidate, name);
 		}
