@@ -85,13 +85,16 @@ carries at most 16 arguments. Hard format limits are 65535 functions per module
 carries a 16-bit function number) and a 31-bit stride or allocation size.
 A conditional branch reaches at most 32767 instructions forward or 32768 back, and an
 unconditional jump 8388607 forward or 8388608 back; a function so long that a branch
-exceeds that range (about 1100 cases of a table-like `switch`) reports
+exceeds that range in a way the emitter cannot rearrange reports
 `BRANCH_RANGE_EXCEEDED` and asks for the function to be split.
 
 Every failure is a `CampWirDiagnostic` and publishes no module. A code names
 the cause: `FUNCTION_CAPACITY_EXCEEDED`, `REGISTER_CAPACITY_EXCEEDED`,
-`CALL_ARGUMENT_LIMIT`, `FORMAT_LIMIT` and `BRANCH_RANGE_EXCEEDED` are limits of the input size;
-`UNSUPPORTED_LOWERING` is reserved for a scalar or native calling convention
+`CALL_ARGUMENT_LIMIT` and `FORMAT_LIMIT` are limits of the input size;
+`BRANCH_RANGE_EXCEEDED` is a branch the format cannot reach: a conditional branch has a 16-bit
+displacement, so when its false target is farther the branch and the jump after it swap roles (the
+jump reaches 24 bits), and the code is reported only when the true target is out of range too, or
+a `BR_BOUND` edge is; `UNSUPPORTED_LOWERING` is reserved for a scalar or native calling convention
 that WIR has no form for; `INVALID_LOWERING` is an internal invariant failure
 that the caller reports as an internal error. `EMISSION_FAILED` covers a failed
 scratch allocation. Tests lower the limits through `CampWirEmissionLimits`.
