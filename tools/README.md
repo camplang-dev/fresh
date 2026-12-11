@@ -74,8 +74,9 @@ needed): every active golden as the testsuite compiles it (a standalone source i
 from a copy of its group folder, no standard library, the harness's global flags; commands `build -o`, `parse`,
 `analyze`, `metadata json`, `metadata camp` and `metadata emit`), the standard library with its tests and the three Ext
 packages (`build`, `test --list`, `metadata`), and the `probe-limits.sh` shapes (`build`). Each input is compiled in its
-own fixed directory below `tmp/compare-outputs/cmpwork`, so no output depends on a temporary name; the only normalization is that
-the absolute repository and install-root paths in diagnostic text become `<repo>` and `<home>`. The compiler under test is the
+own fixed directory below `tmp/compare-outputs/cmpwork`, so no output depends on a temporary name; the only normalizations are that
+the absolute repository and install-root paths in diagnostic text become `<repo>` and `<home>`, that the wall-clock time and the
+duration of a build progress line (printed when a build has several projects) become `<time>` and `<seconds>` (build steps also pass `--quiet`, so a progress line is rare), and that the compiler and build identity fields of a WIR image are zeroed before the file is hashed: the container's content hash, the build fingerprint text of the `module` metadata row, and the compile digest, full-input digest and checksum of the `BUILD_RECORD` section. They are named in one list (`EXCLUDED_WIR_FIELDS` in the script), both modes print them in one line, and every other byte of an image still counts. A manifest recorded before this change hashes whole images and differs from a new one in every successful `build`. The compiler under test is the
 installed `bin/campc` unless `--campc` names another; one that finds its own library (an installation beside its `bin`, or a
 `campc.ini` beside it) runs with no `CAMP_HOME`, and only one that cannot gets the scratch root `tmp/compare-outputs/home`, whose
 `lib/std` links to the library (a record taken with an installed compiler differs from one taken through that scratch root in the `ext-*` inputs: the library image is found, so `build` and `test --list` succeed). Two records at one commit give identical manifests. Compiler and Waystone module builds are excluded from the default corpus.

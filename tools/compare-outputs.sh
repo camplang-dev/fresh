@@ -169,6 +169,44 @@ def normalize(text):
         text = text.replace(path, label)
     return text.replace('\r\n', '\n')
 
+# The fields of a WIR image that name the compiler binary and the build, and nothing else. Each is listed once here; a
+# compiler that differs only in these still produces the same behaviour, so they are zeroed before the file is hashed.
+EXCLUDED_WIR_FIELDS = (
+    'container header content hash (bytes 60-91)',
+    'metadata module row: build_fingerprint text',
+    'build record: compile digest and full-input digest (CBR1 bytes 4-67)',
+    'build record: checksum (CBR1 bytes 160-191)',
+)
+
+def u32(b, o): return int.from_bytes(b[o:o + 4], 'little')
+def u64(b, o): return int.from_bytes(b[o:o + 8], 'little')
+
+def normalize_wir(data):
+    # Zeroes exactly EXCLUDED_WIR_FIELDS. A file that is not a well-formed WIR image is returned unchanged.
+    if data[:8] != b'WSTN\r\n\x1a\n' or len(data) < 96: return data
+    b = bytearray(data)
+    try:
+        b[60:92] = bytes(32)
+        directory = u64(b, 28)
+        for i in range(u32(b, 36)):
+            e = directory + i * 40
+            kind, off, size = u32(b, e), u64(b, e + 8), u64(b, e + 16)
+            if kind == 35 and size >= 192:
+                b[off + 4:off + 68] = bytes(64)
+                b[off + 160:off + 192] = bytes(32)
+            elif kind == 27:
+                tables, table_dir, string_dir, heap = u32(b, off + 16), u32(b, off + 36), u32(b, off + 48), u32(b, off + 52)
+                for t in range(tables):
+                    d = off + table_dir + t * 64
+                    if u32(b, d) != 0x1001 or u32(b, d + 20) < 1 or u32(b, d + 24) < 56: continue   # the module table, schema 1.6
+                    sid = u32(b, off + u32(b, d + 44) + 52)
+                    if sid == 0: continue
+                    start, length = u32(b, off + string_dir + (sid - 1) * 8), u32(b, off + string_dir + (sid - 1) * 8 + 4)
+                    b[off + heap + start:off + heap + start + length] = b'0' * length
+    except (IndexError, ValueError):
+        return data
+    return bytes(b)
+
 def run_step(argv, cwd, outputs, env):
     for f in outputs:
         if os.path.exists(os.path.join(cwd, f)): os.remove(os.path.join(cwd, f))
@@ -183,7 +221,7 @@ def run_step(argv, cwd, outputs, env):
         p = os.path.join(cwd, f)
         if os.path.exists(p):
             label = os.path.basename(f) if os.path.isabs(f) else f
-            with open(p, 'rb') as fh: files[label] = sha(fh.read())
+            with open(p, 'rb') as fh: files[label] = sha(normalize_wir(fh.read()))
     text = normalize(err.decode('utf-8', 'replace'))
     return {'rc': rc, 'stdout': sha(out) if out else '', 'stderr': sha(text.encode()) if text else '', 'files': files}, text
 
@@ -218,13 +256,13 @@ def prepare(item, work):
 def steps_for(item, build, source, outdir):
     id_, kind, info = item
     if kind == 'module':
-        return [('build', ['build', build, '-o', os.path.join(outdir, 'out.wir')], [os.path.join(outdir, 'out.wir')])]
+        return [('build', ['build', build, '--quiet', '-o', os.path.join(outdir, 'out.wir')], [os.path.join(outdir, 'out.wir')])]
     if kind == 'library':
-        return [('build', ['build', build, '-o', os.path.join(outdir, 'out.wir')], [os.path.join(outdir, 'out.wir')]),
+        return [('build', ['build', build, '--quiet', '-o', os.path.join(outdir, 'out.wir')], [os.path.join(outdir, 'out.wir')]),
                 ('test-list', ['test', build, '--list'], []),
                 ('metadata', ['metadata', 'json', build], []),
                 ('metadata-camp', ['metadata', 'camp', build], [])]
-    steps = [('build', ['build', build, '-o', 'out.wir'], ['out.wir'])]
+    steps = [('build', ['build', build, '--quiet', '-o', 'out.wir'], ['out.wir'])]
     if kind in ('standalone', 'project'):
         steps += [('parse', ['parse', build, '--result-format', 'json', '--diagnostics'], []),
                   ('metadata', ['metadata', 'json', build], []),
@@ -285,10 +323,11 @@ def record_manifest(directory):
         f.write('\n')
     version = subprocess.run([campc, '--version'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     meta = {'campc': campc, 'commit': git('rev-parse', 'HEAD'), 'tree': 'dirty' if git('status', '--porcelain', '--untracked-files=no') else 'clean',
-            'inputs': len(manifest), 'seconds': round(elapsed, 1), 'jobs': jobs, 'campc_banner': (version.stdout + version.stderr).strip()}
+            'excluded_wir_fields': list(EXCLUDED_WIR_FIELDS), 'inputs': len(manifest), 'seconds': round(elapsed, 1), 'jobs': jobs, 'campc_banner': (version.stdout + version.stderr).strip()}
     with open(os.path.join(directory, 'meta.json'), 'w', newline='\n') as f:
         json.dump(meta, f, indent=1, sort_keys=True); f.write('\n')
     print('recorded %d inputs in %.1f s: %s' % (len(manifest), elapsed, directory))
+    print('WIR fields excluded from the hashes (compiler and build identity): ' + '; '.join(EXCLUDED_WIR_FIELDS))
     return directory
 
 def default_tag():
