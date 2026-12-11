@@ -147,6 +147,8 @@ struct WirRuntimeCallbackBinding
 	WirRuntimeModule* loaded;
 	WirRuntimeHost* host;
 	Allocator* allocator;
+	WirRuntimeCallbackBinding* session;
+	nuint failed;
 }
 
 /// Reports interpreter lookup and instruction counters for one module.
@@ -1303,8 +1305,35 @@ long resumeRuntimeExecutionFrames(
 	// callbacks and the run's own nest in no order that restoring a previous binding could follow.
 	WirRuntimeCallbackBinding binding = { image, module, loaded, host, allocator };
 	bool published = context.callbackBinding == null;
+	WirRuntimeCallbackBinding[] moduleBindings = default;
+	finally delete moduleBindings;
 	if (published)
+	{
+		if (context.programModules.length != 0)
+		{
+			moduleBindings = new WirRuntimeCallbackBinding[context.programModules.length] { ? };
+			if (moduleBindings.elements == null)
+			{
+				trapRuntime(result, image, RESOURCE_LIMIT, (WirFunctionId)0, 0);
+				return 0;
+			}
+		}
+		binding.session = (escaped WirRuntimeCallbackBinding*)&binding;
 		context.callbackBinding = (escaped void*)&binding;
+		// A function value can outlive the frame that produced it. Every participating module keeps its
+		// binding until this execution segment ends, including while native code calls another module.
+		for (uint index = 0; index < context.programModules.length; index++)
+		{
+			WirRuntimeModule* participant = context.programModules[index].module;
+			if (participant == null || participant.context.callbackBinding != null)
+				continue;
+			WirRuntimeCallbackBinding participantBinding = { participant.image, &participant.bound, participant, host, allocator,
+				(escaped WirRuntimeCallbackBinding*)&binding };
+			// The table is borrowed only until this segment unpublishes every pointer below.
+			moduleBindings[index] = (escaped WirRuntimeCallbackBinding)participantBinding;
+			participant.context.callbackBinding = (escaped void*)&moduleBindings[index];
+		}
+	}
 	while (*frameCount > 0 && !result.trapped)
 	{
 		context.activeFrameDepth = *frameCount;
@@ -1316,18 +1345,11 @@ long resumeRuntimeExecutionFrames(
 		WirRuntimeContext* frameContext = frame.owner != null ? &frame.owner.context : context;
 		WirImageView frameImage = frame.owner != null ? frame.owner.image : image;
 		WirBoundModule* frameBound = frame.owner != null ? &frame.owner.bound : module;
-		WirRuntimeCallbackBinding frameBinding = { frameImage, frameBound, frameLoaded, host, allocator };
-		bool framePublished = false;
 		if (frameContext != context)
 		{
 			// The whole run counts against one instruction budget and honours one cancellation and deadline.
 			lendRuntimeExecutionControl(frameContext, context);
 			frameContext.activeFrameDepth = *frameCount;
-			if (frameContext.callbackBinding == null)
-			{
-				frameContext.callbackBinding = (escaped void*)&frameBinding;
-				framePublished = true;
-			}
 		}
 		WirRuntimeFrameTransition transition = default;
 		executeRuntimeFrame(
@@ -1343,8 +1365,6 @@ long resumeRuntimeExecutionFrames(
 		if (frameContext != context)
 		{
 			context.executedInstructions = frameContext.executedInstructions;
-			if (framePublished)
-				frameContext.callbackBinding = null;
 		}
 		if (debug != null && readRuntimeDebugState(debug) == WIR_DEBUG_STATE_PAUSED)
 			break;
@@ -1453,7 +1473,18 @@ long resumeRuntimeExecutionFrames(
 		caller.registerInitialized[returnRegister] = true;
 	}
 	if (published)
+	{
+		for (uint index = 0; index < context.programModules.length; index++)
+		{
+			WirRuntimeModule* participant = context.programModules[index].module;
+			if (participant == null || participant.context.callbackBinding != (void*)&moduleBindings[index])
+				continue;
+			participant.context.callbackBinding = null;
+			participant.context.callbackFailed = false;
+		}
 		context.callbackBinding = null;
+		context.callbackFailed = false;
+	}
 	return finalValue;
 }
 
@@ -3600,7 +3631,7 @@ long invokeRuntimeNativeCall(
 			return 0;
 	}
 	// A callback that trapped while native code ran ends the call.
-	if (context.callbackFailed)
+	if (context.callbackFailed || runtimeCallbackSessionFailed(context))
 	{
 		context.callbackFailed = false;
 		status = TargetOperationStatus.INVOCATION_FAILED;
@@ -3957,7 +3988,7 @@ void runRuntimeCallback(WirRuntimeContext* context, TargetCallbackData* data, ul
 {
 	TargetFfiValue none = default;
 	WirRuntimeCallbackBinding* binding = (WirRuntimeCallbackBinding*)context.callbackBinding;
-	if (binding == null || context.callbackFailed)
+	if (binding == null || context.callbackFailed || runtimeCallbackSessionFailed(context))
 	{
 		writeTargetCallbackResult(block, &none);
 		return;
@@ -4004,7 +4035,7 @@ void runRuntimeCallback(WirRuntimeContext* context, TargetCallbackData* data, ul
 		decoded = readTargetCallbackArguments(block, values.elements, parameterCount, &returned) && !callbackResult.trapped;
 	if (!decoded)
 	{
-		context.callbackFailed = true;
+		failRuntimeCallback(context);
 		writeTargetCallbackResult(block, &none);
 		return;
 	}
@@ -4032,7 +4063,7 @@ void runRuntimeCallback(WirRuntimeContext* context, TargetCallbackData* data, ul
 			WIR_RUNTIME_MAX_FRAME_COUNT, incoming.elements, parameterCount, null, &callbackResult);
 	if (callbackResult.trapped || callbackResult.longjmpActive)
 	{
-		context.callbackFailed = true;
+		failRuntimeCallback(context);
 		recordForeignRuntimeTrap(context, thread, &callbackResult);
 		writeTargetCallbackResult(block, &none);
 		return;
@@ -4046,6 +4077,22 @@ void runRuntimeCallback(WirRuntimeContext* context, TargetCallbackData* data, ul
 	else
 		returned.integer = value;
 	writeTargetCallbackResult(block, &returned);
+}
+
+// A callback can belong to a different module from the native import that invokes it. Its failure must
+// stop that import and its enclosing callbacks, rather than remain in the callback owner's context.
+bool runtimeCallbackSessionFailed(WirRuntimeContext* context)
+{
+	WirRuntimeCallbackBinding* binding = (WirRuntimeCallbackBinding*)context.callbackBinding;
+	return binding != null && binding.session != null && atomicCompareExchange(&binding.session.failed, 0, 0) != 0;
+}
+
+void failRuntimeCallback(WirRuntimeContext* context)
+{
+	context.callbackFailed = true;
+	WirRuntimeCallbackBinding* binding = (WirRuntimeCallbackBinding*)context.callbackBinding;
+	if (binding != null && binding.session != null)
+		atomicCompareExchange(&binding.session.failed, 0, 1);
 }
 
 WirDiagnosticCode runtimeFfiDiagnostic(TargetOperationStatus status)
