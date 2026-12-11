@@ -222,6 +222,12 @@ Bundled Std builds in the compiler installation's `lib/std/bin/<native target>[_
 installation is read-only it falls back to `build/deps/std_static/` of the consumer. Package sources, payloads and
 locks are not build outputs.
 The native C tree and canonical header are under `build/src/<module-name>/`.
+A module's static library for a flagset lives once in the module's own folder, `bin/<target>[_<variants>][_<flags>]_static_<PROFILE>/`,
+and every consumer with that flagset links it. The folder name carries the settled flag names, not their formulas. The compiled
+objects are kept under the digest of the generated C tree, the toolchain and the target's facts: a consumer that writes
+`FAST=true||false` where another wrote `FAST=true` regenerates the C (its image differs), finds the same tree and reuses the objects;
+only the archive and the manifest are written again. A formula over target facts (`FAST=SYSABI_DARWIN`) writes
+those facts into the tree's per-target settings, so its tree is a different one even where the value is the same.
 With `--verify`, a damaged native publication refuses reuse. Rebuild a source producer explicitly;
 for a fixed portable image, remove its derived cache directory and rebuild the
 consumer. The original image and package payload stay intact.
