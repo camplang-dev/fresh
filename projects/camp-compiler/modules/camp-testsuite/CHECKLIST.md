@@ -54,7 +54,7 @@ Each group keeps its own checklist beside its goldens, with every ID and its his
 - [14. Callable values and explicit ascription](goldens/14-callables/CHECKLIST.md) — 40 entries, 38 checked
 - [15. Interfaces, ascription, slot precedence, and conformance](goldens/15-interfaces/CHECKLIST.md) — 44 entries, 42 checked; explicit escaped-interface struct slot/accessor covered (hq#790)
 - [16. Abstract and virtual class hierarchies](goldens/16-hierarchies/CHECKLIST.md) — 39 entries, 39 checked
-- [17. Construction, storage, deletion, and allocators](goldens/17-lifecycle/CHECKLIST.md) — 56 entries, 54 checked
+- [17. Construction, storage, deletion, and allocators](goldens/17-lifecycle/CHECKLIST.md) — 56 entries, 54 checked; constructor argument conversions included
 - [18. Shadow classes](goldens/18-shadow/CHECKLIST.md) — 28 entries, 27 checked
 - [19. Ordinary statements and explicit error channels](goldens/19-statements/CHECKLIST.md) — 33 entries, 33 checked
 - [20. Deferred: structured error handling and cleanup control flow](goldens/20-cleanup/CHECKLIST.md) — 23 entries, 23 checked
