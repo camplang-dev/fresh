@@ -88,6 +88,8 @@ names the two options (`--name conflicts with --name given earlier at the same l
 is the earlier value. The same value twice is accepted. A command-line `--explicit-requires` or `--implicit-requires` and
 one in the build file named on the command line are at one level too, so different modes are `BUILD_CONFLICTING_OPTION`
 (the bootstrap rejects them the same way); a command-line `--requires` joins the module requirement of the build file's own.
+The same precedence applies to `--explicit-within` and `--implicit-within`. They select the root module's default
+allocation policy; a per-file `#within` overrides that default. Each dependency and the standard library keeps its own policy.
 A command-line `--sourcefile-paths` is at the same level as
 the build file's, so a different style conflicts too (`campc: --sourcefile-paths conflicts with --sourcefile-paths
 from the build file`). `--test-output-dir` and `--test-result-format` may be given twice: the same value is accepted
