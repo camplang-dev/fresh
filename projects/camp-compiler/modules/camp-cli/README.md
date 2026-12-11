@@ -673,10 +673,9 @@ and the Windows `kernel32` library are loaded by name, and the same provider
 named twice is one provider. A `.wir` records the `--import` lines of its own build in `camp.imports`
 (see *Native providers of an image* below), so the standard library supplies its providers itself and `campc` adds none.
 
-`run` starts the program's entry without arguments. An entry that takes a
-scalar argument, such as `int main(int)`, is refused with `ENTRY_INVALID`;
-other entry shapes remain structured unsupported-entry diagnostics until their
-own language/runtime stages.
+`run` starts the program's entry without arguments. The entry forms are the four of semantics 02 (`int` or
+`void` result, no parameters or one `string[]`); a `main` of any other shape, such as `int main(int)`, is no entry
+and the build reports `ENTRY_INVALID`. A `string[]` entry is not started by `run` yet and reports the same code.
 
 ## Parse
 

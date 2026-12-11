@@ -67,9 +67,8 @@ not scan files or restore packages. The returned `Compilation` owns every
 graph-selected syntax tree and the symbol/type/signature/body/lowering state
 that produced its `PackageWirArtifact`. The artifact is verified portable WIR;
 `copyWir()` is all-or-nothing and its identity records graph, semantic,
-configuration, and entry identities, and a constant in place of a target's fingerprint (a portable image names no target). The B7.9 entry contract
-supports `int main()` and `int main(int)`, with caller-provided scalar arguments
-in declaration order. The entry is the root module's one `main` of that shape, wherever it is written: a `main`
+configuration, and entry identities, and a constant in place of a target's fingerprint (a portable image names no target). The entry
+forms are the four of semantics 02: `int` or `void` result, and no parameters or one `string[]`. The entry is the root module's one `main` of that shape, wherever it is written: a `main`
 in a namespace is as much an entry as one in the global namespace (ticket 1a85). When several are written, a `main`
 of the global namespace wins; otherwise a namespaced one declared `@symbol("main")` wins; several of the same rank
 report `ENTRY_AMBIGUOUS` at the last of them, in every build. (Beta has no explicit library mode: a root that declares
