@@ -71,7 +71,8 @@ status, a hash of stdout, the complete diagnostic text (stderr, in order) and a 
 are modified; `--tag` overrides), `compare BASELINE` records again and lists every input whose record differs with the
 diagnostic diff, and `list` prints the input ids. The corpus drives `campc` directly (no `camp-testsuite` change is
 needed): every active golden as the testsuite compiles it (a standalone source in a one-source project, a project root
-from a copy of its group folder, no standard library, the harness's global flags; commands `build -o`, `parse`,
+or a cross-module golden folder, found as the harness finds it, from a copy of its group folder and built through its source
+references, no standard library, the harness's global flags; commands `build -o`, `parse`,
 `analyze`, `metadata json`, `metadata camp` and `metadata emit`), the standard library with its tests and the three Ext
 packages (`build`, `test --list`, `metadata`), and the `probe-limits.sh` shapes (`build`). Each input is compiled in its
 own fixed directory below `tmp/compare-outputs/cmpwork`, so no output depends on a temporary name; the only normalizations are that

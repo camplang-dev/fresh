@@ -21,8 +21,9 @@
 # The corpus is compile only; nothing is executed. Each input is compiled with the compiler's own commands and its
 # record holds, per step: the exit status, a hash of stdout, the complete stderr (the diagnostics, in order) and a hash
 # of every file the step writes. Inputs:
-#   golden-*   every active camp-testsuite golden, a standalone source or a project root, built as the testsuite
-#              builds it (no standard library, the harness's global flags): steps build, parse, analyze, metadata
+#   golden-*   every active camp-testsuite golden, a standalone source, a project root or a cross-module folder (built
+#              through its source references), built as the testsuite builds it (no standard library, the harness's
+#              global flags): steps build, parse, analyze, metadata
 #   std-lib    the standard library with its tests: build, test --list, metadata
 #   ext-*      the three Ext packages with their tests: build, test --list, metadata
 #   probe-*    the tools/probe-limits.sh shapes at the language limits and one past them: build
@@ -36,7 +37,7 @@ if [ $# -lt 1 ] || [ "$1" = "-h" ] || [ "$1" = "--help" ]; then sed -n '2,34p' "
 repo_root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 PY=python3; command -v python3 > /dev/null 2>&1 || PY=python
 exec "$PY" -I - "$repo_root" "$@" <<'PYEOF'
-import difflib, hashlib, json, os, shutil, subprocess, sys, time
+import difflib, hashlib, json, os, re, shutil, subprocess, sys, time
 from concurrent.futures import ThreadPoolExecutor
 
 repo = sys.argv[1]
@@ -126,6 +127,15 @@ def golden_inputs():
                 first = header(path)
                 if not first.startswith('# //!expected'): continue
                 items.append(('golden-' + name[:-10], 'project', {'group': group, 'file': name, 'mode': first[len('# //!expected'):].strip()}))
+            elif '.' not in name and name != 'bin' and os.path.isdir(path):
+                # A folder without a dot is a cross-module golden, as the testsuite harness reads it: the root build file
+                # inside it is named like the folder. It is built here through its source references only (the harness
+                # also runs it once more against compiled references).
+                root = os.path.join(path, name + '.campbuild')
+                if not os.path.isfile(root): continue
+                first = header(root)
+                if not first.startswith('# //!expected'): continue
+                items.append(('golden-' + name, 'project', {'group': group, 'file': name + '/' + name + '.campbuild', 'mode': first[len('# //!expected'):].strip()}))
     return items
 
 def probe_inputs():
@@ -167,6 +177,9 @@ def normalize(text):
     # Absolute paths of the repository and of the install root are machine specific; nothing else is rewritten.
     for path, label in ((home, '<home>'), (repo, '<repo>'), (os.path.realpath(home), '<home>'), (os.path.realpath(repo), '<repo>')):
         text = text.replace(path, label)
+    # The progress lines of a build of several projects begin with the wall-clock time and end with the duration.
+    text = re.sub(r'(?m)^\d\d:\d\d:\d\d ', '<time> ', text)
+    text = re.sub(r'(?m)^(<time> (?:done in|failed after) )[0-9.]+s$', r'\g<1><seconds>s', text)
     return text.replace('\r\n', '\n')
 
 # The fields of a WIR image that name the compiler binary and the build, and nothing else. Each is listed once here; a
@@ -238,8 +251,11 @@ def prepare(item, work):
         # A project golden runs from a copy of its group folder: every build file opts out of the standard library, and
         # the root gets the global flags (as the harness adds them to the root's text).
         shutil.copytree(os.path.join(goldens, info['group']), work, dirs_exist_ok=True)
-        for f in os.listdir(work):
-            if f.endswith('.campbuild'):
+        for folder, dirs, names in os.walk(work):
+            dirs.sort()
+            for n in sorted(names):
+                if not n.endswith('.campbuild'): continue
+                f = os.path.relpath(os.path.join(folder, n), work).replace(os.sep, '/')
                 text = read(os.path.join(work, f))
                 if not text.endswith('\n'): text += '\n'
                 text += '--nostdlib\n'
