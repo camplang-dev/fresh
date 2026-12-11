@@ -99,10 +99,14 @@ boundary.
   ABI are checked before C compilation; unqualified externs must have one provider (or use the C driver's libraries).
   On Windows, inspection maps DLL resources without running their entry points and checks the selected machine.
 - `campNativeRunProgram` runs a built program with this process's streams and returns its exit code.
+- `campNativeResolveTargetName` reads a native target name (`clang-macos-x64`, `gcc-linux-x64`, `msvc-windows-x64`) into the
+  catalog platform it builds for, or says that a plain platform name names no compiler and gives the name to use.
+  `campNativeCompilerTargetName` and `campNativeHostCompilerTargetName` go the other way, for folders and messages. Every
+  other call here takes the platform (`macos-x64`, with `_VARIANT` suffixes), as the catalog names it.
 
 On Windows the native default (`--target host`) follows the MSVC developer
 environment: `VSCMD_ARG_TGT_ARCH`, then `Platform` if the first is blank,
-then OS bitness. Both explicit `windows-x86` and `windows-x64` builds are
+then OS bitness. Both explicit `msvc-windows-x86` and `msvc-windows-x64` builds are
 available. A matching environment is reused; otherwise Waystone locates and
 runs `vcvarsall.bat` for the requested architecture and applies the captured
 settings only to compiler/linker children. `CAMP_VCVARSALL` and

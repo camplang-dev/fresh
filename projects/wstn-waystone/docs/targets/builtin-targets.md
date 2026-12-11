@@ -44,6 +44,24 @@ descriptors for other targets remain available to binding, materialization, and
 AOT. Keeping Windows X16 visible but explicitly unavailable for execution and
 AOT allows its type and call specifications to exercise compiler binding.
 
+## Native target names
+
+A native build names a C compiler as well as a platform, as the bootstrap spells it. The catalog keeps the platform names
+above for facts, layouts and the `settings/<target>.h` files of a C tree; only `campc --target`, build files and the
+native folders (`bin/<native target>[_<variants>][_<flags>][_static|_shared]_<PROFILE>/`) use the native names:
+
+| Platform | Native target |
+|---|---|
+| `macos-x64`, `macos-arm64` | `clang-macos-x64`, `clang-macos-arm64` |
+| `linux-x64-glibc`, `linux-x86-glibc` | `gcc-linux-x64`, `gcc-linux-x86` |
+| `linux-x64-musl`, `linux-x86-musl` | `gcc-linux-x64-musl`, `gcc-linux-x86-musl` |
+| `windows-x64`, `windows-x86` | `msvc-windows-x64`, `msvc-windows-x86` |
+| `windows-x16` | `msvc-win16-x86` |
+| `wasi` | `wasm32-wasi` |
+
+`host` selects the host's default compiler. A plain platform name is refused with the native target to use. The bootstrap's
+`wasm32-emscripten` is not a Waystone platform and is not accepted.
+
 ## Variants and validation
 
 Every Windows target has a `charset` dimension with `ansi` and `unicode`. For

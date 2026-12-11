@@ -218,7 +218,7 @@ Native builds of everything the build's own projects do not make go side by side
 consumer's target folder: `build/deps/<module>[_<version>]_<static|shared>/`. An installed package adds its version, a path-named `.wir` or the bundled library adds none. Nothing nests, so a
 shared package's private dependencies sit beside it rather than inside it. A folder is the artifact directory itself:
 its files are the library, its `.wir`, manifest and input record directly, with the toolchain work in `build/`.
-Bundled Std builds in the compiler installation's `lib/std/bin/<target>[_<flags>]_static_<PROFILE>/`; if that
+Bundled Std builds in the compiler installation's `lib/std/bin/<native target>[_<flags>]_static_<PROFILE>/`; if that
 installation is read-only it falls back to `build/deps/std_static/` of the consumer. Package sources, payloads and
 locks are not build outputs.
 The native C tree and canonical header are under `build/src/<module-name>/`.
@@ -263,13 +263,18 @@ canonical program); compiler or runtime failure is `1`, and command misuse is
   stamp is removed before regeneration and written last. A build never writes an object or a log into it. `-o` does not apply and `run --target c99` has nothing to
   run. Source delivery supports static references. A shared reference is refused with a diagnostic naming hq#801,
   which tracks portable delivery of separate shared scopes.
-- `--target host` or a target of the catalog: a native program or library. `build` makes the tree as above, compiles and links
-  it with the target's C toolchain and puts a program at the top of `bin/<target>[_<flags>]_<PROFILE>/` (`-o` names the
+- `--target host` or a native target: a native program or library. A native target names its C compiler and its platform,
+  as the bootstrap spells it: `clang-macos-x64`, `clang-macos-arm64`, `gcc-linux-x64`, `gcc-linux-x86`,
+  `gcc-linux-x64-musl`, `gcc-linux-x86-musl`, `msvc-windows-x64`, `msvc-windows-x86`, `msvc-win16-x86` and `wasm32-wasi`.
+  `host` is the host's default compiler. A plain platform name such as `macos-x64` is refused with the name to use:
+  `target 'macos-x64' names no C compiler; use clang-macos-x64`. The catalog, the C trees' `settings/<target>.h` files and
+  `--variant` lookups keep the platform names. `build` makes the tree as above, compiles and links
+  it with the target's C toolchain and puts a program at the top of `bin/<native target>[_<flags>]_<PROFILE>/` (`-o` names the
   file instead). The objects, the libraries of referenced modules and the tool logs are in that folder's `build/`, and the
   artifact is built in `build/product/` and moved to its place when the toolchain has succeeded, so a module may be named
   `lib` or `obj`; one named `build` is refused, because its file would be that folder. A program is `<name>` (`<name>.exe` for
   Windows). A library (`--artifact static` or `shared`) uses a separate
-  `bin/<target>[_<flags>]_static_<PROFILE>/` or `bin/<target>[_<flags>]_shared_<PROFILE>/` folder.
+  `bin/<native target>[_<flags>]_static_<PROFILE>/` or `bin/<native target>[_<flags>]_shared_<PROFILE>/` folder.
   Native flag suffixes use the selected target's facts when comparing final values with their defaults.
   It is `lib<name>.a` (`<name>.lib` for Windows), `lib<name>.dylib` or
   `lib<name>.so` (`<name>.dll`, with its import library `<name>.lib`). Its one public header is
@@ -308,7 +313,7 @@ writes, recognized by their names alone; direct destinations preserve unrelated 
   reused by interpreted `run`. Portable output has no profile and no link kind. Each project reference keeps its own
   result beside its own build file, with its selected configuration. `-o` names only the root project's output.
   A read-only project artifact directory uses the same-named folder under the root project's output root.
-- `bin/c99[_<flags>]/<name>/` holds each module's C tree and `bin/<target>[_<flags>][_static|_shared]_<PROFILE>/` the
+- `bin/c99[_<flags>]/<name>/` holds each module's C tree and `bin/<native target>[_<flags>][_static|_shared]_<PROFILE>/` the
   native program or library, as above, with `build/deps/` holding the dependency libraries it needs.
 - `campc run` and `campc test` use referenced projects' own portable artifact directories, and write test files to
   `bin/wir[_<flags>]_TEST/` (`campc cover`: `..._COVER/`; see "Artifact directory").
@@ -334,7 +339,7 @@ Shared-runtime copies are checked by content even when compilation and linking a
 explicit `-o` executable. Private producer input records may be discarded before provider selection. Missing
 publications fail the build; content damage is checked with `--verify`.
 
-Artifact folders are recognized from catalog targets, the build graph's flag names, library kind and profile; no folder
+Artifact folders are recognized from native targets, the build graph's flag names, library kind and profile; no folder
 carries a hash or an ownership marker. `clean --target X` removes `bin/X…/` whole, including partial output and any user
 files placed inside it. A bare `clean` removes every recognized folder of the project graph, then the output root if
 nothing else is left in it. Unrelated folder names and arbitrary nested folders are preserved.
@@ -398,7 +403,7 @@ command line's names replace the build file's, which replace those of `#build` l
 selected target (`--target`, else the host); an unknown name, or two different names of one group, is an error. The root
 project's choice applies to every project it references, whose own `--variant` is not read. A `--variant` takes no
 condition. Portable WIR is the same for every variant, so a `.wir` build only checks the names. A native build with a
-variant that is not the default has its own folder, `bin/<target>_<variant>[_<flags>]_<PROFILE>/`; naming the default
+variant that is not the default has its own folder, `bin/<native target>_<variant>[_<flags>]_<PROFILE>/`; naming the default
 is the same as naming nothing. `build --target c99` writes one tree for every target, so its names are looked up among
 the variants of all targets and apply to each target that has them; a name that is every such target's default changes
 nothing, and any other puts the tree in `bin/c99_<variant>[_<flags>]/` and records it in the tree's stamp (`variants

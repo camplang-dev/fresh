@@ -68,8 +68,8 @@ not relax the basename-only rule for native binary files.
 
 Computed Camp publications include the header row, and graph consumers require it.
 Their static and shared binaries live in separate
-`bin/<target>[_flags]_static_<PROFILE>/` and
-`bin/<target>[_flags]_shared_<PROFILE>/` folders. Both refer to the same
+`bin/<native target>[_flags]_static_<PROFILE>/` and
+`bin/<native target>[_flags]_shared_<PROFILE>/` folders. Both refer to the same
 `../c99[_flags]/NAME/NAME.h`, whose bytes depend only on the source and configured
 flags. The header is generated from the portable closure and every eligible
 target; each module owns its whole C tree under its generated file-stem spelling,
