@@ -43,7 +43,7 @@ Each group keeps its own checklist beside its goldens, with every ID and its his
 - [03. Literals, scalar expressions, constants, and nominal values](goldens/03-values/CHECKLIST.md) — 62 entries, 59 checked
 - [04. Arrays, optionals, grouped values, and expanded storage](goldens/04-storage/CHECKLIST.md) — 77 entries, 74 checked
 - [05. Calls, named arguments, defaults, output slots, and discards](goldens/05-calls/CHECKLIST.md) — 47 entries, 41 checked
-- [06. Overloads, receivers, extensions, and receiver-relative types](goldens/06-extensions/CHECKLIST.md) — 37 entries, 37 checked
+- [06. Overloads, receivers, extensions, and receiver-relative types](goldens/06-extensions/CHECKLIST.md) — 37 entries, 37 checked; explicit mutable getter receivers covered by 06-1-10/11 (hq#947)
 - [07. Named properties, index-aware calls, and ranges](goldens/07-properties/CHECKLIST.md) — 28 entries, 25 checked
 - [08. Prepared results](goldens/08-prep/CHECKLIST.md) — 31 entries, 27 checked
 - [09. Interpolated text](goldens/09-interpolation/CHECKLIST.md) — 27 entries, 25 checked
