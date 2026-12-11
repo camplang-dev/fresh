@@ -61,7 +61,7 @@ Each group keeps its own checklist beside its goldens, with every ID and its his
 - [21. Deferred: lambdas and owned callable contexts](goldens/21-lambdas/CHECKLIST.md) — 44 entries, 44 checked
 - [22. Deferred: async, await, resumers, and postpone](goldens/22-async/CHECKLIST.md) — 54 entries, 54 checked
 - [23. Deferred: iterator types, generators, and iterator foreach](goldens/23-iterators/CHECKLIST.md) — 48 entries, 48 checked
-- [24. Attributes, diagnostics, API contracts, and non-language boundaries](goldens/24-attributes/CHECKLIST.md) — 77 entries, 45 checked
+- [24. Attributes, diagnostics, API contracts, and non-language boundaries](goldens/24-attributes/CHECKLIST.md) — 78 entries, 46 checked
 
 ## 25. Specification conflicts, review boundaries, and source coverage
 
