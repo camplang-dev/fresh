@@ -184,9 +184,11 @@ name. The selected target context re-queries that name when invoking the import;
 no concrete invocation-plan key is stored in the record or packed into flags,
 so target-owned plan keys retain their complete unsigned 32-bit width. For a
 WIR-module import, the same offset-24 field keeps its ordinary module name. The offset-20 field of a WIR-module import is zero or a string ID: the version of the provider the importer was built against (Camp writes the provider's interface fingerprint). The loader's caller compares it with the provider's own version; the verifier only requires the string to exist. An import record of kind
-`SYMBOL_GLOBAL` (source `WIR_MODULE` only) names a global of the importing module in its `global` field
+`SYMBOL_GLOBAL` names a global of the importing module in its `global` field
 (offset 16) and no function; that global has no initializer and takes the storage of the provider's export of
-that name. An `EXPORTS` record of kind `SYMBOL_GLOBAL` names the exported global in its `global` field
+that name (source `WIR_MODULE`) or of the data symbol of that name in a native library (source `NATIVE_LIBRARY`: the
+offset-20 field names the library, the offset-28 field the symbol, the calling convention is `CDECL`, the offset-24
+field and the flags are zero). An `EXPORTS` record of kind `SYMBOL_GLOBAL` names the exported global in its `global` field
 (offset 16).
 
 | Case | Reader result |
