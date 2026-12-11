@@ -56,6 +56,9 @@ public enum WirRuntimeLinkStatus
 	/// A module requirement of an image is false under the selected facts. The failure's detail holds the requirement
 	/// and each false contribution.
 	REQUIREMENT_UNSATISFIED,
+	/// A global an image imports from a native library has no storage: the library cannot be opened, holds no such data
+	/// symbol, or more than one provider holds it. The failure's detail holds the library and the symbol.
+	UNRESOLVED_NATIVE_DATA,
 }
 
 /// Binds trusted verification to one exact WIR byte sequence.
@@ -104,6 +107,9 @@ public struct WirRuntimeLinkRequest
 	WirTarget target;
 	/// Trusts input contents; bounds, identities, target binding and import compatibility are still checked.
 	bool skipVerification;
+	/// The providers the host opened for native imports, or null when it named none. A global that an image imports from
+	/// a native library takes the address of the library's data symbol, found through it.
+	TargetNativeImportSession* nativeImports;
 }
 
 /// Records one startup-evaluated constant selected during binding.
@@ -742,7 +748,28 @@ internal WirRuntimeLinkResult linkWirRuntimeModulesInContext(
 			delete program;
 			return { ALLOCATION_FAILED, null, inputIndex, RESOURCE_LIMIT };
 		}
-		fillRuntimeGlobalImports(program, infos, (uint)request.modules.length, order, position, request, importedGlobals);
+		// The globals that name another module's storage come first, then those that name a native library's data.
+		uint nativeGlobalCount = countRuntimeNativeGlobalImports(infos[inputIndex].image, runtimeInputFacts(request, inputIndex));
+		uint moduleGlobalCount = (uint)importedGlobals.length - nativeGlobalCount;
+		fillRuntimeGlobalImports(program, infos, (uint)request.modules.length, order, position, request,
+			importedGlobals[..moduleGlobalCount]);
+		WirRuntimeNativeGlobalFailure nativeFailure = default;
+		if (nativeGlobalCount != 0 && !resolveRuntimeNativeGlobalImports(infos[inputIndex].image,
+			runtimeInputFacts(request, inputIndex), request.nativeImports, importedGlobals, moduleGlobalCount, &nativeFailure))
+		{
+			delete program;
+			WirRuntimeLinkDetail unresolved = default;
+			unresolved.present = true;
+			unresolved.importIndex = nativeFailure.importIndex;
+			unresolved.providerIndex = uint.MAX;
+			unresolved.providerNameLength = nativeFailure.libraryLength;
+			unresolved.linkNameLength = nativeFailure.entryLength;
+			for (uint character = 0; character < nativeFailure.libraryLength; character++)
+				unresolved.providerName[character] = nativeFailure.library[character];
+			for (uint character = 0; character < nativeFailure.entryLength; character++)
+				unresolved.linkName[character] = nativeFailure.entry[character];
+			return { UNRESOLVED_NATIVE_DATA, null, inputIndex, runtimeNativeGlobalDiagnostic(nativeFailure.status), unresolved };
+		}
 		WirLoadedModuleCreateResult loaded = runtime.loadVerified(
 			request.modules[inputIndex].bytes,
 			request.target,
@@ -803,12 +830,103 @@ uint countRuntimeGlobalImports(
 	for (uint importIndex = 0; importIndex < section.entryCount(); importIndex++)
 	{
 		nuint offset = importIndex * WIR_IMPORT_RECORD_SIZE;
-		if ((WirImportSource)bytes[offset + 5] == WIR_MODULE && (WirSymbolKind)bytes[offset + 4] == SYMBOL_GLOBAL
+		if (((WirImportSource)bytes[offset + 5] == WIR_MODULE || (WirImportSource)bytes[offset + 5] == NATIVE_LIBRARY)
+			&& (WirSymbolKind)bytes[offset + 4] == SYMBOL_GLOBAL
 			&& evaluateRuntimeImportCondition(infos[inputIndex].image, bytes, offset,
 				runtimeInputFacts(request, inputIndex)) != WirPredicateEvaluationStatus.FALSE)
 			count++;
 	}
 	return count;
+}
+
+/// What stopped the resolution of the data symbol of a native library that an image imports as a global.
+internal struct WirRuntimeNativeGlobalFailure
+{
+	TargetOperationStatus status;
+	uint importIndex;
+	fixed char[WIR_RUNTIME_LINK_MODULE_NAME_CAPACITY] library;
+	uint libraryLength;
+	fixed char[WIR_RUNTIME_LINK_NAME_CAPACITY] entry;
+	uint entryLength;
+}
+
+// Counts the active imports of [image] that make a global the storage of a native library's data symbol.
+internal uint countRuntimeNativeGlobalImports(WirImageView image, const WirFactAssignment[] facts)
+{
+	WirSectionView section;
+	if (!image.findSection(IMPORTS, out section))
+		return 0;
+	const byte[] bytes = section.payload();
+	uint count = 0;
+	for (uint importIndex = 0; importIndex < section.entryCount(); importIndex++)
+	{
+		nuint offset = importIndex * WIR_IMPORT_RECORD_SIZE;
+		if ((WirImportSource)bytes[offset + 5] == NATIVE_LIBRARY && (WirSymbolKind)bytes[offset + 4] == SYMBOL_GLOBAL
+			&& evaluateRuntimeImportCondition(image, bytes, offset, facts) != WirPredicateEvaluationStatus.FALSE)
+			count++;
+	}
+	return count;
+}
+
+// Finds the storage of each data symbol of a native library that [image] imports as a global, and lists the global and
+// the symbol's address from [start] on. The symbols are looked up through [session] and, for a library it does not
+// hold, by name. Returns false with the failure when one cannot be found.
+internal bool resolveRuntimeNativeGlobalImports(
+	WirImageView image,
+	const WirFactAssignment[] facts,
+	TargetNativeImportSession* session,
+	WirRuntimeGlobalImport[] imports,
+	uint start,
+	WirRuntimeNativeGlobalFailure* failure)
+{
+	WirSectionView section;
+	if (!image.findSection(IMPORTS, out section))
+		return true;
+	const byte[] bytes = section.payload();
+	uint filled = start;
+	for (uint importIndex = 0; importIndex < section.entryCount() && filled < imports.length; importIndex++)
+	{
+		nuint offset = importIndex * WIR_IMPORT_RECORD_SIZE;
+		if ((WirImportSource)bytes[offset + 5] != NATIVE_LIBRARY || (WirSymbolKind)bytes[offset + 4] != SYMBOL_GLOBAL
+			|| evaluateRuntimeImportCondition(image, bytes, offset, facts) == WirPredicateEvaluationStatus.FALSE)
+			continue;
+		fixed char[WIR_RUNTIME_LINK_MODULE_NAME_CAPACITY] library = default;
+		fixed char[WIR_RUNTIME_LINK_NAME_CAPACITY] entry = default;
+		uint libraryLength;
+		uint entryLength;
+		copyRuntimeImageString(image, (WirStringId)runtimeLinkU32(bytes, offset + 20), library, out libraryLength);
+		copyRuntimeImageString(image, (WirStringId)runtimeLinkU32(bytes, offset + 28), entry, out entryLength);
+		// An `extern` with no named provider is emitted against `__camp_unqualified`.
+		const char[] provider = library[..libraryLength];
+		if (provider.compareTo("__camp_unqualified") == 0)
+			provider = default;
+		long address = 0;
+		TargetOperationStatus status = findTargetNativeDataSymbol(session, provider, entry[..entryLength], out address);
+		if (status != TargetOperationStatus.OK || address == 0)
+		{
+			failure.status = status == TargetOperationStatus.OK ? TargetOperationStatus.SYMBOL_NOT_FOUND : status;
+			failure.importIndex = importIndex;
+			failure.libraryLength = libraryLength;
+			failure.entryLength = entryLength;
+			for (uint character = 0; character < libraryLength; character++)
+				failure.library[character] = library[character];
+			for (uint character = 0; character < entryLength; character++)
+				failure.entry[character] = entry[character];
+			return false;
+		}
+		imports[filled++] = { (WirGlobalId)runtimeLinkU32(bytes, offset + 16), address };
+	}
+	return true;
+}
+
+// The diagnostic of a native data symbol that could not be found.
+internal WirDiagnosticCode runtimeNativeGlobalDiagnostic(TargetOperationStatus status)
+{
+	if (status == TargetOperationStatus.LIBRARY_NOT_FOUND)
+		return NATIVE_LIBRARY_NOT_FOUND;
+	if (status == TargetOperationStatus.AMBIGUOUS_PROVIDER)
+		return NATIVE_PROVIDER_AMBIGUOUS;
+	return NATIVE_SYMBOL_NOT_FOUND;
 }
 
 // Lists, for the module at [position] of the initialization order, the storage of each global it imports: the address

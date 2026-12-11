@@ -75,7 +75,7 @@ failure has no handle on which to retain an error; inspect its return value.
 | `WSTN_RUNTIME_INVALID_ARGUMENT` | -1 | A required pointer, argument count or import table is invalid. |
 | `WSTN_RUNTIME_ALLOCATION_FAILED` | -2 | The allocator refused a request or the memory limit was reached. |
 | `WSTN_RUNTIME_INVALID_IMAGE` | -3 | The image could not be read, verified or bound for the host. |
-| `WSTN_RUNTIME_IMPORT_NOT_FOUND` | -4 | An active native import has no host table entry. |
+| `WSTN_RUNTIME_IMPORT_NOT_FOUND` | -4 | An active native import has no host table entry. An image that imports a native library's data symbol as a global is refused with this code too: the import table holds functions only. |
 | `WSTN_RUNTIME_FUNCTION_NOT_FOUND` | -5 | The requested export name or function ID was not found. |
 | `WSTN_RUNTIME_EXECUTION_STOPPED` | -6 | Execution stopped without a runtime trap. |
 | `WSTN_RUNTIME_SIGNATURE_MISMATCH` | -7 | An import's signature differs from the supplied text. |
