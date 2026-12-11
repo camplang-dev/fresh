@@ -310,7 +310,10 @@ canonical program); compiler or runtime failure is `1`, and command misuse is
   outside the C-tree output root, its manifest omits the optional header row and no `.inputs` cache record is kept.
   Automatic graph references use computed in-root publications with both; a missing record requests a producer build.
   A shared library holds its selected static closure. A static library holds one image; its consumers link its dependencies
-  separately. `run` builds a program and runs it with this process's streams;
+  separately, and no merged archive of a program's modules is published. A C program that links a multi-module Camp
+  program statically links every module's library from that module's own `static` folder, the standard library
+  included, with each module's header: the library of a module that uses another comes before the other's, and
+  `std` comes last. The portable C tree's `README.md` lists the order for its providers. `run` builds a program and runs it with this process's streams;
   its exit status is the command's. A failed or cancelled build leaves no artifact there, and a missing toolchain is an error
   that names `campc run`, which runs the program without one. Not available yet (B10N.8): a target other than the host's,
   `--arg`, `-f`, and `test` and `cover` for any native target.
