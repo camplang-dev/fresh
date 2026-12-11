@@ -46,6 +46,11 @@ an extension when naming a raw input at the drive root with no directory part.
 ## The target set
 
 `toolchainProfileForTarget` resolves a built-in catalog target's C profile and architecture without discovering tools.
+Each catalog platform has one C compiler in the shipped table, and its native target name spells the compiler
+(`clang-macos-x64`, `gcc-linux-x64`, `msvc-windows-x64`; `wasm32-wasi`). `resolveToolchainCompilerTargetName` reads such a name into the
+platform and the compiler word, and `getToolchainCompilerTargetName` writes it. The platform's own compiler is the default row; a
+test can add a second one with `registerToolchainFixtureCompiler(platform, word, pathPrefix)`: it has the platform's profile and
+machine, and its tools are searched for in `pathPrefix` before the program search path. The shipped table never holds one.
 `computeToolchainTargetSet` lists the catalog targets a build can produce C
 for. A target is eligible when it has a toolchain profile (macOS x64 and arm64,
 Windows x86 and x64, glibc Linux x86 and x64, WASI), its native build is
