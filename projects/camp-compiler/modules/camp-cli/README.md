@@ -313,7 +313,10 @@ canonical program); compiler or runtime failure is `1`, and command misuse is
   separately, and no merged archive of a program's modules is published. A C program that links a multi-module Camp
   program statically links every module's library from that module's own `static` folder, the standard library
   included, with each module's header: the library of a module that uses another comes before the other's, and
-  `std` comes last. The portable C tree's `README.md` lists the order for its providers. `run` builds a program and runs it with this process's streams;
+  `std` comes last. The portable C tree's `README.md` lists its provider archives in link order.
+  The immediate native build of a static C tree publishes the requested module's archive. Build each provider
+  as its own module and supply its archive to the consumer after the archives that depend on it.
+  `run` builds a program and runs it with this process's streams;
   its exit status is the command's. A failed or cancelled build leaves no artifact there, and a missing toolchain is an error
   that names `campc run`, which runs the program without one. Not available yet (B10N.8): a target other than the host's,
   `--arg`, `-f`, and `test` and `cover` for any native target.
