@@ -27,11 +27,14 @@ See `../../docs/targets/catalog-lifecycle.md` for ownership and thread-safety
 rules and `../../docs/targets/extension-abi-v1.md` for the native handshake.
 Generated tests, fixture libraries, and binaries remain in ignored `bin/`.
 
-Build fixture libraries before the extension tests:
+Build fixture libraries for the test executable's architecture before running
+the extension tests. On Linux, run `./tools/build-extension-fixtures.sh x64`
+or `./tools/build-extension-fixtures.sh x86`. On macOS, pass `x64` or `arm64`.
 
-```sh
-./tools/build-extension-fixtures.sh
+```powershell
+powershell -File tools/build-extension-fixtures.ps1 -Architecture x64
 ```
 
-Windows uses `tools/build-extension-fixtures.ps1` from a Visual Studio native
-tools environment.
+On Windows, pass `x64` or `x86`. The script locates the Visual Studio C tools
+and configures its own child environment. Both scripts default to `x64` and
+write to `bin/fixtures/<architecture>/`.
