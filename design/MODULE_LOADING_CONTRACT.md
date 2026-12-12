@@ -296,8 +296,8 @@ depend on:
 *Spelling (B9.5):* the encoding is the canonical Camp source projection of the public interface
 (`camp-metadata`, `computeCampInterfaceFingerprint`), hashed after the module name and the major version of
 `camp.api`; the 64-hex-character result is the `interface_fingerprint` column of the module row (schema 1.6).
-It leaves out documentation text, bodies, internal declarations, source locations and
-anything not part of what a consumer reads. Documentation is left out because the
+It leaves out documentation text, bodies, mutable global initializers, internal declarations,
+source locations and anything outside the interface. Documentation is left out because the
 fingerprint is checked at load time (5.3): a provider rebuilt with only a documentation
 change must not make every compiled consumer fail with `INTERFACE_MISMATCH`. A consumer
 that is a project reference still rebuilds on a documentation change through the build
