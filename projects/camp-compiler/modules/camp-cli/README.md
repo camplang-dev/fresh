@@ -32,7 +32,7 @@ at most `DEBUG_MODULE_LIMIT` referenced builds.
 ```sh
 campc build PROJECT.campbuild            # writes bin/wir/NAME.wir (see `--target` below)
 campc build -o OUTPUT.wir PROJECT.campbuild
-campc run PROJECT.campbuild
+campc run PROJECT.campbuild [-- ARG ...]
 campc test PROJECT.campbuild --list
 campc run hello.camp
 campc --version
@@ -246,7 +246,11 @@ An interpreted `run` builds or reuses the root project's portable WIR by the sam
 `build`. Its build record compares stored keys and requires the output to exist; `--verify` checks its contents. The current invocation
 supplies the selected dependency images. The compiler service selects the host target, creates one
 persistent in-memory Waystone execution session, starts it with the program arguments, and resumes
-that same session through paused events until the entry completes. This invokes no C compiler or
+that same session through paused events until the entry completes. The entry may return `int` or
+`void` and take no parameters or one `string[]` parameter. For a string-array entry, `args[0]`
+is the spelling of the input on the command line. Subsequent entries are the arguments after `--`,
+including empty strings and values that begin with `-`. The separator itself is omitted.
+This invokes no C compiler or
 Waystone process. The whole language the compiler lowers is runnable; a source error, an
 unsupported entry signature or a target that lacks a capability produces
 structured compiler diagnostics before an artifact or session is published.
@@ -779,7 +783,9 @@ WIR file. Compiler maintainers own it (see `tools/README.md`). Revisit and remov
 this exception when the Camp test runner can launch an installed executable with
 controlled OS arguments and captured streams without a host script.
 
-`campc run FILE.wir` loads the modules the image imports from, as a run of the project does: the `-r` files named on
+`campc run FILE.wir [-- ARG ...]` uses the entry recorded by the compiler in the image. Rebuild
+images that lack the entry record with the current compiler. A saved program accepts the same
+arguments as a project run. It loads the modules the image imports from, as a run of the project does: the `-r` files named on
 the command line, and `std.wir` when the image imports `std`, found by the lookup above (`CAMP_HOME`, `campc.ini`, the
 installation beside `bin`). It reads the `camp.imports` lines of the image and of every module it loads, and accepts
 `--import` for the consumer's providers; see *Native providers of an image*. A run that ends in a trap prints the trap's

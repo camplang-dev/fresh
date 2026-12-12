@@ -266,15 +266,14 @@ public escaped byte[] readCampCliWirBytes(string path, out IoError resultError, 
 /// `campc run FILE.wir`: a thin artifact-execution path -- optionally verify, then
 /// execute directly through the Waystone runtime with the same CLI log
 /// sink `campc run PROJECT` installs. This does not reimplement the
-/// Waystone runtime or recreate `campc run PROJECT`'s Camp-level entry
-/// discovery: it always selects the host interpretation target and
-/// Waystone's own default entry function (function 1) unless the image
-/// names one `main`.
+/// Waystone runtime. It runs the entry recorded by the Camp compiler
+/// on the host interpretation target.
 internal CampCliResult runCampCliWirFileCommand(
 	CompilerService* service,
 	CampCliOptions* options,
 	CampCliWriters writers,
 	CancellationToken* cancellation = null,
+	const string[] runArguments = default,
 	within allocator)
 {
 	bool timingModule = options.timing != null && options.timing.beginModule(options.input);
@@ -345,13 +344,24 @@ internal CampCliResult runCampCliWirFileCommand(
 			options.progressModule = options.progress.module(name[..(name.length - 4)], directory);
 		campCliProgressStep(options, writers, "up to date");
 	}
-	return runCampCliWirImage(service, options, writers, bytes, references, cancellation);
+	return runCampCliWirImage(service, options, writers, bytes, references, cancellation, runArguments);
 }
 
 // Executes a captured root image against the dependencies selected for this invocation.
 internal CampCliResult runCampCliWirImage(CompilerService* service, CampCliOptions* options, CampCliWriters writers,
-	const byte[] bytes, CampCliReferences* references, CancellationToken* cancellation = null, within allocator)
+	const byte[] bytes, CampCliReferences* references, CancellationToken* cancellation,
+	const string[] runArguments, within allocator)
 {
+	CampProgramEntry entry;
+	CampProgramEntryStatus status = readCampProgramEntry(bytes, out entry);
+	if (status != CampProgramEntryStatus.OK)
+	{
+		CompilerDiagnosticCode diagnostic = status == CampProgramEntryStatus.MISSING
+			? CompilerDiagnosticCode.WIR_ENTRY_MISSING : CompilerDiagnosticCode.WIR_ENTRY_SIGNATURE_INVALID;
+		writers.error.write("campc: ");
+		writers.error.writeLine(compilerDiagnosticCodeText(diagnostic));
+		return { 1, FAILED, 0, default, false, TRAPPED, diagnostic };
+	}
 	fixed CompilerWirFileReference[CAMP_CLI_MAX_COMPILED_REFERENCES] imported = default;
 	for (uint referenceIndex = 0; referenceIndex < references.count; referenceIndex++)
 		imported[referenceIndex] = {
@@ -367,7 +377,7 @@ internal CampCliResult runCampCliWirImage(CompilerService* service, CampCliOptio
 			options.nativeImportNames[importIndex], options.nativeImportPaths[importIndex] };
 	CampCliLogSink* logSink = new CampCliLogSink(writers.error) finally delete;
 	CompilerWirFileExecution* execution = service.createWirFileExecution(
-		bytes, campCliResolveWirEntryFunction(bytes), imported[..references.count],
+		bytes, entry.function, imported[..references.count],
 		consumerImports[..options.nativeImportCount], cancellation,
 		campCliMakeExecutionOptions(logSink, options.logLimit), campCliTargetSelection(options));
 	finally releaseCompilerWirFileExecution(execution);
@@ -383,7 +393,7 @@ internal CampCliResult runCampCliWirImage(CompilerService* service, CampCliOptio
 	ExecutionSession* session = execution.getSession();
 	finishCampCliProgress(options, writers, true);
 	if (options.timing != null) options.timing.phase(CampCliTimingPhase.EXECUTION);
-	ExecutionResult executed = session.start(cancellation);
+	ExecutionResult executed = startCampCliProgram(session, options, cancellation, runArguments);
 	while (executed.getEvent() == PAUSED)
 		executed = session.resume(cancellation);
 	if (!executed.succeeded())
@@ -403,74 +413,20 @@ internal CampCliResult runCampCliWirImage(CompilerService* service, CampCliOptio
 	return { (int)executed.getExitCode(), OK, 0, default, false, executed.getEvent(), executed.getDiagnostic() };
 }
 
-/// Finds the function a module exports as `main` (module loading contract 3, rule 6), then a function named
-/// `main`, or returns 1 (Waystone's own default entry) when neither exists.
-uint campCliResolveWirEntryFunction(const byte[] bytes)
+// The input spelling is argv[0], even when source inputs were normalized for the build.
+ExecutionResult startCampCliProgram(ExecutionSession* session, CampCliOptions* options,
+	CancellationToken* cancellation, const string[] runArguments, within allocator)
 {
-	Wstn::WirReadResult read = Wstn::readWirImage(bytes);
-	if (!read.succeeded())
-		return 1;
-	Wstn::WirSectionKind exportsKind = Wstn::WirSectionKind.EXPORTS;
-	Wstn::WirSectionView exportSection = default;
-	Wstn::WirSectionKind exportStringsKind = Wstn::WirSectionKind.STRINGS;
-	Wstn::WirSectionView exportStrings = default;
-	if (read.image.findSection(exportsKind, out exportSection)
-		&& read.image.findSection(exportStringsKind, out exportStrings))
-	{
-		const byte[] exportBytes = exportSection.payload();
-		for (uint index = 0; index < exportSection.entryCount(); index++)
-		{
-			nuint offset = (nuint)index * Wstn::WIR_EXPORT_RECORD_SIZE;
-			uint exportName = campCliReadU32(exportBytes, offset + 20);
-			uint exportFunction = campCliReadU32(exportBytes, offset + 12);
-			if (exportName != 0 && exportFunction != 0 && campCliWirStringEquals(exportStrings, exportName, "main"))
-				return exportFunction;
-		}
-	}
-	Wstn::WirSectionKind functionsKind = Wstn::WirSectionKind.FUNCTIONS;
-	Wstn::WirSectionView functionSection = default;
-	if (!read.image.findSection(functionsKind, out functionSection))
-		return 1;
-	Wstn::WirSectionKind stringsKind = Wstn::WirSectionKind.STRINGS;
-	Wstn::WirSectionView stringSection = default;
-	if (!read.image.findSection(stringsKind, out stringSection))
-		return 1;
-	const byte[] functionBytes = functionSection.payload();
-	for (uint index = 0; index < functionSection.entryCount(); index++)
-	{
-		nuint offset = (nuint)index * Wstn::WIR_FUNCTION_RECORD_SIZE;
-		uint nameId = campCliReadU32(functionBytes, offset + 4);
-		if (nameId != 0 && campCliWirStringEquals(stringSection, nameId, "main"))
-			return campCliReadU32(functionBytes, offset);
-	}
-	return 1;
+	const char[] input = options.programInput.length == 0 ? options.input : options.programInput;
+	string name = copyCampCliText(input) finally delete;
+	string[] arguments = new string[runArguments.length + 1] finally delete;
+	if (name == null || arguments.elements == null)
+		return { RESOURCE_LIMIT, TRAPPED, 0, CompilerDiagnosticCode.EXECUTION_FAILED };
+	arguments[0] = (escaped string)name;
+	for (nuint index = 0; index < runArguments.length; index++)
+		arguments[index + 1] = (escaped string)runArguments[index];
+	return session.startProgram(arguments, cancellation);
 }
-
-bool campCliWirStringEquals(Wstn::WirSectionView stringSection, uint id, const char[] expected)
-{
-	const byte[] bytes = stringSection.payload();
-	nuint offset = 0;
-	for (uint index = 1; index <= stringSection.entryCount(); index++)
-	{
-		uint length = campCliReadU32(bytes, offset);
-		offset += 4;
-		if (index == id)
-		{
-			if (length != expected.length)
-				return false;
-			for (uint character = 0; character < length; character++)
-				if ((char)bytes[offset + character] != expected[character])
-					return false;
-			return true;
-		}
-		offset += length;
-	}
-	return false;
-}
-
-uint campCliReadU32(const byte[] bytes, nuint offset) =>
-	(uint)bytes[offset] | ((uint)bytes[offset + 1] << 8)
-		| ((uint)bytes[offset + 2] << 16) | ((uint)bytes[offset + 3] << 24);
 
 internal CampCliResult runCampCliCompilationCommand(
 	CompilerService* service,
@@ -478,6 +434,7 @@ internal CampCliResult runCampCliCompilationCommand(
 	CampCliOptions* options,
 	CampCliWriters writers,
 	CancellationToken* cancellation = null,
+	const string[] runArguments = default,
 	within allocator)
 {
 	bool timingModule = options.timing != null && options.timing.beginModule(options.input);
@@ -588,7 +545,7 @@ internal CampCliResult runCampCliCompilationCommand(
 		.wantsWirOutput = wantsWirOutput,
 		.defaultOutput = defaultOutput != null
 	};
-	return prepareCampCliProject(&prepare);
+	return prepareCampCliProject(&prepare, runArguments);
 }
 
 // Borrows the loaded project; the caller retains its input buffers through compilation.
@@ -684,7 +641,7 @@ bool tryBuildCampCliCachedNative(const CampCliPrepareProjectRequest* input, Reso
 	return true;
 }
 
-CampCliResult prepareCampCliProject(const CampCliPrepareProjectRequest* input, within Allocator* allocator)
+CampCliResult prepareCampCliProject(const CampCliPrepareProjectRequest* input, const string[] runArguments, within Allocator* allocator)
 {
 	CompilerService* service = input.service;
 	Workspace* workspace = input.workspace;
@@ -957,7 +914,7 @@ CampCliResult prepareCampCliProject(const CampCliPrepareProjectRequest* input, w
 						writeCampCliFailure(writers.error, "cached run image changed", FAILED);
 						return { 1, FAILED };
 					}
-					return runCampCliCachedProgram(service, options, writers, cached.bytes, references, cachedIdentity, cancellation);
+					return runCampCliCachedProgram(service, options, writers, cached.bytes, references, cachedIdentity, cancellation, runArguments);
 				}
 				return { 0, OK, 0, cachedIdentity, true };
 			}
@@ -990,7 +947,7 @@ CampCliResult prepareCampCliProject(const CampCliPrepareProjectRequest* input, w
 		.testCache = testCache,
 		.interpretedRun = interpretedRun
 	};
-	CampCliResult compiled = compileCampCliProject(&compile);
+	CampCliResult compiled = compileCampCliProject(&compile, runArguments);
 	actionCompleted = compiled.exitCode == 0;
 	return compiled;
 }
@@ -1018,7 +975,7 @@ struct CampCliCompileProjectRequest
 	bool interpretedRun;
 }
 
-CampCliResult compileCampCliProject(const CampCliCompileProjectRequest* input, within Allocator* allocator)
+CampCliResult compileCampCliProject(const CampCliCompileProjectRequest* input, const string[] runArguments, within Allocator* allocator)
 {
 	CompilerService* service = input.service;
 	CampCliOptions* options = input.options;
@@ -1229,26 +1186,26 @@ CampCliResult compileCampCliProject(const CampCliCompileProjectRequest* input, w
 				writeCampCliFailure(writers.error, "run image", FAILED);
 				return { 1, FAILED };
 			}
-			return runCampCliCachedProgram(service, options, writers, image.bytes, references, identity, cancellation);
+			return runCampCliCachedProgram(service, options, writers, image.bytes, references, identity, cancellation, runArguments);
 		}
 		if (written.exitCode == 0)
 			written = { 0, OK, 0, identity, true };
 		return written;
 	}
-	return runCampCliCompiledProgram(compilation, options, writers, cancellation, identity);
+	return runCampCliCompiledProgram(compilation, options, writers, cancellation, identity, runArguments);
 }
 
 
 internal CampCliResult runCampCliCachedProgram(CompilerService* service, CampCliOptions* options,
 	CampCliWriters writers, const byte[] image, CampCliReferences* references, PackageWirIdentity identity,
-	CancellationToken* cancellation, within allocator)
+	CancellationToken* cancellation, const string[] runArguments, within allocator)
 {
 	if ((uint)identity.getEntrySymbol() == 0)
 	{
 		writers.error.write("campc: root module does not declare int main()\n");
 		return { 1, FAILED };
 	}
-	CampCliResult result = runCampCliWirImage(service, options, writers, image, references, cancellation);
+	CampCliResult result = runCampCliWirImage(service, options, writers, image, references, cancellation, runArguments);
 	result.identity = identity;
 	result.hasPackageWirIdentity = true;
 	return result;
@@ -1256,7 +1213,8 @@ internal CampCliResult runCampCliCachedProgram(CompilerService* service, CampCli
 
 // Runs an already compiled program after build and publication decisions are complete.
 internal CampCliResult runCampCliCompiledProgram(Compilation* compilation, CampCliOptions* options,
-	CampCliWriters writers, CancellationToken* cancellation, PackageWirIdentity identity, within Allocator* allocator)
+	CampCliWriters writers, CancellationToken* cancellation, PackageWirIdentity identity,
+	const string[] runArguments, within Allocator* allocator)
 {
 	// A root without `main` is a library: it builds, but there is nothing to run.
 	if ((uint)identity.getEntrySymbol() == 0)
@@ -1298,7 +1256,7 @@ internal CampCliResult runCampCliCompiledProgram(Compilation* compilation, CampC
 	ExecutionSession* session = created.getSession();
 	finally releaseExecutionSession(session);
 	finishCampCliProgress(options, writers, true);
-	ExecutionResult executed = session.start(cancellation);
+	ExecutionResult executed = startCampCliProgram(session, options, cancellation, runArguments);
 	while (executed.getEvent() == PAUSED)
 		executed = session.resume(cancellation);
 	if (!executed.succeeded())

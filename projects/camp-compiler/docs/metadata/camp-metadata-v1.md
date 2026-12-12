@@ -382,6 +382,23 @@ them. `use` has one row per `--use` line of the project's build file, in file or
 and an optional `:static`, `:shared` or `:api` suffix); `ordinal` is the row's index. The rows are not part of the interface
 fingerprint, but the image's content hash covers them, so a changed manifest is a changed package file.
 
+## `camp.entry` table
+
+`camp.entry` (set tag `0x43454E54`, major 1, minor 0, preservable) records the selected
+entry of an ordinary portable program. The compiler omits it from libraries, packages,
+metadata-only images and test harnesses. It does not contribute to the public API fingerprint.
+
+The `entry` table (tag `0x2101`) has exactly one row with two non-null cells.
+
+| Column | Physical type | Meaning |
+|---|---|---|
+| `function` | `WIR_REF32` (`FUNCTION`) | Nonzero ID of a function defined in this image. |
+| `arguments` | `U32` | `0` for no source parameters or `1` for one `string[]` parameter. |
+
+The runner validates a nonvariadic function returning WIR `i32` or `void`. Form `0` requires
+no WIR parameters. Form `1` requires a pointer and a native unsigned length, in that order.
+A program image without this record needs to be rebuilt before it can run.
+
 ## Representative WIRS shape
 
 WIRS represents metadata as exact physical records, so the hexadecimal bytes,
