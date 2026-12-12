@@ -311,12 +311,22 @@ def service_file(shared, diagnostics, members):
                'internal inline uint LAST_COMPILER_DIAGNOSTIC_MESSAGE = %d;\n\n' % max(o for o, _ in named if o < 1000))
     out.append('/// Returns the catalog entry of `code`, or an entry with an empty name for a code the catalog\n'
                '/// does not know.\n')
-    out.append('internal CompilerDiagnosticEntry compilerDiagnosticEntry(CompilerDiagnosticCode code)\n{\n'
-               '\tswitch (code)\n\t{\n')
-    for d in diagnostics:
-        out.append('\t\tcase %s: return { %s, %s, %s, %s };\n' % (
-            d['code'], d['message'] or 'NONE', quote(d['code']), quote(d['text']), d['severity']))
-    out.append('\t\tdefault: return { NONE, "", "", ERROR };\n\t}\n}\n')
+    # Keep each generated entry switch bounded as the catalog grows.
+    entries_per_switch = 256
+    entry_groups = [diagnostics[start:start + entries_per_switch]
+                    for start in range(0, len(diagnostics), entries_per_switch)]
+    out.append('internal CompilerDiagnosticEntry compilerDiagnosticEntry(CompilerDiagnosticCode code)\n{\n')
+    for index in range(1, len(entry_groups)):
+        out.append('\tif ((uint)code < %du)\n\t\treturn compilerDiagnosticEntryGroup%d(code);\n'
+                   % (index * entries_per_switch, index - 1))
+    out.append('\treturn compilerDiagnosticEntryGroup%d(code);\n}\n' % (len(entry_groups) - 1))
+    for index, group in enumerate(entry_groups):
+        out.append('\nCompilerDiagnosticEntry compilerDiagnosticEntryGroup%d(CompilerDiagnosticCode code)\n{\n'
+                   '\tswitch (code)\n\t{\n' % index)
+        for d in group:
+            out.append('\t\tcase %s: return { %s, %s, %s, %s };\n' % (
+                d['code'], d['message'] or 'NONE', quote(d['code']), quote(d['text']), d['severity']))
+        out.append('\t\tdefault: return { NONE, "", "", ERROR };\n\t}\n}\n')
     out.append('\n/// Returns the text of a message template that has one fixed wording, or an empty string for a template\n'
                '/// whose text the caller builds.\n')
     out.append('internal const char[] compilerMessageText(CompilerDiagnosticMessage message)\n{\n\tswitch (message)\n\t{\n')
