@@ -393,7 +393,11 @@ build fingerprints. The option requires a native target.
 Repeat `--runtime-path DIRECTORY` on the command line, in a build file, or in a `#build` directive to add loader
 search directories to native executables and shared libraries on Linux and macOS. Paths starting with `$ORIGIN`,
 `@loader_path`, or `@executable_path` pass through to the linker. Other relative paths are resolved from the working
-directory, build file, or source file that supplies the option. The option has no effect on Windows.
+directory, build file, or source file that supplies the option. The generated C99 Makefile carries the same explicit
+paths for Linux and macOS. Loader-relative forms apply to their corresponding platform. Windows ignores this option.
+A native build warns once for each external shared-library path it cannot reach through the output's loader search.
+On macOS this check uses the library's install name. If no inspection tool is available, use verbose output to see
+that the check was skipped.
 
 The build-argument grammar also reserves `--framework`/`-f`, `--reference`/`-r`,
 and `--include`; each currently gives an explicit owning-stage
