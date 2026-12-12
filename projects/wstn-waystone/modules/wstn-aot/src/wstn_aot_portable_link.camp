@@ -371,8 +371,226 @@ internal TargetAotStatus markWirAotAbsentProviders(const WirAotPortableInput[] i
 					target.id);
 				target.absentOn = predicates.allTargets() & ~defined.trueOn;
 			}
+		TargetAotStatus conventionStatus = checkWirAotLinkedConventions(
+			links, provider, &inputs[provider], &conditions,
+			predicates, catalog, targets, buildFacts, diagnostics);
+		if (conventionStatus != OK)
+			return conventionStatus;
 	}
 	return OK;
+}
+
+TargetAotStatus checkWirAotLinkedConventions(
+	WirAotPortableLink[] links, uint provider, const WirAotPortableInput* input, WirEntitySelector* providerConditions,
+	WirAotPortablePredicates* providerPredicates, TargetCatalog* catalog, ToolchainTargetSet* targets,
+	const WirFactAssignment[] buildFacts, WirDiagnosticList* diagnostics, within allocator)
+{
+	ulong providerBit = (ulong)1 << (int)provider;
+	WirImageView providerImage = links[provider].view;
+	bool deferredProvider = providerImage.requiresFeature(WirFeature.CONDITIONAL_CALL_CONVENTIONS);
+	WirAotPortablePredicates* companionPredicates = null;
+	finally delete companionPredicates;
+	WirEntitySelector companionConditions = default;
+	finally companionConditions.release();
+	if (deferredProvider && input.apiAssociation.present && input.apiAssociation.portable)
+	{
+		WirAotPortablePredicateResult prepared = prepareWirAotPortablePredicates(providerImage, catalog, targets, buildFacts);
+		if (prepared.code != OK)
+		{
+			diagnostics.add({ ERROR, prepared.code });
+			return prepared.code == EMITTER_CAPACITY_EXCEEDED || prepared.code == CONDITION_RESOURCE_LIMIT
+				? RESOURCE_LIMIT : UNSUPPORTED;
+		}
+		companionPredicates = prepared.predicates;
+		companionConditions = createWirEntitySelector(providerImage, default, true);
+		if (companionConditions.allocationFailed())
+		{
+			diagnostics.add({ ERROR, CONDITION_RESOURCE_LIMIT });
+			return RESOURCE_LIMIT;
+		}
+	}
+	for (uint index = 0; index < links.length; index++)
+	{
+		WirAotPortableLink* consumer = &links[index];
+		if ((!deferredProvider && !consumer.view.requiresFeature(WirFeature.CONDITIONAL_CALL_CONVENTIONS))
+			|| (wirAotPortableProviders(consumer) & providerBit) == 0)
+			continue;
+		WirAotPortablePredicateResult prepared = prepareWirAotPortablePredicates(consumer.view, catalog, targets, buildFacts);
+		if (prepared.code != OK)
+		{
+			diagnostics.add({ ERROR, prepared.code });
+			return prepared.code == EMITTER_CAPACITY_EXCEEDED || prepared.code == CONDITION_RESOURCE_LIMIT
+				? RESOURCE_LIMIT : UNSUPPORTED;
+		}
+		WirAotPortablePredicates* consumerPredicates = prepared.predicates finally delete;
+		WirEntitySelector consumerConditions = createWirEntitySelector(consumer.view, default, true);
+		finally consumerConditions.release();
+		if (consumerConditions.allocationFailed())
+		{
+			diagnostics.add({ ERROR, CONDITION_RESOURCE_LIMIT });
+			return RESOURCE_LIMIT;
+		}
+		if (hasWirAotExternalProvider(input))
+		{
+			TargetAotStatus status = checkWirAotSelectedExternalBindings(consumer, provider + 1, providerImage,
+				&consumerConditions, consumerPredicates, companionPredicates != null ? &companionConditions : providerConditions,
+				companionPredicates != null ? companionPredicates : providerPredicates, diagnostics);
+			if (status != OK)
+				return status;
+			continue;
+		}
+		for (uint function = 1; function < consumer.functions.length; function++)
+		{
+			const WirAotPortableTarget* imported = &consumer.functions[function];
+			if (imported.image != provider + 1)
+				continue;
+			WirFunctionTypeView from = default;
+			WirFunctionTypeView to = default;
+			bool fromTyped = findWirDefinedFunctionType(consumer.view, (WirFunctionId)function, out from);
+			bool toTyped = findWirDefinedFunctionType(providerImage, (WirFunctionId)imported.id, out to);
+			WirAotPredicateTargets present = evaluateWirAotFunctionTargets(&consumerConditions, consumerPredicates,
+				consumer, function);
+			ulong active = present.trueOn & ~imported.absentOn;
+			WirAotLinkedConventions comparison = {
+				consumer.view, &consumerConditions, consumerPredicates,
+				providerImage, providerConditions, providerPredicates, active,
+			};
+			if (active != 0 && !wirAotLinkedFunctionConventionsMatch(&comparison,
+				fromTyped ? &from : null, toTyped ? &to : null, 0))
+			{
+				WirDiagnosticLocation location = { FUNCTION, FUNCTIONS, (WirFunctionId)function, 0, 0 };
+				diagnostics.add({ ERROR, comparison.unknown ? PREDICATE_UNKNOWN_FACT : TYPE_MISMATCH, location });
+				return UNSUPPORTED;
+			}
+		}
+	}
+	return OK;
+}
+
+struct WirAotLinkedConventions
+{
+	WirImageView left;
+	WirEntitySelector* leftConditions;
+	WirAotPortablePredicates* leftPredicates;
+	WirImageView right;
+	WirEntitySelector* rightConditions;
+	WirAotPortablePredicates* rightPredicates;
+	ulong active;
+	bool unknown;
+}
+
+bool wirAotLinkedFunctionConventionsMatch(WirAotLinkedConventions* comparison,
+	const WirFunctionTypeView* left, const WirFunctionTypeView* right, uint depth)
+{
+	bool deferred = (left != null && wirFunctionConventionIsDeferred(comparison.left, left))
+		|| (right != null && wirFunctionConventionIsDeferred(comparison.right, right));
+	if (left == null || right == null)
+		return !deferred;
+	if (depth == 8)
+		return false;
+	if (deferred)
+	{
+		WirAotConventionTargets from = wirAotFunctionConventionTargets(comparison.left,
+			comparison.leftConditions, comparison.leftPredicates, left, comparison.active);
+		WirAotConventionTargets to = wirAotFunctionConventionTargets(comparison.right,
+			comparison.rightConditions, comparison.rightPredicates, right, comparison.active);
+		comparison.unknown = (from.unresolved | to.unresolved) != 0;
+		ulong agreed = (from.targetDefault & to.targetDefault) | (from.cdecl & to.cdecl) | (from.stdcall & to.stdcall);
+		if (agreed != comparison.active
+			|| ((left.getFlags() ^ right.getFlags()) & WIR_FUNCTION_TYPE_FLAG_VARIADIC) != 0)
+			return false;
+	}
+	uint parameters = left.getParameterCount();
+	if (parameters != right.getParameterCount())
+		return !deferred;
+	for (uint index = 0; index < parameters; index++)
+		if (!wirAotLinkedPointerConventionsMatch(comparison, left.getParameterType(index), right.getParameterType(index), depth))
+			return false;
+	return wirAotLinkedPointerConventionsMatch(comparison, left.getReturnType(), right.getReturnType(), depth);
+}
+
+bool wirAotLinkedPointerConventionsMatch(WirAotLinkedConventions* comparison, WirTypeId left, WirTypeId right, uint depth)
+{
+	WirFunctionTypeView from = default;
+	WirFunctionTypeView to = default;
+	bool fromTyped = findWirPointeeFunctionType(comparison.left, left, out from);
+	bool toTyped = findWirPointeeFunctionType(comparison.right, right, out to);
+	return wirAotLinkedFunctionConventionsMatch(comparison, fromTyped ? &from : null, toTyped ? &to : null, depth + 1);
+}
+
+TargetAotStatus checkWirAotSelectedExternalBindings(const WirAotPortableLink* consumer, uint provider,
+	WirImageView providerImage, WirEntitySelector* consumerConditions, WirAotPortablePredicates* consumerPredicates,
+	WirEntitySelector* providerConditions, WirAotPortablePredicates* providerPredicates,
+	WirDiagnosticList* diagnostics, within allocator)
+{
+	WirSectionView consumerArms;
+	WirSectionView providerArms;
+	uint consumerCount = consumer.view.findSection(FUNCTION_CONVENTION_ARMS, out consumerArms)
+		? consumerArms.entryCount() : 0;
+	uint providerCount = providerImage.findSection(FUNCTION_CONVENTION_ARMS, out providerArms)
+		? providerArms.entryCount() : 0;
+	WirSelectedCallConvention[] left = new WirSelectedCallConvention[consumerCount] finally delete;
+	WirSelectedCallConvention[] right = new WirSelectedCallConvention[providerCount] finally delete;
+	if ((consumerCount != 0 && left.elements == null) || (providerCount != 0 && right.elements == null))
+		return RESOURCE_LIMIT;
+	ulong all = consumerPredicates.allTargets();
+	for (ulong bit = 1; bit != 0 && bit <= all; bit <<= 1)
+	{
+		if ((bit & all) == 0)
+			continue;
+		uint leftCount = selectWirAotNativeSignatureConventions(consumerArms, consumerConditions, consumerPredicates, bit, left);
+		uint rightCount = selectWirAotNativeSignatureConventions(providerArms, providerConditions, providerPredicates, bit, right);
+		for (uint function = 1; function < consumer.functions.length; function++)
+		{
+			const WirAotPortableTarget* target = &consumer.functions[function];
+			if (target.image != provider || (target.absentOn & bit) != 0
+				|| (evaluateWirAotFunctionTargets(consumerConditions, consumerPredicates, consumer, function).trueOn & bit) == 0)
+				continue;
+			WirAotNativeExportBinding binding = { .kind = SYMBOL_FUNCTION, .interfaceId = target.id };
+			TargetAotStatus status = matchWirAotNativeBindingSignature(consumer.view, function, providerImage, &binding,
+				null, left[..leftCount], right[..rightCount]);
+			if (status == OK)
+				continue;
+			WirDiagnosticLocation location = { FUNCTION, FUNCTIONS, (WirFunctionId)function, 0, 0 };
+			diagnostics.add({ ERROR, status == RESOURCE_LIMIT ? EMITTER_CAPACITY_EXCEEDED : TYPE_MISMATCH, location });
+			return status;
+		}
+		for (uint global = 1; global < consumer.globals.length; global++)
+		{
+			const WirAotPortableTarget* target = &consumer.globals[global];
+			if (target.image != provider
+				|| (evaluateWirAotCondition(consumerConditions, consumerPredicates, WirConditionEntityKind.GLOBAL, 0, global).trueOn & bit) == 0)
+				continue;
+			WirAotNativeExportBinding binding = { .kind = SYMBOL_GLOBAL, .interfaceId = target.id };
+			TargetAotStatus status = matchWirAotNativeBindingSignature(consumer.view, global, providerImage, &binding,
+				null, left[..leftCount], right[..rightCount]);
+			if (status == OK)
+				continue;
+			WirDiagnosticLocation location = { RECORD, GLOBALS, (WirFunctionId)0, global, 0 };
+			diagnostics.add({ ERROR, status == RESOURCE_LIMIT ? EMITTER_CAPACITY_EXCEEDED : TYPE_MISMATCH, location });
+			return status;
+		}
+	}
+	return OK;
+}
+
+uint selectWirAotNativeSignatureConventions(WirSectionView arms, WirEntitySelector* conditions,
+	WirAotPortablePredicates* predicates, ulong bit, WirSelectedCallConvention[] selected)
+{
+	uint count = 0;
+	for (uint index = 0; index < selected.length; index++)
+	{
+		WirFunctionConventionArm arm;
+		if (!readWirFunctionConventionArmAt(arms, index, out arm) || arm.ordinal != 1)
+			continue;
+		WirAotConventionTargets masks = selectWirAotConventionTargets(arms, index, conditions, predicates, bit);
+		if ((masks.targetDefault | masks.cdecl | masks.stdcall) == 0)
+			continue;
+		WirCallingConvention convention = masks.stdcall != 0 ? STDCALL
+			: masks.cdecl != 0 ? CDECL : WirCallingConvention.NONE;
+		selected[count++] = { arm.type, convention };
+	}
+	return count;
 }
 
 internal void releaseWirAotPortableLink(WirAotPortableLink* link)
