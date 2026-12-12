@@ -12,6 +12,8 @@ internal enum SemanticSpecKind
 	DEFAULT_CALL,
 	/// The compiler-defined `_targettype`.
 	DEFAULT_TYPE,
+	/// A built-in calling convention selected with the target.
+	DEFERRED_CALL,
 }
 
 /// Describes one specifier after alias selection and target lookup.
@@ -24,11 +26,12 @@ internal struct SemanticSpecResolution
 	// The text lives in the name store of the owning type system.
 	escaped const char[] name;
 	CallingConvention callingConvention;
+	uint deferredCallSpec;
 
 	/// Borrows the specifier spelling that the use finally selects.
 	internal scoped(this) const char[] getName() => this.name;
 	internal bool isCall() => this.kind == SemanticSpecKind.CALL
-		|| this.kind == SemanticSpecKind.DEFAULT_CALL;
+		|| this.kind == SemanticSpecKind.DEFAULT_CALL || this.kind == SemanticSpecKind.DEFERRED_CALL;
 	internal bool isType() => this.kind == SemanticSpecKind.TYPE
 		|| this.kind == SemanticSpecKind.DEFAULT_TYPE;
 	internal bool isDefault() => this.kind == SemanticSpecKind.DEFAULT_CALL
@@ -50,6 +53,14 @@ internal struct SemanticSpecSet
 internal bool semanticIsDefaultCallSpec(const char[] name) => semanticTextEquals(name, "_targetcall");
 
 internal bool semanticIsDefaultTypeSpec(const char[] name) => semanticTextEquals(name, "_targettype");
+
+internal bool semanticCallableConventionsMatch(const SemanticTypeDescriptor* left, const SemanticTypeDescriptor* right)
+{
+	uint first = left.getDeferredCallSpec();
+	uint second = right.getDeferredCallSpec();
+	return first != 0 || second != 0 ? first == second
+		: semanticTextEquals(left.getCallSpecName(), right.getCallSpecName());
+}
 
 /// Reports whether [name] is spelled like a call or type specifier.
 internal bool semanticSpelledAsSpec(const char[] name) => syntaxIsSpecShaped(name);
@@ -129,6 +140,8 @@ internal SemanticSpecResolution semanticResolveSpec(
 	if (aliasType.isNone())
 		return semanticClassifySpec(types, spelled);
 	SemanticSpecAliasResult selected = types.resolveSpecAlias(aliasType, symbols, owner);
+	if (selected.error == SemanticSpecError.ALIAS_TARGET_UNSUPPORTED && types.portableAliases)
+		return within (types.ownerAllocator) semanticDeferCallSpec(types, symbols, owner, aliasType);
 	if (selected.error != SemanticSpecError.NONE)
 	{
 		SemanticSpecResolution failed = default;
@@ -140,6 +153,99 @@ internal SemanticSpecResolution semanticResolveSpec(
 	if (selected.guarded)
 		resolved.unavailable = false;
 	return resolved;
+}
+
+struct DeferredCallSpecBuild
+{
+	SemanticTypeSystem* types;
+	SymbolIndex* symbols;
+	SymbolId owner;
+	fixed uint[32] path;
+	uint guardCount;
+	Table<SemanticCallConventionArm> arms;
+	Table<uint> guards;
+}
+
+SemanticSpecResolution semanticDeferCallSpec(
+	SemanticTypeSystem* types, SymbolIndex* symbols, SymbolId owner, SemanticTypeId aliasType, within allocator)
+{
+	DeferredCallSpecBuild build = { .types = types, .symbols = symbols, .owner = owner };
+	finally build.guards.release();
+	finally build.arms.release();
+	SemanticSpecError error = collectDeferredCallSpec(&build, aliasType, 0);
+	if (error != SemanticSpecError.NONE)
+		return { .error = error };
+	uint id = types.internDeferredCallSpec(build.arms.range(0, build.arms.count),
+		build.guards.range(0, build.guards.count));
+	return id != 0 ? { .kind = SemanticSpecKind.DEFERRED_CALL, .deferredCallSpec = id }
+		: { .error = SemanticSpecError.UNKNOWN };
+}
+
+SemanticSpecError collectDeferredCallSpec(DeferredCallSpecBuild* build, SemanticTypeId aliasType, uint depth, within allocator)
+{
+	if (depth >= build.path.length)
+		return SemanticSpecError.ALIAS_CYCLE;
+	SemanticAliasChoice fallback = default;
+	uint fallbackCount = 0;
+	for (uint index = 0; index < build.types.getAliasChoiceCount(); index++)
+	{
+		SemanticAliasChoice arm = build.types.getAliasChoice(index);
+		if (arm.getAliasType() != aliasType || !arm.isSpecAlternative())
+			continue;
+		const char[] requirement = arm.getRequirement();
+		if (requirement.length == 0)
+		{
+			fallback = arm;
+			fallbackCount++;
+			continue;
+		}
+		uint condition = build.types.requirementTristate(requirement);
+		if (condition == SEMANTIC_REQUIREMENT_FALSE)
+			continue;
+		if (condition == SEMANTIC_REQUIREMENT_TRUE || build.types.contextProves(build.symbols, build.owner, requirement))
+			return collectDeferredCallArm(build, &arm, depth);
+		if (build.types.contextRefutes(build.symbols, build.owner, requirement))
+			continue;
+		build.path[build.guardCount++] = arm.getRequirementFormula();
+		SemanticSpecError error = collectDeferredCallArm(build, &arm, depth);
+		build.guardCount--;
+		if (error != SemanticSpecError.NONE)
+			return error;
+	}
+	return fallbackCount == 1 ? collectDeferredCallArm(build, &fallback, depth) : SemanticSpecError.ALIAS_NO_FALLBACK;
+}
+
+SemanticSpecError collectDeferredCallArm(
+	DeferredCallSpecBuild* build, const SemanticAliasChoice* choice, uint depth, within allocator)
+{
+	if (!choice.getTarget().isNone())
+		return collectDeferredCallSpec(build, choice.getTarget(), depth + 1);
+	const char[] name = choice.getSpec();
+	CallingConvention convention = CallingConvention.UNKNOWN;
+	if (semanticTextEquals(name, "_cdecl"))
+		convention = CallingConvention.CDECL;
+	else if (semanticTextEquals(name, "_stdcall"))
+		convention = CallingConvention.STDCALL;
+	else if (semanticTextEquals(name, "_pascal"))
+		convention = CallingConvention.PASCAL;
+	else if (!semanticIsDefaultCallSpec(name))
+	{
+		SemanticSpecResolution resolved = semanticClassifySpec(build.types, name);
+		return resolved.isCall() ? SemanticSpecError.ALIAS_DEFERRED_EXTENSION_CALL_SPEC
+			: SemanticSpecError.ALIAS_TARGET_UNSUPPORTED;
+	}
+	// A nested fallback inherits the guard of its containing arm. Outer arms after it cannot
+	// win when that guard holds, so the flattened list still selects the first reachable leaf.
+	SemanticCallConventionArm arm = { convention, build.guards.count, build.guardCount };
+	if (!build.guards.reserve(build.guardCount) || !build.arms.reserve(1))
+		return SemanticSpecError.UNKNOWN;
+	for (uint index = 0; index < build.guardCount; index++)
+	{
+		uint guard = build.path[index];
+		build.guards.append(guard);
+	}
+	build.arms.append(arm);
+	return SemanticSpecError.NONE;
 }
 
 /// Reports whether an unproven target specifier is accepted at [owner].
@@ -403,7 +509,8 @@ internal SemanticTypeBindResult semanticBindCallableSpecs(
 	char[] typeSpec,
 	uint* typeSpecLength,
 	char[] callSpec,
-	uint* callSpecLength)
+	uint* callSpecLength,
+	uint* deferredCallSpec)
 {
 	SemanticSpecSet set = default;
 	for (uint ordinal = 0; ordinal < callable.childCount; ordinal++)
@@ -418,6 +525,16 @@ internal SemanticTypeBindResult semanticBindCallableSpecs(
 			symbols, tree, owner, document, &set, name[..length], true, false);
 		if (error != SemanticSpecError.NONE)
 			return semanticSpecFailure(default, error, document, child.node.span);
+		if (set.call.deferredCallSpec != 0)
+		{
+			if (length > callSpec.length)
+				return semanticSpecFailure(default, SemanticSpecError.UNKNOWN, document, child.node.span,
+					SemanticDiagnosticCode.RESOURCE_LIMIT);
+			for (uint index = 0; index < length; index++)
+				callSpec[index] = name[index];
+			*callSpecLength = length;
+			*deferredCallSpec = set.call.deferredCallSpec;
+		}
 	}
 	if (trailing != null && trailing.hasType)
 	{
@@ -432,9 +549,12 @@ internal SemanticTypeBindResult semanticBindCallableSpecs(
 	for (nuint character = 0; character < effectiveType.length; character++)
 		typeSpec[character] = effectiveType[character];
 	*typeSpecLength = (uint)effectiveType.length;
-	for (nuint callCharacter = 0; callCharacter < effectiveCall.length; callCharacter++)
-		callSpec[callCharacter] = effectiveCall[callCharacter];
-	*callSpecLength = (uint)effectiveCall.length;
+	if (*deferredCallSpec == 0)
+	{
+		for (nuint callCharacter = 0; callCharacter < effectiveCall.length; callCharacter++)
+			callSpec[callCharacter] = effectiveCall[callCharacter];
+		*callSpecLength = (uint)effectiveCall.length;
+	}
 	return { OperationStatus.OK };
 }
 
