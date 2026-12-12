@@ -25,7 +25,8 @@ all hosts.
 
 The v1 domains are type/layout alternative, field/slot, constant, data, global,
 initializer, function, block, edge, import, export, native symbol, constraint,
-ABI bridge, metadata record, debug root, evaluation root, and module requirement. `owner ID` is used
+ABI bridge, metadata record, debug root, evaluation root, module requirement,
+and calling-convention arm. `owner ID` is used
 for identities local to another record: for example, a block or edge is owned by
 a function and a metadata record is owned by its table. Globally identified
 records use owner zero.
@@ -89,6 +90,13 @@ field takes no space in its aggregate's layout, and an inactive constant is not 
 evaluation error in it is not reported. A fact an attachment needs but the selected assignment
 lacks is reported (`PREDICATE_UNKNOWN_FACT`) rather than read as false. The runtime does not
 allocate an inactive global or rodata record.
+
+## Calling-convention arms
+
+Calling-convention arms use kind 19. The owner is the function TypeId and the
+entity is the one-based arm ordinal. Only guarded arms carry an attachment.
+An arm list selects the first true guard before ABI comparison. The final arm
+is the fallback and has no attachment.
 
 ## Module requirements
 

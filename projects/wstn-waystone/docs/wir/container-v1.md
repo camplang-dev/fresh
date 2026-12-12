@@ -53,7 +53,7 @@ Section values 1–29 are: `STRINGS`, `FILES`, `SEMANTIC_PROFILE`, `EXTENSIONS`,
 `FUNCTION_SIGNATURES`, `METADATA_TABLES`, `PREDICATES`, and `CONDITIONS`, in that exact order.
 Zero means no section. Features are zero `NONE`, 1 `LARGE_IDS_64` (recognized
 but not currently emitted), 2 `OPTIONAL_DEBUG`, 3 `METADATA_TABLES`, 4 `PREDICATES`,
-and 5 `CONDITIONS`.
+5 `CONDITIONS`, 6 `LOGGING`, and 7 `CONDITIONAL_CALL_CONVENTIONS`.
 
 `FILES` (kind 2) and `ORIGINS` (kind 33, optional and ignorable) record the
 source file and producing module of types, globals and functions, as defined by
@@ -169,6 +169,21 @@ entire pool. An empty list starts at the current pool index. A pointer to a
 function type uses the address space and pointer flavor recorded in its signature.
 Variadic metadata may have zero fixed parameters, including `void(...)`.
 The C99 backend refuses that shape because C99 requires a named fixed parameter.
+
+`FUNCTION_CONVENTION_ARMS` (kind 39) is a required semantic section when any
+function type chooses its calling convention at target selection. It requires
+feature 7 `CONDITIONAL_CALL_CONVENTIONS`. The function type header uses convention
+zero. An arm record is 12 bytes, aligned to four bytes. It contains the function
+TypeId at offset 0, the one-based arm ordinal at offset 4, the convention byte
+at offset 8, and three zero reserved bytes. Records sort by TypeId, then ordinal.
+Every list starts at ordinal one and has at least one guarded arm followed by
+one unconditional fallback. Guard attachments use condition entity kind 19.
+
+Target selection evaluates the guards in order and uses the first true arm,
+or the fallback if every guard is false. An unknown fact in a guard reached
+during selection rejects the binding. Convention zero in an arm selects the
+target default. A zero convention byte in a type with no arm list retains its
+ordinary fixed default meaning. A fixed-only image omits kind 39 and feature 7.
 
 The `u16` at offset 6 of a named `STRUCT` or `UNION` type record can describe
 its public C declaration. Zero uses the default projection. One requests a
