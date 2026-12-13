@@ -65,7 +65,14 @@ internal bool semanticCallableConventionsMatch(const SemanticTypeDescriptor* lef
 }
 
 /// Reports whether [name] is spelled like a call or type specifier.
-internal bool semanticSpelledAsSpec(const char[] name) => syntaxIsSpecShaped(name);
+internal bool semanticSpelledAsSpec(const char[] name)
+{
+	uint start = 0;
+	for (uint index = 0; index + 1 < name.length; index++)
+		if (name[index] == ':' && name[index + 1] == ':')
+			start = index + 2;
+	return syntaxIsSpecShaped(name[start..]);
+}
 
 /// Finds the specifier alias that [name] denotes from [owner] in [document].
 internal SemanticTypeId semanticLookupSpecAlias(
@@ -80,11 +87,104 @@ internal SemanticTypeId semanticLookupSpecAlias(
 		return (SemanticTypeId)0;
 	SemanticNameScope scope = default;
 	semanticBeginNameScope(&scope, owner, document);
-	SymbolLookupResult found = semanticLookupVisibleName(symbols, tree, &scope, name);
+	SemanticNameReference reference = default;
+	uint skip = name.length >= 8 && semanticTextEquals(name[..8], "global::") ? 8 : 0;
+	reference.text = (escaped const char[])name[skip..];
+	reference.rooted = skip != 0;
+	for (uint index = 0; index + 1 < reference.text.length; index++)
+		if (reference.text[index] == ':' && reference.text[index + 1] == ':')
+			reference.nameStart = index + 2;
+	semanticResolveQualifier(symbols, tree, &scope, &reference);
+	SymbolLookupResult found = semanticLookupVisibleName(symbols, tree, &scope, reference.getName());
 	if (!found.succeeded() || found.symbol.kind != SymbolKind.ALIAS)
 		return (SemanticTypeId)0;
 	SemanticTypeId aliasType = types.findBySymbol(found.symbol.id);
 	return types.typeRef(aliasType).kind == SemanticTypeKind.ALIAS ? aliasType : (SemanticTypeId)0;
+}
+
+/// Reports whether ordinary lookup in the projected namespace finds [aliasSymbol], without file imports.
+bool semanticSpecAliasInNamespace(
+	SymbolIndex* symbols,
+	SymbolId owner,
+	DocumentId document,
+	SymbolDescriptor aliasSymbol)
+{
+	for (SymbolId enclosing = owner; (uint)enclosing != 0;
+		enclosing = semanticSymbolById(symbols, enclosing).owner)
+	{
+		SymbolDescriptor scope = semanticSymbolById(symbols, enclosing);
+		if (scope.kind != SymbolKind.NAMESPACE)
+			continue;
+		SymbolLookupResult found = semanticLookupDeclared(symbols, enclosing, aliasSymbol.getName(), document);
+		if (found.succeeded())
+			return found.symbol.id == aliasSymbol.id;
+	}
+	SymbolLookupResult root = semanticLookupDeclared(symbols, (SymbolId)0, aliasSymbol.getName(), document);
+	return root.succeeded() && root.symbol.id == aliasSymbol.id;
+}
+
+/// Writes a retained alias spelling that resolves without the source file's imports.
+internal uint semanticWriteRetainedCallSpec(
+	SemanticTypeSystem* types,
+	SymbolIndex* symbols,
+	SyntaxTree* tree,
+	SymbolId owner,
+	DocumentId document,
+	const char[] name,
+	char[] destination)
+{
+	SemanticTypeId aliasType = semanticLookupSpecAlias(types, symbols, tree, owner, document, name);
+	SymbolDescriptor declared = aliasType.isNone() ? default
+		: semanticSymbolById(symbols, types.typeRef(aliasType).symbol);
+	if ((uint)declared.id == 0 || semanticSpecAliasInNamespace(symbols, owner, document, declared))
+	{
+		const char[] unqualified = (uint)declared.id == 0 ? name : declared.getName();
+		if (unqualified.length > destination.length)
+			return 0;
+		for (uint index = 0; index < unqualified.length; index++)
+			destination[index] = unqualified[index];
+		return (uint)unqualified.length;
+	}
+	uint length = (uint)declared.getName().length;
+	SymbolId enclosing = declared.owner;
+	for (uint depth = 0; (uint)enclosing != 0; depth++)
+	{
+		if (depth == symbols.getSymbolCount())
+			return 0;
+		SymbolDescriptor qualifier = semanticSymbolById(symbols, enclosing);
+		if (qualifier.kind != SymbolKind.NAMESPACE || length > destination.length
+			|| qualifier.getName().length + 2 > destination.length - length)
+			return 0;
+		length += (uint)qualifier.getName().length + 2;
+		enclosing = qualifier.owner;
+	}
+	bool rooted = (uint)declared.owner == 0;
+	if (rooted)
+		length += 8;
+	if (length > destination.length)
+		return 0;
+	uint cursor = length;
+	SymbolDescriptor segment = declared;
+	while ((uint)segment.id != 0)
+	{
+		const char[] text = segment.getName();
+		cursor -= (uint)text.length;
+		for (uint index = 0; index < text.length; index++)
+			destination[cursor + index] = text[index];
+		if ((uint)segment.owner == 0)
+			break;
+		cursor -= 2;
+		destination[cursor] = ':';
+		destination[cursor + 1] = ':';
+		segment = semanticSymbolById(symbols, segment.owner);
+	}
+	if (rooted)
+	{
+		const char[] prefix = "global::";
+		for (uint index = 0; index < prefix.length; index++)
+			destination[index] = prefix[index];
+	}
+	return length;
 }
 
 /// Classifies the spelling [name] against the compiler-defined defaults and the target.
@@ -354,17 +454,22 @@ internal SemanticSpecError semanticAddSpec(
 /// Copies the specifier spelled directly on [node] into [destination].
 internal uint semanticSpecTokenText(SyntaxTree* tree, SyntaxNodeDescriptor node, char[] destination)
 {
-	for (uint ordinal = 0; ordinal < node.childCount; ordinal++)
+	LexedDocument* lexical = tree.getLexedDocumentAt(node.span.start);
+	uint length = 0;
+	for (uint index = bodyTokenIndexAtOrAfter(lexical, node.span.start); index < lexical.getTokenCount(); index++)
 	{
-		SyntaxChildDescriptor child = default;
-		if (!tree.getChild(node.id, ordinal, out child) || child.kind != SyntaxChildKind.TOKEN
-			|| child.token.kind != SyntaxTokenKind.IDENTIFIER)
+		SyntaxToken token = default;
+		if (!lexical.getToken(index, out token) || token.span.start < node.span.start)
 			continue;
+		if (token.span.start >= node.span.start + node.span.length)
+			break;
 		uint required = 0;
-		return tree.copySource(child.token.span, destination, out required) == OperationStatus.OK
-			? required : 0;
+		if (length > destination.length
+			|| tree.copySource(token.span, destination[length..], out required) != OperationStatus.OK)
+			return 0;
+		length += required;
 	}
-	return 0;
+	return length;
 }
 
 /// Resolves every specifier of a nested `TARGET_SPEC_TYPE` chain into [set], in source order.
@@ -563,12 +668,12 @@ internal SemanticTypeBindResult semanticBindCallableSpecs(
 			return semanticSpecFailure(default, error, document, child.node.span);
 		if (set.call.deferredCallSpec != 0)
 		{
-			if (length > callSpec.length)
+			uint retainedLength = semanticWriteRetainedCallSpec(types, symbols, tree, owner,
+				document, name[..length], callSpec);
+			if (retainedLength == 0)
 				return semanticSpecFailure(default, SemanticSpecError.UNKNOWN, document, child.node.span,
 					SemanticDiagnosticCode.RESOURCE_LIMIT);
-			for (uint index = 0; index < length; index++)
-				callSpec[index] = name[index];
-			*callSpecLength = length;
+			*callSpecLength = retainedLength;
 			*deferredCallSpec = set.call.deferredCallSpec;
 		}
 	}
@@ -630,7 +735,7 @@ internal SemanticTypeBindResult semanticBindSpecAlias(
 		SyntaxNodeDescriptor nameNode = semanticDirectNode(tree, child.node,
 			SyntaxNodeKind.QUALIFIED_NAME, 0);
 		fixed char[SEMANTIC_TYPE_NAME_CAPACITY] spelled = default;
-		uint length = (uint)nameNode.id == 0 ? 0 : semanticLastIdentifierText(tree, nameNode, spelled);
+		uint length = (uint)nameNode.id == 0 ? 0 : semanticSpecTokenText(tree, nameNode, spelled);
 		fixed char[SEMANTIC_TYPE_NAME_CAPACITY] requirement = default;
 		bool requirementTooLong = false;
 		uint requirementLength = semanticConfiguredRequirement(tree, child.node, requirement, &requirementTooLong);
