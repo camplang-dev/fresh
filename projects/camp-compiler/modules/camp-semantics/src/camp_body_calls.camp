@@ -364,7 +364,7 @@ void validateSemanticSelectedCall(
 		return;
 	}
 	if (error.owner.isNone() || bodyCallHasCatchArgument(state.tree, postfix)
-		|| bodyTryHandlesError(state, call, error.type, true)
+		|| bodyTryHandlesError(state, call, error.type)
 		|| bodySignatureHandlesThrown(state, error.type, call.span))
 		return;
 	SourceLocation related = { selected.document, error.span };
@@ -814,7 +814,7 @@ void validateSemanticCallableValueCall(
 		return;
 	SemanticTypeId thrownType = awaitedThrown.isNone()
 		? state.types.getComponent(callable.componentStart + thrownOrdinal) : awaitedThrown;
-	if (bodyTryHandlesError(state, call, thrownType, true)
+	if (bodyTryHandlesError(state, call, thrownType)
 		|| bodySignatureHandlesThrown(state, thrownType, call.span))
 		return;
 	SourceLocation related = { state.signature.document, state.signature.span };
@@ -1673,7 +1673,7 @@ SemanticCatchHeader bodyCatchHeader(SemanticBodyBindState* state, SyntaxNodeDesc
 	return bound.succeeded() ? (SemanticCatchHeader){ bound.type, type.span } : default;
 }
 
-/// Rejects repeated types among the consecutive catch handlers of [statement].
+/// Checks the consecutive catch headers of [statement] and remembers them for reachability analysis.
 internal void validateSemanticCatchTypes(SemanticBodyBindState* state, SyntaxNodeDescriptor statement)
 {
 	within (state.analysis.ownerAllocator)
@@ -1687,6 +1687,11 @@ internal void validateSemanticCatchTypes(SemanticBodyBindState* state, SyntaxNod
 			SemanticCatchHeader header = bodyCatchHeader(state, handler);
 			if (header.type.isNone())
 				continue;
+			if (!state.catchSites.append({ handler.id, { handler.span.start, 5 } }))
+			{
+				state.resourceFailed = true;
+				return;
+			}
 			uint prior = 0;
 			while (prior < seen.count && !semanticTypesEqualThroughAliases(state.types,
 				seen.at(prior).type, header.type))
@@ -1703,57 +1708,53 @@ internal void validateSemanticCatchTypes(SemanticBodyBindState* state, SyntaxNod
 	}
 }
 
-/// Reports whether [node] sits in the body of a `try` with a `catch` that receives an error of
-/// [errorType]: a catch of that type or, when [convertible], one the error converts to.
-internal bool bodyTryHandlesError(
-	SemanticBodyBindState* state,
-	SyntaxNodeDescriptor node,
-	SemanticTypeId errorType,
-	bool convertible)
+/// Finds the first compatible handler of the innermost protected body containing [node].
+/// Records the handler reached by this error, which can still be unhandled by every try.
+internal bool bodyTryHandlesError(SemanticBodyBindState* state, SyntaxNodeDescriptor node, SemanticTypeId errorType)
 {
+	if (errorType.isNone())
+		return false;
 	SyntaxTree* tree = state.tree;
-	for (uint index = 0; index < tree.getNodeCount(); index++)
+	for (SyntaxNodeDescriptor parent = tree.getParent(node.id); parent.id != (SyntaxId)0;
+		parent = tree.getParent(parent.id))
 	{
-		if (tree.getNodeKindAt(index) != SyntaxNodeKind.KEYWORD_STATEMENT)
+		if (!semanticExecutableIsKeyword(tree, parent, "try") || !bodyLambdaHoldsTry(state, node, parent))
 			continue;
-		SyntaxNodeDescriptor candidate = default;
-		if (!tree.getNode(index, out candidate)
-			|| candidate.kind != SyntaxNodeKind.KEYWORD_STATEMENT
-			|| !bodySpanContains(candidate.span, node.span)
-			|| !bodyKeywordEquals(tree, candidate, "try")
-			|| !bodyLambdaHoldsTry(state, node, candidate))
-			continue;
-		SyntaxNodeDescriptor parent = tree.getParent(candidate.id);
-		bool afterTry = false;
-		for (uint childIndex = 0; childIndex < parent.childCount; childIndex++)
+		for (SyntaxNodeDescriptor handler = semanticExecutableNextStatement(tree, parent);
+			semanticExecutableIsKeyword(tree, handler, "catch");
+			handler = semanticExecutableNextStatement(tree, handler))
 		{
-			SyntaxChildDescriptor child = default;
-			if (!tree.getChild(parent.id, childIndex, out child)
-				|| child.kind != SyntaxChildKind.NODE)
+			SemanticTypeId caught = bodyCatchHeader(state, handler).type;
+			if (caught.isNone() || (caught != errorType
+				&& !classifySemanticConversion(state.types, errorType, caught).isImplicit()))
 				continue;
-			if (child.node.id == candidate.id)
-			{
-				afterTry = true;
-				continue;
-			}
-			if (!afterTry)
-				continue;
-			if (child.node.kind != SyntaxNodeKind.KEYWORD_STATEMENT
-				|| !bodyKeywordEquals(tree, child.node, "catch"))
-				break;
-			SyntaxNodeDescriptor header = bodyDirectNode(tree, child.node,
-				SyntaxNodeKind.CLAUSE_CONDITION, 0);
-			SyntaxNodeDescriptor target = bodyDirectNode(tree, header,
-				SyntaxNodeKind.DECLARATION_TARGET, 0);
-			SemanticTypeId catchType = target.id == (SyntaxId)0 ? (SemanticTypeId)0
-				: bodyDeclarationType(state, target);
-			if (catchType == errorType || (convertible && !catchType.isNone()
-				&& !errorType.isNone() && classifySemanticConversion(state.types, errorType,
-					catchType).isImplicit()))
-				return true;
+			if (!bodyCatchWasReached(state, handler.id)
+				&& !(within (state.analysis.ownerAllocator) state.reachedCatches.append(handler.id)))
+				state.resourceFailed = true;
+			return true;
 		}
 	}
 	return false;
+}
+
+bool bodyCatchWasReached(SemanticBodyBindState* state, SyntaxId handler)
+{
+	for (uint index = 0; index < state.reachedCatches.count; index++)
+		if (*state.reachedCatches.at(index) == handler)
+			return true;
+	return false;
+}
+
+internal void validateSemanticCatchReachability(SemanticBodyBindState* state)
+{
+	if (state.failed || state.resourceFailed)
+		return;
+	for (uint index = 0; index < state.catchSites.count; index++)
+	{
+		SemanticCatchSite site = *state.catchSites.at(index);
+		if (!bodyCatchWasReached(state, site.handler))
+			reportBodyWarning(state, SemanticBodyDiagnosticCode.UNREACHABLE_CATCH, site.keyword);
+	}
 }
 
 bool bodyTryCatchesCall(SyntaxTree* tree, SyntaxNodeDescriptor call)
