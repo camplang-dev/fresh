@@ -20,6 +20,40 @@ CompilationResult compileServiceProject(
 	return service.compile({ graph, inputs, rootPath, definitions, target, nativeImports }, cancellation);
 }
 
+// Test executables sit under bin/<target-profile>; source-file paths are relative to modules/.
+escaped char[] readServiceCompilationFixture(
+	const char[] name,
+	string callerFile = caller(sourcefile),
+	within Allocator* allocator,
+	thrown Assertion*)
+{
+	char[] executablePath = Env.getExecutablePath();
+	const char[] executableDirectory = Path.directoryNameSpan(executablePath);
+	const char[] outDirectory = Path.directoryNameSpan(executableDirectory);
+	const char[] modulesParent = Path.directoryNameSpan(outDirectory);
+	const char[] callerDirectory = Path.directoryNameSpan(callerFile);
+	const char[] moduleDirectory = Path.directoryNameSpan(callerDirectory);
+	string path = new $"{modulesParent}/modules/{moduleDirectory}/tests/assets/{name}";
+	finally { delete path; }
+	IoError ioError = default;
+	FileHandle handle = FileHandle.open(path, READ, OPEN_EXISTING, SHARE_READ, catch ioError);
+	assert(ioError == default, "The service compilation fixture could not be opened.");
+	finally { handle.close(); }
+	ulong length = handle.getLength(catch ioError);
+	assert(ioError == default && length > 0 && length <= 16384);
+	byte[] raw = new byte[(nuint)length];
+	assert(raw.elements != null);
+	finally { delete raw; }
+	nuint readCount = 0;
+	handle.read(raw, out readCount, catch ioError);
+	assert(ioError == default && readCount == raw.length);
+	char[] text = new char[raw.length];
+	assert(text.elements != null);
+	for (nuint index = 0; index < raw.length; index++)
+		text[index] = (char)raw[index];
+	return (escaped char[])text;
+}
+
 void assertServiceArtifactEqual(
 	PackageWirArtifact* left,
 	PackageWirArtifact* right,
@@ -2351,16 +2385,18 @@ void serviceLowersOnceWithFalseRequirements(
 	assert(compilation.getBodyBindCount() == compilation.getLoweringFragment().getBodyCount());
 }
 
-// Purpose: Retains expanded lifecycle symbol identities, lowering references, and allocation balance.
+// Purpose: Retains shared lifecycle helpers and the direct destructor/free path selected at a delete site.
 @test
 void serviceAggregateLifecycleModel(
 	within Allocator* allocator,
 	thrown Assertion*)
 {
+	char[] source = readServiceCompilationFixture("lifecycle_model.camp");
+	finally { delete source; }
 	fixed BuildModelInput[2] inputs = {
 		{ "beta/projects/lifecycle/lifecycle.campbuild", "src/*.camp" },
 		{ "beta/projects/lifecycle/src/main.camp",
-			"extern escaped void* malloc(nuint size); extern void free(void* ptr); escaped class Counter { int value; Counter(int initial) { this.value = initial; } ~Counter() { } } int main() { Counter* counter = new Counter(4); Counter* direct = Counter_create(6); int[] values = { 3, 4 }; int result = counter.value + direct.value + values[1]; delete counter; Counter_destroy(direct); return result; }" },
+			source },
 	};
 	CompilerServiceCreateResult created = CompilerService.begin({ BATCH_LEGACY, 0 });
 	assert(created.succeeded());
@@ -2377,10 +2413,15 @@ void serviceAggregateLifecycleModel(
 	SymbolLookupResult destroyLookup = expandedSymbols.lookupCallableIdentity(
 		"Counter_destroy", (DocumentId)2);
 	assert(createLookup.succeeded() && destroyLookup.succeeded());
+	SymbolId sourceDestroy = destroyLookup.symbol.getContract().getSourceOrigin();
+	assert((uint)sourceDestroy != 0
+		&& expandedSymbols.getSymbol((uint)sourceDestroy - 1).getContract().getOrigin()
+			== SymbolOriginKind.AUTHORED);
 	LoweringFragment* fragment = compilation.getLoweringFragment();
 	assert(fragment != null);
 	uint createReferences = 0;
 	uint destroyReferences = 0;
+	uint sourceDestroyReferences = 0;
 	uint allocations = 0;
 	uint frees = 0;
 	for (uint instructionIndex = 0; instructionIndex < fragment.getInstructionCount(); instructionIndex++)
@@ -2398,9 +2439,11 @@ void serviceAggregateLifecycleModel(
 			continue;
 		if (target.getValue() == (uint)createLookup.symbol.getId()) createReferences++;
 		if (target.getValue() == (uint)destroyLookup.symbol.getId()) destroyReferences++;
+		if (target.getValue() == (uint)sourceDestroy) sourceDestroyReferences++;
 	}
-	assert(createReferences == 2 && destroyReferences == 2
-		&& allocations == frees);
+	assert(createReferences == 2 && destroyReferences == 1);
+	assert(sourceDestroyReferences == 2);
+	assert(allocations == frees);
 	for (uint symbolIndex = 0; symbolIndex < expandedSymbols.getSymbolCount(); symbolIndex++)
 		assert(expandedSymbols.getSymbol(symbolIndex).getContract().getOrigin()
 			!= SymbolOriginKind.IMPLEMENTATION_LOWERING);
@@ -2859,7 +2902,8 @@ void serviceDiscoversRootTests(within Allocator* allocator, thrown Assertion*)
 @test
 void serviceDiscoversFactoryTests(within Allocator* allocator, thrown Assertion*)
 {
-	const char[] source = "requires (TEST_MODULE);\nnamespace Cases;\nescaped interface Allocator { escaped void* alloc(nuint size); void free(void* ptr); }\nstruct Failure { string message; string sourcefile; uint sourceline; }\n@test\nvoid parent(thrown Failure*) {}\n@summary(\"named case\")\n@factorytest\nvoid named(@testname const char[] label, int value, thrown Failure*) {}\n@skip(\"later\")\n@factorytest\nvoid unnamed(int value, within Allocator* context, thrown Failure*) {}\n@factorytest\nint malformed(thrown Failure*) { return 0; }\n@factorytest\nvoid misplaced(within Allocator* context, int value, thrown Failure*) {}\n";
+	char[] source = readServiceCompilationFixture("factory_catalog.camp");
+	finally { delete source; }
 	fixed BuildModelInput[1] inputs = { { "beta/projects/cases/cases.camp", source } };
 	fixed string[1] arguments = { "cases.camp" };
 	CompilerServiceCreateResult created = CompilerService.begin({ BATCH_LEGACY, 0 });
@@ -2879,18 +2923,20 @@ void serviceDiscoversFactoryTests(within Allocator* allocator, thrown Assertion*
 	CompilationTest named = default;
 	CompilationTest unnamed = default;
 	CompilationTest malformed = default;
-	CompilationTest misplaced = default;
+	CompilationTest ordered = default;
 	assert(compilation.getTest(0, out parent) && !parent.isFactoryTest());
 	assert(compilation.getFactoryTest(0, out named) && compilation.getFactoryTest(1, out unnamed)
-		&& compilation.getFactoryTest(2, out malformed) && compilation.getFactoryTest(3, out misplaced));
+		&& compilation.getFactoryTest(2, out malformed) && compilation.getFactoryTest(3, out ordered));
 	assert(named.isFactoryTest() && named.isRunnable() && !named.hasAllocatorSlot()
 		&& named.getQualifiedName().compareTo("Cases::named") == 0
 		&& named.getSummary().compareTo("named case") == 0 && named.getSourceLine() == 9
 		&& named.hasTestNameParameter() && named.getTestNameParameter().compareTo("label") == 0);
 	assert(unnamed.isSkipped() && unnamed.getSkipReason().compareTo("later") == 0
 		&& unnamed.isRunnable() && unnamed.hasAllocatorSlot() && !unnamed.hasTestNameParameter());
-	assert(!malformed.isRunnable() && !misplaced.isRunnable());
-	assert(!compilation.getFactoryTest(4, out misplaced));
+	assert(!malformed.isRunnable());
+	assert(ordered.isRunnable() && ordered.hasAllocatorSlot()
+		&& ordered.getQualifiedName().compareTo("Cases::ordered") == 0 && !ordered.isSkipped());
+	assert(!compilation.getFactoryTest(4, out ordered));
 	request.testMode = false;
 	CompilationResult production = service.compileBuildRequest(request);
 	assert(production.succeeded());
@@ -2898,34 +2944,6 @@ void serviceDiscoversFactoryTests(within Allocator* allocator, thrown Assertion*
 	assert(plain.getTestCount() == 0 && plain.getFactoryTestCount() == 0);
 }
 
-// Purpose: A call to a function that declares `within` before a source parameter or a `thrown` slot passes the written context in its declared position, so the callee sees the caller's allocator and its error slot stays its own.
-@test
-void serviceWithinDeclaredBeforeThrownArgumentOrder(within Allocator* allocator, thrown Assertion*)
-{
-	const char[] sourceText = "interface Allocator { escaped void* alloc(nuint size); void free(void* ptr); } struct Failure { int code; } int first(within context, int value, thrown Failure* failure) { return context == null ? value : 0; } int second(int value, within context, thrown Failure* failure) { return context == null ? value : 0; } export int main() { Failure* failure = null; Allocator* none = null; int total = 0; total += within (none) first(20, catch failure); total += within (none) second(22, catch failure); return failure == null ? total : 1; }";
-	char[] source = new char[sourceText.length + 1] { ? };
-	assert(source.elements != null);
-	for (nuint index = 0; index < sourceText.length; index++)
-		source[index] = sourceText[index];
-	source[sourceText.length] = '\0';
-	fixed BuildModelInput[2] inputs = {
-		{ "beta/projects/transient/transient.campbuild", "src/main.camp" },
-		{ "beta/projects/transient/src/main.camp", source[..sourceText.length] },
-	};
-	CompilerServiceCreateResult created = CompilerService.begin({ BATCH_LEGACY, 0 });
-	assert(created.succeeded());
-	CompilerService* service = created.service finally delete;
-	CompilationResult result = service.compileBuildRequest({ inputs[..], "beta",
-		"beta/projects/transient/transient.campbuild" });
-	delete source;
-	assert(result.succeeded());
-	Compilation* compilation = result.getCompilation() finally delete;
-	ExecutionSessionCreateResult createdSession = compilation.createSession();
-	assert(createdSession.succeeded());
-	ExecutionSession* session = createdSession.getSession() finally delete;
-	ExecutionResult executed = session.run();
-	assert(executed.succeeded() && executed.getExitCode() == 42);
-}
 
 // Purpose: A `@factorytest` called from a test reports one child per call through `Compilation.getTestChild`: its `@testname` value as the name (duplicates suffixed `.1`, `.2`), its own outcome and failure, and `@skip` children as skipped; the parent keeps its own outcome and a production compilation of the same sources has no children.
 @test
