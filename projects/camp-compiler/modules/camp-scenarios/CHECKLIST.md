@@ -4,6 +4,7 @@ Every scenario ID is permanent and listed once, in its group file, with the firs
 
 ## Groups
 
+- [Semantic command-line queries](cli/01-queries/CHECKLIST.md) — 1 scenario
 - [References: project references, compiled `.wir` references, modules run apart](cli/03-references/CHECKLIST.md) — 9 scenarios, including imported retained-owner direct and finally cleanup (hq#916)
 - [The standard library as a module](cli/04-standard-library/CHECKLIST.md) — 3 scenarios
 - [Build files and configuration](cli/05-build-files/CHECKLIST.md) — 6 scenarios

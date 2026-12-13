@@ -766,8 +766,10 @@ prints at `--visibility`, and ignores what the projection leaves out by design (
 form and `@awaitwith` and `@noawait`), so a source can be compared with its own projection.
 
 When an input source cannot be bound, the metadata commands and `analyze` exit with `1` and report
-the status, the binding diagnostic code and the byte offset where binding stopped. `campc build`
-prints the full diagnostic text.
+source positions, severity and the same diagnostic text as a build. `analyze` keeps its text or JSON
+summary on standard output and writes body diagnostics to standard error. Source metadata commands
+refuse body errors before emitting an interface; declaration-only projection through the service API
+remains available from an analysis with diagnostics.
 
 The commands use these exit codes: `0` for a completed conforming operation,
 `1` for invalid input, I/O, or semantic diagnostics, `2` for command misuse, and
