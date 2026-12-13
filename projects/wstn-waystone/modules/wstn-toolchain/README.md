@@ -133,7 +133,7 @@ before any C is written.
 
 Target macros and detection conditions (`describeToolchainTargetMacro`) live
 here, not in the target catalog.
-The current `WSTN_TARGET_*` macros are temporary until after the B10N gate.
+The current `__WSTN_TARGET_*` macros are temporary until after the B10N gate.
 
 ## Compiler messages
 
