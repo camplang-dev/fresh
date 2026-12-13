@@ -1,0 +1,213 @@
+namespace Camp;
+
+bool semanticReservedSyntaxIsExtern(SyntaxTree* tree, SyntaxNodeDescriptor node)
+{
+	for (uint depth = 0; (uint)node.id != 0 && depth < 64; depth++)
+	{
+		if ((node.kind == SyntaxNodeKind.MEMBER_DECLARATION || node.kind == SyntaxNodeKind.TYPE_DECLARATION)
+			&& signatureDeclarationHeaderHasWord(tree, node, SyntaxWord.EXTERN))
+			return true;
+		node = tree.getParent(node.id);
+	}
+	return false;
+}
+
+/// Reports whether a declaration or one of its enclosing types describes foreign C storage or code.
+internal bool semanticReservedNameIsExtern(SymbolIndexInput[] inputs, SymbolIndex* symbols, SymbolId id)
+{
+	for (uint depth = 0; (uint)id != 0 && depth < 64; depth++)
+	{
+		SymbolDescriptor symbol = signatureSymbolById(symbols, id);
+		if (symbol.kind == SymbolKind.NAMESPACE)
+		{
+			id = symbol.owner;
+			continue;
+		}
+		SyntaxTree* tree = signatureSourceTree(inputs, symbol.document);
+		SyntaxNodeKind kind = symbol.kind == SymbolKind.MEMBER || symbol.kind == SymbolKind.OVERLOAD
+			? SyntaxNodeKind.MEMBER_DECLARATION : SyntaxNodeKind.TYPE_DECLARATION;
+		SyntaxNodeDescriptor declaration = signatureSourceNode(tree, symbol.span, kind);
+		if (tree != null && (uint)declaration.id != 0
+			&& signatureDeclarationHeaderHasWord(tree, declaration, SyntaxWord.EXTERN))
+			return true;
+		id = symbol.owner;
+	}
+	return false;
+}
+
+/// Finds the inline constant or enum value whose emitted macro reserves [name] in [document].
+/// @remarks One module's own constants and public constants of imports share the C preprocessor scope.
+internal SymbolDescriptor semanticNameReservedByConstant(SymbolIndexInput[] inputs,
+	SymbolIndex* symbols, DocumentId document, const char[] name)
+{
+	SymbolId after = (SymbolId)0;
+	while (true)
+	{
+		SymbolDescriptor symbol = symbols.findNativeName(name, after);
+		if ((uint)symbol.id == 0)
+			return default;
+		after = symbol.id;
+		if (symbols.getDocumentModule(symbol.document) != symbols.getDocumentModule(document)
+			&& !symbols.isPublicDeclaration(symbol.id))
+			continue;
+		if (symbol.kind == SymbolKind.ENUM_VALUE)
+			return symbol;
+		if (symbol.kind != SymbolKind.MEMBER
+			|| ((uint)symbol.getContract().getCollisionDomains() & (uint)SymbolCollisionDomain.CALLABLE) != 0)
+			continue;
+		SyntaxTree* tree = signatureSourceTree(inputs, symbol.document);
+		SyntaxNodeDescriptor declaration = signatureSourceNode(tree, symbol.span, SyntaxNodeKind.MEMBER_DECLARATION);
+		if (tree != null && (uint)declaration.id != 0
+			&& (uint)signatureDirectNode(tree, declaration, SyntaxNodeKind.PARAMETER_LIST, 0).id == 0
+			&& signatureDeclarationHeaderHasWord(tree, declaration, SyntaxWord.INLINE))
+			return symbol;
+	}
+	return default;
+}
+
+bool semanticRecordReservedConstantName(SymbolIndexInput[] inputs, SymbolIndex* symbols,
+	SemanticSignatureSet* signatures, DocumentId document, TextSpan span, const char[] name)
+{
+	SymbolDescriptor constant = semanticNameReservedByConstant(inputs, symbols, document, name);
+	if ((uint)constant.id == 0)
+		return false;
+	SemanticSignatureBindResult failure = signatureSourceFailure(constant.kind == SymbolKind.ENUM_VALUE
+		? SemanticSignatureDiagnosticCode.RESERVED_ENUM_NAME : SemanticSignatureDiagnosticCode.RESERVED_CONSTANT_NAME,
+		document, span, (uint)constant.id);
+	failure.diagnostic.related = { constant.document, constant.nameSpan };
+	return signatureRecordFailure(signatures, failure);
+}
+
+/// Checks declared C names and names that the preprocessor sees inside fields and parameter lists.
+internal bool validateSemanticReservedDeclarationNames(SymbolIndexInput[] inputs, SymbolIndex* symbols,
+	SemanticSignatureSet* signatures)
+{
+	// Attribute ownership is indexed once; a declaration never rescans every other declaration's attributes.
+	bool[] overrides = default;
+	finally { within (signatures.getOwnerAllocator()) delete overrides; }
+	for (uint index = 0; index < signatures.attributeTotal(); index++)
+	{
+		SemanticAttributeDescriptor attribute = signatures.attributeAt(index);
+		if (attribute.parameterAttribute || attribute.getName().compareTo("symbol") != 0)
+			continue;
+		if (overrides.elements == null)
+		{
+			within (signatures.getOwnerAllocator())
+				overrides = new bool[symbols.getSymbolCount() + 1] {};
+			if (overrides.elements == null)
+			{
+				signatureRecordFailure(signatures, signatureSourceFailure(
+					SemanticSignatureDiagnosticCode.RESOURCE_LIMIT, default, default));
+				return true;
+			}
+		}
+		SymbolId symbol = attribute.signature.isNone() ? attribute.symbol
+			: signatures.signatureRef(attribute.signature).symbol;
+		if ((uint)symbol < overrides.length)
+			overrides[(uint)symbol] = true;
+	}
+	for (uint index = 0; index < symbols.getSymbolCount(); index++)
+	{
+		SymbolDescriptor symbol = symbols.getSymbol(index);
+		if (symbol.getContract().getOrigin() != SymbolOriginKind.AUTHORED)
+			continue;
+		if (symbol.kind == SymbolKind.NAMESPACE)
+		{
+			if (symbol.getName().length != 0 && symbol.getName()[0] == '_'
+				&& signatureRecordFailure(signatures, signatureSourceFailure(
+					SemanticSignatureDiagnosticCode.UNDERSCORE_NAMESPACE, symbol.document, symbol.nameSpan)))
+				return true;
+			continue;
+		}
+		if (symbol.kind == SymbolKind.ALIAS && semanticSpelledAsSpec(symbol.name))
+			continue;
+		if (((uint)symbol.getContract().getAddressability() & (uint)SymbolAddressability.ABI) == 0)
+			continue;
+		SyntaxTree* tree = signatureSourceTree(inputs, symbol.document);
+		if (tree == null)
+			continue;
+		SyntaxNodeKind kind = symbol.kind == SymbolKind.MEMBER || symbol.kind == SymbolKind.OVERLOAD
+			? SyntaxNodeKind.MEMBER_DECLARATION : symbol.kind == SymbolKind.ENUM_VALUE
+			? SyntaxNodeKind.ENUM_VALUE : SyntaxNodeKind.TYPE_DECLARATION;
+		SyntaxNodeDescriptor declaration = signatureSourceNode(tree, symbol.span, kind);
+		bool instanceField = symbols.isNativeInstanceField(symbol.id);
+		bool field = instanceField;
+		bool overridden = (uint)symbol.id < overrides.length && overrides[(uint)symbol.id];
+		const char[] emitted = field ? symbol.getName() : symbol.getNativeName();
+		bool keyword = isReservedNativeCName(emitted);
+		bool rootUnderscore = (uint)symbol.owner == 0 && emitted.length != 0 && emitted[0] == '_';
+		bool fieldUnderscore = instanceField && symbol.getName().length != 0 && symbol.getName()[0] == '_';
+		bool foreign = (keyword || rootUnderscore || fieldUnderscore)
+			&& semanticReservedNameIsExtern(inputs, symbols, symbol.id);
+		// Exempting a foreign underscore name does not make an actual C keyword a native identifier.
+		if ((foreign || ((uint)symbol.owner != 0 && !fieldUnderscore)) && (!overridden || field)
+			&& keyword
+			&& signatureRecordFailure(signatures, signatureSourceFailure(
+				SemanticSignatureDiagnosticCode.RESERVED_NATIVE_WORD, symbol.document, symbol.nameSpan)))
+			return true;
+		if (fieldUnderscore && !foreign
+			&& signatureRecordFailure(signatures, signatureSourceFailure(
+				SemanticSignatureDiagnosticCode.UNDERSCORE_LOCAL_NAME, symbol.document, symbol.nameSpan)))
+			return true;
+		if (emitted.length != 0 && emitted[0] == '_'
+			&& (uint)symbol.owner == 0
+			&& !foreign
+			&& !overridden
+			&& signatureRecordFailure(signatures, signatureSourceFailure(
+				SemanticSignatureDiagnosticCode.UNDERSCORE_NAME, symbol.document, symbol.nameSpan, (uint)symbol.id)))
+			return true;
+		if (field && !signatureDeclarationHeaderHasWord(tree, declaration, SyntaxWord.INLINE)
+			&& semanticRecordReservedConstantName(inputs, symbols, signatures, symbol.document, symbol.nameSpan, emitted))
+			return true;
+	}
+	for (uint index = 0; index < signatures.getSignatureCount(); index++)
+	{
+		SemanticSignatureDescriptor signature = signatures.getSignatureAt(index);
+		if (((uint)signature.flags & (uint)SemanticCallableFlags.GENERATED) != 0)
+			continue;
+		for (uint ordinal = 0; ordinal < signature.parameterCount; ordinal++)
+		{
+			SemanticParameterDescriptor parameter = signatures.getParameter(signature.id, ordinal);
+			const char[] name = parameter.getName();
+			if (parameter.nameSpan.length != 0 && name.length != 0 && name[0] == '_'
+				&& !semanticReservedNameIsExtern(inputs, symbols, signature.symbol)
+				&& signatureRecordFailure(signatures, signatureSourceFailure(
+					SemanticSignatureDiagnosticCode.UNDERSCORE_LOCAL_NAME, signature.document, parameter.nameSpan)))
+				return true;
+			if (parameter.nameSpan.length != 0 && semanticRecordReservedConstantName(inputs, symbols, signatures,
+				signature.document, parameter.nameSpan, parameter.getName()))
+				return true;
+		}
+	}
+	// Anonymous callable types have written parameters too, but no declaration-signature record.
+	for (nuint input = 0; input < inputs.length; input++)
+	{
+		SyntaxTree* tree = inputs[input].tree;
+		if (tree == null)
+			continue;
+		for (uint index = 0; index < tree.getNodeCount(); index++)
+		{
+			SyntaxNodeDescriptor parameter = default;
+			if (!tree.getNode(index, out parameter) || parameter.kind != SyntaxNodeKind.VALUE_PARAMETER)
+				continue;
+			SyntaxNodeDescriptor list = tree.getParent(parameter.id);
+			SyntaxNodeDescriptor owner = tree.getParent(list.id);
+			if (list.kind != SyntaxNodeKind.PARAMETER_LIST || (owner.kind != SyntaxNodeKind.CALLABLE_TYPE
+				&& owner.kind != SyntaxNodeKind.RAW_FUNCTION_POINTER_TYPE))
+				continue;
+			SyntaxNodeDescriptor type = signatureFirstTypeNode(tree, parameter, 0);
+			TextSpan span = signatureParameterNameSpan(tree, parameter, type);
+			if (span.start == parameter.span.start && span.length == parameter.span.length)
+				continue;
+			const char[] name = tree.viewSource(span);
+			if (name.length != 0 && name[0] == '_'
+				&& !semanticReservedSyntaxIsExtern(tree, parameter)
+				&& signatureRecordFailure(signatures, signatureSourceFailure(
+					SemanticSignatureDiagnosticCode.UNDERSCORE_LOCAL_NAME, inputs[input].document, span)))
+				return true;
+			if (semanticRecordReservedConstantName(inputs, symbols, signatures, inputs[input].document, span, name))
+				return true;
+		}
+	}
+	return false;
+}
