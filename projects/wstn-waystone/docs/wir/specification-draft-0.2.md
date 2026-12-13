@@ -3897,7 +3897,11 @@ error: unsupported pointer conversion for target avr5
 
 ## 48.1 Format version
 
-The header major version changes for incompatible container or instruction semantics. Minor versions may add optional sections, optional feature bits, or reserved opcodes whose absence does not change existing meaning.
+WIR is under development at major version zero. A format change advances the minor
+version, including incompatible container or instruction changes. Both readers
+require the exact implemented version; older images must be rebuilt. Reaching
+version 1.0 is a separate stability decision, not an automatic consequence of a
+format change.
 
 Draft 0.2 advances the minor version from 0.1 for exactly this reason: it adds the `LOG` opcode (Section 31.3), the `WirLogKind` enum, and required `WirFeature.LOGGING = 6`, none of which change the meaning of a module that does not use them.
 
@@ -3923,9 +3927,21 @@ Readers reject the former 84-byte format rather than guessing its layout.
 
 Format 0.8 is the version of an image that may import a native library's global variable and
 that may carry a bound floating-point type, a `BOUND_INT` list of `F32` and `F64` arms with literals held at the lowest
-precision among the arms (Section 9.2.1). Both are additions that a 0.7 reader cannot verify, so the minor moves and every
-reader accepts exactly 0.8: an image of another format version is rejected with `UNSUPPORTED_FORMAT_VERSION`, "the image
+precision among the arms (Section 9.2.1). Both were additions that a 0.7 reader could not verify, so the minor moved and each
+reader then accepted exactly 0.8: an image of another format version is rejected with `UNSUPPORTED_FORMAT_VERSION`, "the image
 has a format version this tool does not read", and must be rebuilt.
+
+Format 0.9 adds the required dense `PARAMETERS` section (kind 40). Its 20-byte
+records carry owner domain, owner ID, physical ordinal, TypeId and optional name
+StringId. The complete layout and validation rules are in
+[container-v1.md, Physical parameters](container-v1.md#physical-parameters).
+Names are declaration information, independent of shared ABI function types.
+Every fixed function and function-import parameter is represented, and an absent
+name means genuinely unnamed. Companions retain names for their exposed
+signatures. This changes which containers are valid; under the pre-1.0 policy,
+the format advances from 0.8 to 0.9.
+Both readers accept exactly 0.9; old images must be rebuilt, without a legacy
+fallback that would treat their missing names as unnamed parameters.
 
 ## 48.2 Feature declarations
 

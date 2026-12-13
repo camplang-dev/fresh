@@ -11,7 +11,7 @@ Producer order is the canonical v1 section order. Padding is zero. The 32-byte
 content hash is SHA-256 over the complete image with bytes 60–91 treated as
 zero, together with the payload of the optional fixed-size `BUILD_RECORD` section below.
 The flags field, directory, padding, and all other section bytes remain in the
-hash domain. This producer and both reader paths use format 0.8. Other format versions are rejected;
+hash domain. This producer and both reader paths use format 0.9. Other format versions are rejected;
 there is no compatibility reader for the former inline function-signature records or build-record-free hash domain. An unknown
 required feature or required section, or a record size a section's kind does not
 allow, rejects the image; an unknown optional section is ignored by an
@@ -184,6 +184,41 @@ or the fallback if every guard is false. An unknown fact in a guard reached
 during selection rejects the binding. Convention zero in an arm selects the
 target default. A zero convention byte in a type with no arm list retains its
 ordinary fixed default meaning. A fixed-only image omits kind 39 and feature 7.
+
+### Physical parameters
+
+`PARAMETERS` (kind 40) is a required semantic section in every format 0.9
+image, including an empty table when no retained declaration has parameters.
+Each fixed physical parameter has one 20-byte, four-byte-aligned record:
+
+| Offset | Width | Field |
+| --- | --- | --- |
+| 0 | 4 | owner domain: 1 function, 2 function import |
+| 4 | 4 | one-based owner ID in that domain |
+| 8 | 4 | zero-based physical ordinal |
+| 12 | 4 | physical TypeId, or zero for an untyped slot signature |
+| 16 | 4 | name StringId, zero only for a genuinely unnamed parameter |
+
+Records sort by domain, owner and ordinal. Every owner's ordinal range is
+complete and consecutive; duplicate, missing, extra, out-of-range or unknown
+owners are invalid. A typed parameter agrees with `FUNCTION_TYPES`; untyped
+functions use zero. Function import records describe the fixed parameters of
+their referenced function. Variadic ellipses and `void` create no record.
+Names belong to declarations and do not affect shared function-type identity.
+
+Metadata-only companions retain the complete records for every signature they
+expose, with stable owner, type and string IDs. They omit import rows when the
+companion has no imports. Stripping implementation or debug information never
+strips names from the retained interface. Linking selects the owning image's
+records with its function; names are not resolved through producer metadata.
+
+C emission uses the declared name in definitions, public/import prototypes,
+and parameter reads. Only genuinely unnamed parameters use `pN`. These arise
+from an unnamed C99 prototype or Camp extern parameter, or a deliberately
+unnamed WIRS/low-level declaration. Compiler-supplied arguments have deterministic
+`__wstn_` names. Invalid C identifiers and duplicate physical names are refused;
+an explicit name is never silently rewritten. Pure function-pointer types have
+no owning parameter declarations and need no names.
 
 The `u16` at offset 6 of a named `STRUCT` or `UNION` type record can describe
 its public C declaration. Zero uses the default projection. One requests a

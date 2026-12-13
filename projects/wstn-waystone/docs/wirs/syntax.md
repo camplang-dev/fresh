@@ -42,7 +42,7 @@ unknown compatible sections. Callers can also force it through
 [WirsDisassembleOptions.lossless].
 
 ```wirs
-wir-image 0.1 flags 0
+wir-image 0.9 flags 0
 section 28 flags 2 entries 3 entry-size 12 alignment 4 hex 010000000300000007000000...
 section 29 flags 2 entries 1 entry-size 20 alignment 4 hex 010000000a000000000000000300000001000000
 ```
@@ -58,6 +58,15 @@ recreates the exact payload, flags, record count, record size, and alignment.
 This makes a released or compatible section inspectable and round-trippable
 before WIRS has a convenient semantic spelling for it. The core container
 reference names the standard kind numbers.
+
+Format 0.9 requires section 40, `PARAMETERS`, including an empty table for an
+image with no fixed parameters. The complete-image form preserves the table's
+20-byte owner/domain/ordinal/type/name records exactly. Named declaration
+parameters use this lossless form so assembly and disassembly cannot drop names.
+Semantic `PROC` and `extern` parameter lists contain types without identifiers;
+their fixed parameters are deliberately unnamed and have name StringId zero.
+Pure `FN` types carry ABI types without declaration names. Other WIR versions
+are rejected rather than interpreted as declarations with missing names.
 
 ### Metadata tables
 
