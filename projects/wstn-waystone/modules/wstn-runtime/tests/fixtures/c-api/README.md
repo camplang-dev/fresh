@@ -3,8 +3,8 @@
 Copy `image.camp` and `image.campbuild.template` into scratch, rename the
 template to `image.campbuild`, and build it to WIR with the fresh compiler. Compile `consumer.c`
 against the generated `wstn-runtime.h` and static runtime archive, then run the
-consumer with the image path as its only argument. The consumer defines
-`WSTN_RUNTIME_STATIC` before including the matching header. The runtime archive must
+consumer with the image path as its only argument. Use the generated static-library
+header without a consumer switch. The runtime archive must
 include the provider closure. Use the host C toolchain's normal system-library
 flags.
 
