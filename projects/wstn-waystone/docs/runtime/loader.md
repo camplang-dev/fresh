@@ -26,7 +26,7 @@ comparisons, import compatibility, ordering and target binding. `WirRuntimeOptio
 same choice for `runWirImage` and `runWirImageWithHost`; `loadWirRuntimeModuleInto` takes `verify = true` by default.
 Camp owns this policy at admission: ordinary commands trust stored hashes, and `--verify` checks captured inputs
 once before passing trusted captures to the runtime.
-The C API keeps `wstn_runtime_open` verified and offers `wstn_runtime_open_trusted` as an additive opt-out;
+The C API keeps `__wstn_runtime_open` verified and offers `__wstn_runtime_open_trusted` as an additive opt-out;
 the options layout and ABI version remain unchanged.
 
 No loaded module, global storage, rodata object, or initializer exists during
