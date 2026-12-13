@@ -37,7 +37,7 @@ Sources: [S03] in full; [S12] — Conversion Policy Tables. Each entry tests the
 - [x] **10-2-08-naturalPointerRoundTrip** (O, PASSING) — Explicit nint/nuint erasure and recovery preserve data-pointer bits on the target the program runs on.
 - [x] **10-2-09-naturalCarrierErasesQualifiers** (O, PASSING) — Recovery uses written qualifiers/lifetime after scalar erasure without an extra unsafe marker solely for them.
 - [x] **10-2-10-functionNaturalCarrierRejected** (E, PASSING) — Function pointers do not gain portable nint/nuint conversion.
-- [x] **10-2-11-untypedScalarRecovery** (O, PASSING) — Representable scalar/data/function carriers recover explicitly from untyped.
+- [x] **10-2-11-untypedScalarRecovery** (O, PASSING) — Representable scalar/data/function carriers recover explicitly from untyped. Both bool values round-trip as scalar values (hq#113, QJ-165); the bool rows are Fresh-only under hq#1004 / BUG-739.
 - [x] **10-2-12-untypedErasesShapeFacts** (O, PASSING) — Recovery does not demand a second unsafe marker solely for erased depth/domain/qualifier/signature facts.
 - [x] **10-2-13-untypedPointerIsNotFence** (E, PASSING) — untyped* remains a pointer to untyped storage and cannot substitute for the universal scalar fence.
 - [x] **10-2-14-qualifierAddition** (O, PASSING) — Adding const/volatile is permitted when the remaining conversion is valid.
