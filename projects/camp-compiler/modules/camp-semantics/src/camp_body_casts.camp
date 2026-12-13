@@ -122,8 +122,17 @@ internal void validateSemanticCastKind(
 		return;
 	if (bodyReportFunctionOutRelation(state, operand, destination))
 		return;
-	SemanticTypeId source = describeSemanticExpression(state.types, state.signatures,
-		state.symbols, state.tree, operand, state.locals.range(0, state.locals.count), state.signature, state.constants).type;
+	SemanticBoundExpressionDescriptor value = describeSemanticExpression(state.types, state.signatures,
+		state.symbols, state.tree, operand, state.locals.range(0, state.locals.count), state.signature, state.constants);
+	SemanticTypeId source = value.type;
+	SymbolId function = default;
+	SemanticTypeId callableSource = bodyCallableConventionSource(state, value, out function);
+	uint conventions = 0;
+	if (bodyCallableConventionsDiffer(state, expression.span, callableSource, destination, out conventions))
+	{
+		reportBodyCallableConventionMismatch(state, expression.span, callableSource, destination, conventions, function);
+		return;
+	}
 	if (source.isNone() || !semanticOptionalPayloadType(state.types, source).isNone()
 		|| !semanticOptionalPayloadType(state.types, destination).isNone())
 		return;
@@ -268,6 +277,107 @@ internal void validateSemanticCastKind(
 		&& (semanticFunctionNaturalIntegerPair(state.types, *from, *to)
 			|| semanticFunctionNaturalIntegerPair(state.types, *to, *from)))
 		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.FORBIDDEN_CAST, expression.span);
+}
+
+/// Finds the callable contract of a value, including a named function whose expression otherwise names its result.
+SemanticTypeId bodyCallableConventionSource(SemanticBodyBindState* state,
+	SemanticBoundExpressionDescriptor value, out SymbolId function)
+{
+	function = (SymbolId)0;
+	if (value.category != SemanticValueCategory.CALLABLE)
+		return value.type;
+	SemanticSignatureId signature = value.getSelectedSignature();
+	if (signature.isNone())
+		signature = state.signatures.findBySymbol(value.referencedSymbol);
+	if (signature.isNone())
+		return value.type;
+	function = state.signatures.signatureRef(signature).getSymbol();
+	return semanticSignatureCallableShape(state.types, state.signatures, signature, default,
+			bodyExtensionReferenceRequiresContext(state.signatures, value)
+				|| state.signatures.signatureRef(signature).getKind() == SemanticCallableKind.METHOD);
+}
+
+/// Reports a concrete call-spec difference on a target admitted by the conversion's guards.
+/// @remarks Resolved policy arms keep the producer's alias bindings; resolving their spelling in the consumer
+/// would lose that scope. The raw fn* fence has no concrete callable contract and is deliberately excluded.
+internal bool bodyCallableConventionsDiffer(SemanticBodyBindState* state, TextSpan span,
+	SemanticTypeId source, SemanticTypeId destination, out uint conventions)
+{
+	conventions = 0;
+	SemanticTypeDescriptor* from = state.types.typeRef(semanticCallableCarrier(state.types,
+		semanticUnqualifiedType(state.types, semanticResolveAlias(state.types, source))));
+	SemanticTypeDescriptor* to = state.types.typeRef(semanticCallableCarrier(state.types,
+		semanticUnqualifiedType(state.types, semanticResolveAlias(state.types, destination))));
+	if (!semanticCallableTypeKind(from.kind) || !semanticCallableTypeKind(to.kind)
+		|| semanticCallableConventionsMatch(from, to))
+		return false;
+	if (from.getDeferredCallSpec() == 0 && to.getDeferredCallSpec() == 0)
+		return true;
+	ulong targets = state.types.contextTargets(state.symbols, state.signature.symbol);
+	for (uint target = 0; target < 64; target++)
+	{
+		if ((targets & ((ulong)1 << target)) == 0)
+			continue;
+		bool reachable = true;
+		for (uint index = 0; state.types.narrowTree == (nuint)state.tree
+			&& index < state.types.narrowRegionCount && reachable; index++)
+		{
+			SemanticNarrowRegion region = state.types.narrowRegions[index];
+			if (span.start >= region.span.start && span.start - region.span.start < region.span.length)
+				reachable = state.types.requirementHoldsOn(region.requirement, target);
+		}
+		if (!reachable)
+			continue;
+		const char[] first = bodyCallableConventionOn(state, from, target);
+		const char[] second = bodyCallableConventionOn(state, to, target);
+		if (!semanticTextEquals(first, second))
+		{
+			// Deferred policies contain only default, cdecl, stdcall and pascal. Fixed spellings stay on their types.
+			conventions = bodyCallableConventionTag(first) | (bodyCallableConventionTag(second) << 2);
+			return true;
+		}
+	}
+	return false;
+}
+
+uint bodyCallableConventionTag(const char[] name) => semanticTextEquals(name, "_cdecl") ? 1
+	: semanticTextEquals(name, "_stdcall") ? 2 : semanticTextEquals(name, "_pascal") ? 3 : 0;
+
+internal void reportBodyCallableConventionMismatch(SemanticBodyBindState* state, TextSpan span,
+	SemanticTypeId source, SemanticTypeId destination, uint conventions, SymbolId function)
+{
+	SemanticBodyDiagnostic diagnostic = default;
+	diagnostic.code = SemanticBodyDiagnosticCode.CALLABLE_CONVENTION_MISMATCH;
+	diagnostic.body = state.signature.id;
+	diagnostic.location = { state.signature.document, bodyConversionReportSpan(state, span) };
+	diagnostic.sourceType = source;
+	diagnostic.destinationType = destination;
+	diagnostic.detail = conventions;
+	diagnostic.subject = function;
+	if (!state.analysis.appendDiagnostic(diagnostic)) state.resourceFailed = true;
+	state.failed = true;
+}
+
+scoped(state, callable) const char[] bodyCallableConventionOn(SemanticBodyBindState* state,
+	const SemanticTypeDescriptor* callable, uint target)
+{
+	uint policy = callable.getDeferredCallSpec();
+	if (policy == 0)
+		return callable.getCallSpecName();
+	for (uint index = 0; index < state.types.deferredCallArmCount(policy); index++)
+	{
+		SemanticCallConventionArm arm = state.types.deferredCallArmAt(policy, index);
+		bool selected = true;
+		for (uint guard = 0; guard < arm.guardCount && selected; guard++)
+			selected = semanticFormulaHolds(state.types, state.symbols,
+				state.types.deferredCallGuardAt(arm, guard), target, 0);
+		if (!selected)
+			continue;
+		return arm.convention == CallingConvention.CDECL ? "_cdecl"
+			: arm.convention == CallingConvention.STDCALL ? "_stdcall"
+			: arm.convention == CallingConvention.PASCAL ? "_pascal" : "";
+	}
+	return "";
 }
 
 // The classifier reads a top-level integer carrier as its payload; the cast refusal uses the same view.
