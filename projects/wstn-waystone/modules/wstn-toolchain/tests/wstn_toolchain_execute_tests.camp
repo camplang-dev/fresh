@@ -2,6 +2,191 @@ requires (TEST_MODULE && (SYSABI_DARWIN || SYSABI_GLIBC));
 
 namespace Wstn;
 
+struct ParallelExecutionObservation
+{
+	uint active;
+	uint peak;
+	uint starts;
+	uint finishes;
+}
+
+_wstncall void observeParallelExecution(void* context, ToolchainPlan* plan, uint command, bool starting)
+{
+	if (plan.commandKind(command) != COMPILE) return;
+	ParallelExecutionObservation* value = (ParallelExecutionObservation*)context;
+	if (starting)
+	{
+		value.starts++;
+		value.active++;
+		if (value.active > value.peak) value.peak = value.active;
+	}
+	else { value.finishes++; value.active--; }
+}
+
+void addParallelShell(ToolchainPlan* plan, const char[] directory, const char[] command)
+{
+	plan.beginCommand(COMPILE);
+	plan.setWorkingDirectory({ directory.elements, (uint)directory.length });
+	plan.argumentLiteral("/bin/sh");
+	plan.argumentLiteral("-c");
+	plan.argumentLiteral(command);
+	plan.endCommand();
+}
+
+@test
+void parallelCompilationReplacesTheOldestChildBeforeWaitingForTheNext(within Allocator* allocator, thrown Assertion*)
+{
+	IoError ioError = default;
+	FileSystem.createDirectory("wstn-parallel-window", true, catch ioError);
+	assert(ioError == default);
+	finally { FileSystem.deleteDirectory("wstn-parallel-window", true, catch ioError); }
+	ToolchainPlan* plan = new ToolchainPlan() finally delete;
+	addParallelShell(plan, "wstn-parallel-window", "printf zero");
+	// A fixed batch deadlocks here until the bounded loop fails: the replacement must start while child1 waits.
+	addParallelShell(plan, "wstn-parallel-window",
+		"i=0; while test ! -f replacement; do i=$((i+1)); test $i -lt 100 || exit 9; sleep 0.02; done; printf one");
+	addParallelShell(plan, "wstn-parallel-window", "touch replacement; printf two");
+	ParallelExecutionObservation observation = default;
+	ToolchainExecutionResult result = executeObservedToolchainPlan(plan, executeText("wstn-parallel-window/logs"),
+		null, default, null, (ToolchainObserveCommand)observeParallelExecution, &observation, false, 2);
+	assert(result.status == OK);
+	assert(observation.peak == 2 && observation.active == 0 && observation.starts == 3 && observation.finishes == 3);
+	assert(FileSystem.exists("wstn-parallel-window/replacement"));
+}
+
+@test
+void parallelCompilationReportsTheEarliestFailureAndDrainsWithoutStartingMore(within Allocator* allocator, thrown Assertion*)
+{
+	IoError ioError = default;
+	FileSystem.createDirectory("wstn-parallel-failure", true, catch ioError);
+	assert(ioError == default);
+	finally { FileSystem.deleteDirectory("wstn-parallel-failure", true, catch ioError); }
+	ToolchainPlan* plan = new ToolchainPlan() finally delete;
+	addParallelShell(plan, "wstn-parallel-failure", "sleep 0.1; exit 7");
+	addParallelShell(plan, "wstn-parallel-failure", "exit 9");
+	addParallelShell(plan, "wstn-parallel-failure", "sleep 0.2; touch drained");
+	addParallelShell(plan, "wstn-parallel-failure", "touch unexpected");
+	plan.beginCommand(LINK);
+	plan.argumentLiteral("/bin/sh"); plan.argumentLiteral("-c");
+	plan.argumentLiteral("touch wstn-parallel-failure/linked"); plan.endCommand();
+	ParallelExecutionObservation observation = default;
+	ToolchainExecutionResult result = executeObservedToolchainPlan(plan, executeText("wstn-parallel-failure/logs"),
+		null, default, null, (ToolchainObserveCommand)observeParallelExecution, &observation, false, 3);
+	assert(result.status == TOOL_FAILED && result.commandIndex == 0 && result.run.code == 7);
+	assert(observation.starts == 3 && observation.finishes == 3 && observation.active == 0);
+	assert(FileSystem.exists("wstn-parallel-failure/drained"));
+	assert(!FileSystem.exists("wstn-parallel-failure/unexpected") && !FileSystem.exists("wstn-parallel-failure/linked"));
+}
+
+@test
+void parallelCompilationDrainsAfterSpawnFailureAndReuseStaysSequential(within Allocator* allocator, thrown Assertion*)
+{
+	IoError ioError = default;
+	FileSystem.createDirectory("wstn-parallel-spawn", true, catch ioError);
+	assert(ioError == default);
+	finally { FileSystem.deleteDirectory("wstn-parallel-spawn", true, catch ioError); }
+	ToolchainPlan* plan = new ToolchainPlan() finally delete;
+	addParallelShell(plan, "wstn-parallel-spawn", "sleep 0.1; touch drained");
+	plan.beginCommand(COMPILE); plan.argumentLiteral("/nonexistent/wstn-parallel-missing"); plan.endCommand();
+	addParallelShell(plan, "wstn-parallel-spawn", "touch unexpected");
+	ParallelExecutionObservation observation = default;
+	ToolchainExecutionResult result = executeObservedToolchainPlan(plan, executeText("wstn-parallel-spawn/logs"),
+		null, default, null, (ToolchainObserveCommand)observeParallelExecution, &observation, false, 3);
+	assert(result.status == TOOL_FAILED && result.commandIndex == 1 && result.run.status == SPAWN_FAILED);
+	assert(observation.starts == 2 && observation.finishes == 2 && observation.active == 0);
+	assert(FileSystem.exists("wstn-parallel-spawn/drained") && !FileSystem.exists("wstn-parallel-spawn/unexpected"));
+	observation = default;
+	result = executeObservedToolchainPlan(plan, executeText("wstn-parallel-spawn/reused"), null, default, null,
+		(ToolchainObserveCommand)observeParallelExecution, &observation, true, 3);
+	assert(result.status == OK && observation.starts == 0 && observation.finishes == 0);
+}
+
+@test
+void parallelCompilationKeepsSharedPdbAndUnknownResponseFilesSerial(within Allocator* allocator, thrown Assertion*)
+{
+	ToolchainPlan* plan = new ToolchainPlan() finally delete;
+	plan.beginCommand(COMPILE); plan.argumentLiteral("cl"); plan.argumentLiteral("/Zi"); plan.endCommand();
+	assert(toolchainPlanSharesPdb(plan));
+	ToolchainPlan* synchronized = new ToolchainPlan() finally delete;
+	synchronized.beginCommand(COMPILE); synchronized.argumentLiteral("cl");
+	synchronized.argumentLiteral("/Zi"); synchronized.argumentLiteral("/FS"); synchronized.endCommand();
+	assert(!toolchainPlanSharesPdb(synchronized));
+	ToolchainPlan* embedded = new ToolchainPlan() finally delete;
+	embedded.beginCommand(COMPILE); embedded.argumentLiteral("cl"); embedded.argumentLiteral("/Z7"); embedded.endCommand();
+	assert(!toolchainPlanSharesPdb(embedded));
+	ToolchainPlan* opaque = new ToolchainPlan() finally delete;
+	opaque.beginCommand(COMPILE); opaque.argumentLiteral("cl"); opaque.argumentLiteral("@external.rsp"); opaque.endCommand();
+	assert(toolchainPlanSharesPdb(opaque));
+	ToolchainPlan* response = new ToolchainPlan() finally delete;
+	response.beginCommand(COMPILE); response.argumentLiteral("cl"); response.argumentLiteral("/Zi"); response.endCommand();
+	response.limitLastCommand(executeText("wstn-parallel-response"), 1, true);
+	assert(toolchainPlanSharesPdb(response));
+	ToolchainPlan* embeddedResponse = new ToolchainPlan() finally delete;
+	embeddedResponse.beginCommand(COMPILE); embeddedResponse.argumentLiteral("cl");
+	embeddedResponse.argumentLiteral("/Z7"); embeddedResponse.endCommand();
+	embeddedResponse.limitLastCommand(executeText("wstn-parallel-response"), 1, true);
+	assert(!toolchainPlanSharesPdb(embeddedResponse));
+}
+
+_wstncall bool refuseParallelLink(void* context)
+{
+	uint* calls = (uint*)context;
+	(*calls)++;
+	return false;
+}
+
+@test
+void parallelCompilationKeepsWritesAndLinkValidationAfterDrain(within Allocator* allocator, thrown Assertion*)
+{
+	IoError ioError = default;
+	FileSystem.createDirectory("wstn-parallel-barrier", true, catch ioError);
+	assert(ioError == default);
+	finally { FileSystem.deleteDirectory("wstn-parallel-barrier", true, catch ioError); }
+	ToolchainPlan* plan = new ToolchainPlan() finally delete;
+	addParallelShell(plan, "wstn-parallel-barrier", "sleep 0.1; test ! -f barrier || exit 8; touch first");
+	addParallelShell(plan, "wstn-parallel-barrier", "sleep 0.2; test ! -f barrier || exit 8; touch second");
+	plan.beginCommand(WRITE_FILE); plan.argumentLiteral("wstn-parallel-barrier/barrier");
+	plan.argumentLiteral("written after compilation"); plan.endCommand();
+	plan.beginCommand(ARCHIVE); plan.argumentLiteral("/bin/sh"); plan.argumentLiteral("-c");
+	plan.argumentLiteral("touch wstn-parallel-barrier/unexpected-link"); plan.endCommand();
+	uint calls = 0;
+	ToolchainExecutionResult result = executeObservedToolchainPlan(plan, executeText("wstn-parallel-barrier/logs"),
+		null, (ToolchainValidateLink)refuseParallelLink, &calls, default, null, false, 2);
+	assert(result.status == INPUT_REFUSED && result.commandIndex == 3 && calls == 1);
+	assert(FileSystem.exists("wstn-parallel-barrier/first") && FileSystem.exists("wstn-parallel-barrier/second"));
+	assert(FileSystem.exists("wstn-parallel-barrier/barrier") && !FileSystem.exists("wstn-parallel-barrier/unexpected-link"));
+}
+
+@test
+void parallelCompilationLeavesDefaultsAndSharedPdbExecutionSerial(within Allocator* allocator, thrown Assertion*)
+{
+	IoError ioError = default;
+	FileSystem.createDirectory("wstn-parallel-serial", true, catch ioError);
+	assert(ioError == default);
+	finally { FileSystem.deleteDirectory("wstn-parallel-serial", true, catch ioError); }
+	for (uint mode = 0; mode < 2; mode++)
+	{
+		ToolchainPlan* plan = new ToolchainPlan() finally delete;
+		for (uint index = 0; index < 2; index++)
+		{
+			plan.beginCommand(COMPILE);
+			plan.argumentLiteral("/bin/sh"); plan.argumentLiteral("-c");
+			plan.argumentLiteral("printf serial");
+			// /Zi is harmless shell $0 here, but still tests the real execution fallback.
+			if (mode != 0) plan.argumentLiteral("/Zi");
+			plan.endCommand();
+		}
+		ParallelExecutionObservation observation = default;
+		ToolchainExecutionResult result;
+		if (mode == 0)
+			result = executeObservedToolchainPlan(plan, executeText("wstn-parallel-serial/logs"), null, default, null,
+				(ToolchainObserveCommand)observeParallelExecution, &observation);
+		else result = executeObservedToolchainPlan(plan, executeText("wstn-parallel-serial/logs"), null, default, null,
+			(ToolchainObserveCommand)observeParallelExecution, &observation, false, 2);
+		assert(result.status == OK && observation.peak == 1 && observation.active == 0);
+	}
+}
+
 scoped(value) TargetAotText executeText(const char[] value) => { value.elements, (uint)value.length };
 
 struct ExecutionInputValidation

@@ -16,9 +16,10 @@ public enum ToolchainExecutionStatus
 /// Revalidates caller-owned inputs immediately before a linker or archiver process starts.
 public newtype ToolchainValidateLink: fn _wstncall bool(void* context);
 
-/// Observes a synchronous child-tool start and finish, including an unsuccessful finish.
+/// Observes child-tool starts and finishes on the executing caller's thread, including unsuccessful finishes.
 /// @remarks The plan and command index are borrowed for inspection only during the callback. No observer data is
 /// retained or included in a plan or artifact identity. WRITE_FILE is not a child tool and is not reported.
+/// Parallel compilation can report several starts before the corresponding finishes.
 public newtype ToolchainObserveCommand: fn _wstncall void(void* context, ToolchainPlan* plan, uint command, bool starting);
 
 /// Locates the command that stopped a plan.
@@ -70,10 +71,13 @@ public ToolchainExecutionResult executeCheckedToolchainPlan(ToolchainPlan* plan,
 /// Executes the same checked plan, with a borrowed observer around each actual child-tool execution.
 /// - reuseCompilation: Skips compiler children when the caller has checked every retained compile output against
 ///   the exact compilation inputs. Link validation, response files and other child tools still run.
+/// - compileJobs: Independent consecutive compiler commands may overlap up to this count; zero and one stay serial.
+///   File writes, link and archive remain barriers. A shared MSVC PDB or an unknown response file stays serial.
 public ToolchainExecutionResult executeObservedToolchainPlan(ToolchainPlan* plan,
 	TargetAotText workDirectory, ToolchainDiscovery* discovery, ToolchainValidateLink validateLink,
 	void* validationContext, ToolchainObserveCommand observeCommand, void* observerContext,
 	bool reuseCompilation = false,
+	uint compileJobs = 1,
 	within Allocator* allocator)
 {
 	ToolchainExecutionResult result = default;
@@ -95,6 +99,7 @@ public ToolchainExecutionResult executeObservedToolchainPlan(ToolchainPlan* plan
 		result.status = WORK_DIRECTORY_FAILED;
 		return result;
 	}
+	if (compileJobs > 1 && toolchainPlanSharesPdb(plan)) compileJobs = 1;
 	for (uint index = 0; index < plan.commandsCount(); index++)
 	{
 		result.commandIndex = index;
@@ -117,6 +122,19 @@ public ToolchainExecutionResult executeObservedToolchainPlan(ToolchainPlan* plan
 		ToolchainCommandKind kind = plan.commandKind(index);
 		if (kind == COMPILE && reuseCompilation)
 			continue;
+		if (kind == COMPILE && compileJobs > 1)
+		{
+			uint end = index + 1;
+			while (end < plan.commandsCount() && plan.commandKind(end) == COMPILE) end++;
+			if (end > index + 1)
+			{
+				ToolchainExecutionResult compiled = executeToolchainCompileWindow(plan, index, end, compileJobs,
+					workDirectory, discovery == null ? default : discovery.environment(), observeCommand, observerContext);
+				if (compiled.status != OK) return compiled;
+				index = end - 1;
+				continue;
+			}
+		}
 		if ((kind == LINK || kind == ARCHIVE) && validateLink != default && !validateLink(validationContext))
 		{
 			result.status = INPUT_REFUSED;
@@ -140,10 +158,119 @@ public ToolchainExecutionResult executeObservedToolchainPlan(ToolchainPlan* plan
 	return result;
 }
 
+// Only the caller thread starts, waits and observes. Replacing the oldest completed child keeps source-order
+// failure selection deterministic; every started child is drained even after a spawn or tool failure.
+ToolchainExecutionResult executeToolchainCompileWindow(ToolchainPlan* plan, uint first, uint end, uint jobs,
+	TargetAotText directory, wchar[] environment, ToolchainObserveCommand observe, void* context,
+	within Allocator* allocator)
+{
+	uint capacity = jobs < end - first ? jobs : end - first;
+	nuint[] children = new nuint[capacity] finally delete;
+	if (children.elements == null) return { RESOURCE_LIMIT, first };
+	ToolchainExecutionResult result = default;
+	uint next = first;
+	uint oldest = first;
+	while (next < end && next - oldest < capacity)
+	{
+		if (observe != default) observe(context, plan, next, true);
+		nuint child = 0;
+		ToolchainRunResult started = startToolchainCommand(plan, next, directory, environment, out child);
+		if (started.status != OK)
+		{
+			if (observe != default) observe(context, plan, next, false);
+			result = { started.status == ToolchainRunStatus.RESOURCE_LIMIT ? ToolchainExecutionStatus.RESOURCE_LIMIT
+				: ToolchainExecutionStatus.TOOL_FAILED, next, started };
+			break;
+		}
+		children[next % capacity] = child;
+		next++;
+	}
+	while (oldest < next)
+	{
+		ToolchainRunResult finished = waitToolchainChild(children[oldest % capacity]);
+		if (observe != default) observe(context, plan, oldest, false);
+		if (finished.status != OK && (result.status == OK || oldest < result.commandIndex))
+			result = { finished.status == ToolchainRunStatus.RESOURCE_LIMIT ? ToolchainExecutionStatus.RESOURCE_LIMIT
+				: ToolchainExecutionStatus.TOOL_FAILED, oldest, finished };
+		oldest++;
+		if (result.status != OK || next == end) continue;
+		if (observe != default) observe(context, plan, next, true);
+		nuint child = 0;
+		ToolchainRunResult started = startToolchainCommand(plan, next, directory, environment, out child);
+		if (started.status != OK)
+		{
+			if (observe != default) observe(context, plan, next, false);
+			result = { started.status == ToolchainRunStatus.RESOURCE_LIMIT ? ToolchainExecutionStatus.RESOURCE_LIMIT
+				: ToolchainExecutionStatus.TOOL_FAILED, next, started };
+			continue;
+		}
+		children[next % capacity] = child;
+		next++;
+	}
+	return result;
+}
+
+internal bool toolchainArgumentEquals(TargetAotText value, const char[] text)
+{
+	if (value.length != text.length) return false;
+	for (uint index = 0; index < value.length; index++)
+		if (value.bytes[index] != text[index]) return false;
+	return true;
+}
+
+// Inspect planned response-file arguments too; opaque external response files are conservatively serial.
+internal bool toolchainCommandSharesPdb(ToolchainPlan* plan, uint command)
+{
+	bool pdb = false;
+	bool synchronized = false;
+	for (uint index = 0; index < plan.executionArgumentsCount(command); index++)
+	{
+		TargetAotText value;
+		ToolchainSpan path;
+		plan.executionArgumentAt(command, index, out value, out path);
+		if (toolchainArgumentEquals(value, "/Zi") || toolchainArgumentEquals(value, "/ZI")) pdb = true;
+		if (toolchainArgumentEquals(value, "/FS")) synchronized = true;
+		if (value.length == 0 || value.bytes[0] != '@') continue;
+		bool known = false;
+		for (uint prior = 0; prior < command; prior++)
+		{
+			if (!plan.writesResponseFile(prior)) continue;
+			TargetAotText name;
+			plan.argumentAt(prior, 0, out name);
+			if (value.length != name.length + 1) continue;
+			bool same = true;
+			for (uint at = 0; at < name.length; at++)
+				if (value.bytes[at + 1] != name.bytes[at]) same = false;
+			if (!same) continue;
+			known = true;
+			if (toolchainCommandSharesPdb(plan, prior)) return true;
+			break;
+		}
+		if (!known) return true;
+	}
+	return pdb && !synchronized;
+}
+
+internal bool toolchainPlanSharesPdb(ToolchainPlan* plan)
+{
+	for (uint index = 0; index < plan.commandsCount(); index++)
+		if (plan.commandKind(index) == COMPILE && toolchainCommandSharesPdb(plan, index)) return true;
+	return false;
+}
+
 // Runs one tool command with its output in the numbered log of the work directory.
 ToolchainRunResult runToolchainCommand(ToolchainPlan* plan, uint index, TargetAotText workDirectory,
 	wchar[] environment, within Allocator* allocator)
 {
+	nuint child = 0;
+	ToolchainRunResult started = startToolchainCommand(plan, index, workDirectory, environment, out child);
+	return started.status == OK ? waitToolchainChild(child) : started;
+}
+
+ToolchainRunResult startToolchainCommand(ToolchainPlan* plan, uint index, TargetAotText workDirectory,
+	wchar[] environment, out nuint child, within Allocator* allocator)
+{
+	child = 0;
 	uint count = plan.executionArgumentsCount(index);
 	if (workDirectory.length + 24 > 1024)
 		return { RESOURCE_LIMIT, 0 };
@@ -173,8 +300,8 @@ ToolchainRunResult runToolchainCommand(ToolchainPlan* plan, uint index, TargetAo
 			return { RESOURCE_LIMIT, 0 };
 		childDirectory = { &directory[0], resolved };
 	}
-	ToolchainRunResult run = runToolchainProcessInEnvironment(arguments.elements, count, log, default,
-		plan.standardInputPath(index), childDirectory, environment);
+	ToolchainRunResult run = startToolchainProcessInEnvironment(arguments.elements, count, log, default,
+		plan.standardInputPath(index), childDirectory, environment, out child);
 	return run;
 }
 
