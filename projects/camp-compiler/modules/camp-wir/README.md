@@ -66,7 +66,7 @@ The implemented representation-driven mapping is deliberately explicit:
 | signed, unsigned, or floating arithmetic/comparison | matching signed, unsigned, or floating WIR operation |
 | `CALL_DIRECT` | argument `MOV` instructions, then `CALL_D` |
 | `CALL_INDIRECT` | argument `MOV` instructions, then `CALL_I` |
-| conditional branch | `BR_ZERO` then `JMP` |
+| conditional branch | `BR_ZERO` then `JMP`; a second `JMP` when the target is far |
 | scalar / void return | `RET` / `RET_VOID` |
 
 The table lists the core sequences. Features the language lowers earlier
@@ -83,18 +83,17 @@ scratch registers. A call
 carries at most 16 arguments. Hard format limits are 65535 functions per module
 (a direct call names its callee through a callsite descriptor and `ADDR_FUNC`
 carries a 16-bit function number) and a 31-bit stride or allocation size.
-A conditional branch reaches at most 32767 instructions forward or 32768 back, and an
-unconditional jump 8388607 forward or 8388608 back; a function so long that a branch
-exceeds that range in a way the emitter cannot rearrange reports
-`BRANCH_RANGE_EXCEEDED` and asks for the function to be split.
+A conditional branch has a 16-bit displacement, 32767 instructions forward or
+32768 back, and an unconditional jump a 24-bit one. A conditional branch that
+cannot reach its target is widened: it skips the jump that follows it, to a
+second jump inserted there, and keeps its opcode. Only bodies with such a branch
+take the extra pass. A branch farther than a jump reaches, 8388607 instructions
+forward or 8388608 back, reports `BRANCH_RANGE_EXCEEDED`.
 
 Every failure is a `CampWirDiagnostic` and publishes no module. A code names
 the cause: `FUNCTION_CAPACITY_EXCEEDED`, `REGISTER_CAPACITY_EXCEEDED`,
 `CALL_ARGUMENT_LIMIT` and `FORMAT_LIMIT` are limits of the input size;
-`BRANCH_RANGE_EXCEEDED` is a branch the format cannot reach: a conditional branch has a 16-bit
-displacement, so when its false target is farther the branch and the jump after it swap roles (the
-jump reaches 24 bits), and the code is reported only when the true target is out of range too, or
-a `BR_BOUND` edge is; `UNSUPPORTED_LOWERING` is reserved for a scalar or native calling convention
+`BRANCH_RANGE_EXCEEDED` is a jump past 24 bits; `UNSUPPORTED_LOWERING` is reserved for a scalar or native calling convention
 that WIR has no form for; `INVALID_LOWERING` is an internal invariant failure
 that the caller reports as an internal error. `EMISSION_FAILED` covers a failed
 scratch allocation. Tests lower the limits through `CampWirEmissionLimits`.

@@ -69,13 +69,13 @@ struct CampWirFunctionTable
 
 // Emission adds one row per actual instruction, including argument moves and spills.
 // Keep growth independent of the maximum supported arity and report allocation failure atomically.
-struct CampWirInstructionMaps
+internal struct CampWirInstructionMaps
 {
 	Allocator* allocator;
 	Table<CampWirInstructionMap> rows;
 	bool failed;
 
-	void append(in CampWirInstructionMap value)
+	internal void append(in CampWirInstructionMap value)
 	{
 		if (!this.failed && !(within (this.allocator) this.rows.append(value)))
 			this.failed = true;
@@ -110,7 +110,7 @@ struct CampWirCallResult
 	byte scratch;
 }
 
-struct CampWirBranchPatch
+internal struct CampWirBranchPatch
 {
 	uint codeOffset;
 	LoweringBlockId target;
@@ -119,6 +119,8 @@ struct CampWirBranchPatch
 	/// A `BR.BOUND`: the branch binding decides, named by the availability formula [formula].
 	bool bound;
 	uint formula;
+	/// A conditional branch out of reach of its target: it skips the jump after it to a jump inserted behind that one.
+	bool wide;
 }
 
 /// Caches the portable Waystone primitive records selected from explicit
@@ -1794,6 +1796,7 @@ CampWirDiagnostic campWirEmitBodies(CampWirBodyEmissionInputs* inputs)
 			return resultLocals;
 		body.codeStart = emitter.codeOffset();
 		uint bodyPatchStart = *patchCount;
+		uint bodyMapStart = maps.rows.count;
 
 		for (uint blockOffset = 0; blockOffset < body.body.getBlockCount(); blockOffset++)
 		{
@@ -1818,9 +1821,11 @@ CampWirDiagnostic campWirEmitBodies(CampWirBodyEmissionInputs* inputs)
 			}
 		}
 		CampWirDiagnostic patched = campWirPatchBodyBranches(fragment, body, blockCodeOffsets,
-			patches, bodyPatchStart, *patchCount, emitter);
+			patches, bodyPatchStart, *patchCount, maps, bodyMapStart, emitter);
 		if (!patched.succeeded())
 			return patched;
+		// Widening a far branch adds instructions, and so maps.
+		*mapCount = maps.rows.count;
 		if (!campWirAddBodyBlockConditions(fragment, body, function, blockCodeOffsets, patches,
 			bodyPatchStart, *patchCount, availability, flags, emitter))
 			return campWirDiagnostic(EMISSION_FAILED, (LoweringInstructionId)0, body.body.getCauseSymbol(),
@@ -4478,37 +4483,6 @@ bool campWirAddBodyBlockConditions(
 	return true;
 }
 
-// Patches a conditional branch whose false target is out of 16-bit range together with the jump to its true target
-// that follows it: `BR_NONZERO` reaches the true target and `JMP` the false one. False when the pair has another shape
-// or the true target is out of range too.
-bool campWirSwapFarBranch(
-	LoweringFragment* fragment,
-	CampWirBodyEmission body,
-	uint[] blockCodeOffsets,
-	CampWirBranchPatch[] patches,
-	uint patchIndex,
-	uint patchCount,
-	Wstn::WirEmitter* emitter)
-{
-	if (patchIndex + 1 >= patchCount)
-		return false;
-	CampWirBranchPatch patch = patches[patchIndex];
-	CampWirBranchPatch jump = patches[patchIndex + 1];
-	if (jump.conditional || jump.codeOffset != patch.codeOffset + 1 || (uint)jump.target == 0
-		|| (uint)jump.target > fragment.getBlockCount()
-		|| fragment.getBlock((uint)jump.target - 1).getBody() != body.body.getId())
-		return false;
-	int trueDisplacement = (int)blockCodeOffsets[(uint)jump.target - 1] - (int)patch.codeOffset - 1;
-	int falseDisplacement = (int)blockCodeOffsets[(uint)patch.target - 1] - (int)jump.codeOffset - 1;
-	if (trueDisplacement < -32768 || trueDisplacement > 32767
-		|| falseDisplacement < -8388608 || falseDisplacement > 8388607)
-		return false;
-	emitter.replaceInstruction(patch.codeOffset,
-		Wstn::makeWirAsBx(BR_NONZERO, patch.conditionRegister, (short)trueDisplacement));
-	emitter.replaceInstruction(jump.codeOffset, Wstn::makeWirAx(JMP, (uint)falseDisplacement));
-	return true;
-}
-
 CampWirDiagnostic campWirPatchBodyBranches(
 	LoweringFragment* fragment,
 	CampWirBodyEmission body,
@@ -4516,50 +4490,193 @@ CampWirDiagnostic campWirPatchBodyBranches(
 	CampWirBranchPatch[] patches,
 	uint patchStart,
 	uint patchCount,
+	CampWirInstructionMaps* maps,
+	uint mapStart,
 	Wstn::WirEmitter* emitter)
 {
 	for (uint patchIndex = patchStart; patchIndex < patchCount; patchIndex++)
 	{
+		LoweringBlockId id = patches[patchIndex].target;
+		if ((uint)id == 0 || (uint)id > fragment.getBlockCount()
+			|| fragment.getBlock((uint)id - 1).getBody() != body.body.getId())
+			return campWirDiagnostic(INVALID_LOWERING, (LoweringInstructionId)0, body.body.getCauseSymbol(),
+				campWirRootLocation(fragment, body.body));
+	}
+	CampWirDiagnosticCode placed = campWirPlaceBranches(blockCodeOffsets, body.body.getFirstBlock(),
+		body.body.getBlockCount(), patches, patchStart, patchCount, maps, mapStart, body.codeStart, emitter);
+	if (placed != NONE)
+		return campWirDiagnostic(placed, (LoweringInstructionId)0, body.body.getCauseSymbol(),
+			campWirRootLocation(fragment, body.body));
+	return default;
+}
+
+// Writes every recorded branch of one body into its code. A conditional branch has a 16-bit displacement; when one
+// cannot reach its target the far ones are widened and all are written again, so other bodies pay nothing.
+internal CampWirDiagnosticCode campWirPlaceBranches(
+	uint[] blockCodeOffsets,
+	uint firstBlock,
+	uint blockCount,
+	CampWirBranchPatch[] patches,
+	uint patchStart,
+	uint patchCount,
+	CampWirInstructionMaps* maps,
+	uint mapStart,
+	uint codeStart,
+	Wstn::WirEmitter* emitter)
+{
+	bool far = false;
+	CampWirDiagnosticCode written = campWirWriteBranches(blockCodeOffsets, patches, patchStart, patchCount,
+		emitter, out far);
+	if (written != NONE || !far)
+		return written;
+	CampWirDiagnosticCode widened = campWirWidenFarBranches(blockCodeOffsets, firstBlock, blockCount, patches,
+		patchStart, patchCount, maps, mapStart, codeStart, emitter);
+	if (widened != NONE)
+		return widened;
+	return campWirWriteBranches(blockCodeOffsets, patches, patchStart, patchCount, emitter, out far);
+}
+
+CampWirDiagnosticCode campWirWriteBranches(
+	uint[] blockCodeOffsets,
+	CampWirBranchPatch[] patches,
+	uint patchStart,
+	uint patchCount,
+	Wstn::WirEmitter* emitter,
+	out bool far)
+{
+	far = false;
+	for (uint patchIndex = patchStart; patchIndex < patchCount; patchIndex++)
+	{
 		CampWirBranchPatch patch = patches[patchIndex];
-		if ((uint)patch.target == 0 || (uint)patch.target > fragment.getBlockCount())
-			return campWirDiagnostic(INVALID_LOWERING, (LoweringInstructionId)0, body.body.getCauseSymbol(),
-				campWirRootLocation(fragment, body.body));
-		LoweringBlockDescriptor target = fragment.getBlock((uint)patch.target - 1);
-		if (target.getBody() != body.body.getId())
-			return campWirDiagnostic(INVALID_LOWERING, (LoweringInstructionId)0, body.body.getCauseSymbol(),
-				campWirRootLocation(fragment, body.body));
-		int displacement = (int)blockCodeOffsets[(uint)patch.target - 1]
-			- (int)patch.codeOffset - 1;
-		if (patch.conditional)
-		{
-			if (displacement < -32768 || displacement > 32767)
-			{
-				// The false target is out of reach of the 16-bit displacement. The jump that follows the branch
-				// reaches 24 bits, so when the true target is near, the pair is swapped: branch to the true
-				// target when the condition holds, and jump to the false target otherwise.
-				if (patch.bound || !campWirSwapFarBranch(fragment, body, blockCodeOffsets, patches, patchIndex,
-					patchCount, emitter))
-					return campWirDiagnostic(BRANCH_RANGE_EXCEEDED, (LoweringInstructionId)0, body.body.getCauseSymbol(),
-						campWirRootLocation(fragment, body.body));
-				// The jump after the branch is patched with it.
-				patchIndex++;
-				continue;
-			}
-			Wstn::WirInstruction branch = patch.bound
-				? Wstn::makeWirAsBx(BR_BOUND, 0, (short)displacement)
-				: Wstn::makeWirAsBx(BR_ZERO, patch.conditionRegister, (short)displacement);
-			emitter.replaceInstruction(patch.codeOffset, branch);
-		}
-		else
+		int target = (int)blockCodeOffsets[(uint)patch.target - 1];
+		int displacement = target - (int)patch.codeOffset - 1;
+		if (!patch.conditional)
 		{
 			if (displacement < -8388608 || displacement > 8388607)
-				return campWirDiagnostic(BRANCH_RANGE_EXCEEDED, (LoweringInstructionId)0, body.body.getCauseSymbol(),
-					campWirRootLocation(fragment, body.body));
-			Wstn::WirInstruction branch = Wstn::makeWirAx(JMP, (uint)displacement);
-			emitter.replaceInstruction(patch.codeOffset, branch);
+				return BRANCH_RANGE_EXCEEDED;
+			emitter.replaceInstruction(patch.codeOffset, Wstn::makeWirAx(JMP, (uint)displacement));
+			continue;
 		}
+		if (patch.wide)
+		{
+			// The branch skips the jump that follows it, to the inserted jump that reaches its target.
+			int inserted = target - (int)patch.codeOffset - 3;
+			if (inserted < -8388608 || inserted > 8388607)
+				return BRANCH_RANGE_EXCEEDED;
+			emitter.replaceInstruction(patch.codeOffset + 2, Wstn::makeWirAx(JMP, (uint)inserted));
+			displacement = 1;
+		}
+		else if (displacement < -32768 || displacement > 32767)
+		{
+			far = true;
+			continue;
+		}
+		Wstn::WirInstruction branch = patch.bound
+			? Wstn::makeWirAsBx(BR_BOUND, 0, (short)displacement)
+			: Wstn::makeWirAsBx(BR_ZERO, patch.conditionRegister, (short)displacement);
+		emitter.replaceInstruction(patch.codeOffset, branch);
 	}
-	return default;
+	return NONE;
+}
+
+// Widens the conditional branches of one body that their displacement cannot reach:
+//     BR +1        the branch, with its opcode and condition; when taken it skips the next jump
+//     JMP other    the jump that already followed it
+//     JMP target   inserted; a jump has a 24-bit displacement
+// The branch keeps its opcode, so what coverage counts as taken and what an edge condition guards stay the same.
+// Widening moves later code further away, so the ranges are checked until no branch changes. Then the code, block
+// offsets, branch records and instruction maps move once.
+CampWirDiagnosticCode campWirWidenFarBranches(
+	uint[] blockCodeOffsets,
+	uint firstBlock,
+	uint blockCount,
+	CampWirBranchPatch[] patches,
+	uint patchStart,
+	uint patchCount,
+	CampWirInstructionMaps* maps,
+	uint mapStart,
+	uint codeStart,
+	Wstn::WirEmitter* emitter)
+{
+	// Each widened branch inserts one instruction before the code offset recorded here, in ascending order.
+	uint[] points = within (maps.allocator) new uint[patchCount - patchStart];
+	if (points.elements == null)
+		return EMISSION_FAILED;
+	finally { within (maps.allocator) delete points; }
+	uint pointCount = 0;
+	bool changed = true;
+	while (changed)
+	{
+		changed = false;
+		for (uint index = patchStart; index < patchCount; index++)
+		{
+			CampWirBranchPatch patch = patches[index];
+			if (!patch.conditional || patch.wide)
+				continue;
+			int displacement = (int)campWirMovedOffset(points[..pointCount], blockCodeOffsets[(uint)patch.target - 1])
+				- (int)campWirMovedOffset(points[..pointCount], patch.codeOffset) - 1;
+			if (displacement >= -32768 && displacement <= 32767)
+				continue;
+			if (index + 1 >= patchCount || patches[index + 1].conditional
+				|| patches[index + 1].codeOffset != patch.codeOffset + 1)
+				return INVALID_LOWERING;
+			patches[index].wide = true;
+			changed = true;
+		}
+		pointCount = 0;
+		for (uint index = patchStart; index < patchCount; index++)
+			if (patches[index].wide)
+				points[pointCount++] = patches[index].codeOffset + 2;
+	}
+
+	emitter.insertInstructions(points[..pointCount], Wstn::makeWirAx(JMP, 0));
+	for (uint index = firstBlock - 1; index < firstBlock - 1 + blockCount; index++)
+		blockCodeOffsets[index] = campWirMovedOffset(points[..pointCount], blockCodeOffsets[index]);
+	for (uint index = patchStart; index < patchCount; index++)
+		patches[index].codeOffset = campWirMovedOffset(points[..pointCount], patches[index].codeOffset);
+
+	// Maps are in code order. Each inserted jump takes the source of the jump before it.
+	uint mapped = maps.rows.count;
+	if (mapped <= mapStart)
+		return INVALID_LOWERING;
+	for (uint index = 0; index < pointCount; index++)
+		maps.append(*maps.rows.at(mapped - 1));
+	if (maps.failed)
+		return EMISSION_FAILED;
+	uint to = maps.rows.count;
+	uint remaining = pointCount;
+	for (uint from = mapped; from > mapStart && remaining != 0; from--)
+	{
+		CampWirInstructionMap row = *maps.rows.at(from - 1);
+		uint offset = codeStart + (uint)row.programCounter;
+		if (points[remaining - 1] == offset + 1)
+		{
+			row.programCounter = (CampWirProgramCounter)(offset + remaining - codeStart);
+			(*maps.rows.at(--to)) = row;
+			remaining--;
+		}
+		else if (points[remaining - 1] > offset)
+			return INVALID_LOWERING;
+		row.programCounter = (CampWirProgramCounter)(offset + remaining - codeStart);
+		(*maps.rows.at(--to)) = row;
+	}
+	return remaining == 0 ? NONE : INVALID_LOWERING;
+}
+
+// Where the instruction at `offset` is once one instruction is inserted before each of `points`.
+uint campWirMovedOffset(const uint[] points, uint offset)
+{
+	uint low = 0;
+	uint high = (uint)points.length;
+	while (low < high)
+	{
+		uint middle = (low + high) / 2;
+		if (points[middle] <= offset)
+			low = middle + 1;
+		else
+			high = middle;
+	}
+	return offset + low;
 }
 
 LoweringOperandDescriptor campWirOperand(
