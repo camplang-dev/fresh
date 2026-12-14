@@ -11,8 +11,8 @@ This companion and manifest arrangement is temporary until after the B10N gate.
 ## The companion
 
 `makeNativeCompanion(sourceImage)` writes a metadata-only image (container
-header flag 2) with these sections of the source image, each byte for byte and
-with its own flags and alignment, in the container's section order:
+header flag 2). It copies these source sections byte for byte, retaining their
+flags and alignment, and emits the required format-0.9 parameter table:
 
 | Section | Why it is kept |
 |---|---|
@@ -21,10 +21,11 @@ with its own flags and alignment, in the container's section order:
 | `FUNCTION_SIGNATURES` | Associates each function id with its authoritative static function type in `FUNCTION_TYPES`. |
 | `METADATA_TABLES` | The producer's own metadata, never decoded by Waystone. |
 | `FUNCTION_TYPES` | Static callback signatures, including calling convention and variadic parameters. |
+| `PARAMETERS` | Complete function-domain records for every retained signature, sorted by owner and ordinal with stable owner, type and string IDs. Import-domain records are omitted because the companion has no imports. The section is present even when empty. |
 
 The language-neutral sections let a consumer check types without reading
 a producer's metadata schema. A section the
-source lacks is left out. The companion holds no `CODE`, `FUNCTIONS`, `GLOBALS`
+source lacks is left out, except for the required `PARAMETERS` section. The companion holds no `CODE`, `FUNCTIONS`, `GLOBALS`
 or `INITIALIZERS`, so a reader accepts it in the role the container
 specification names, and the verifier checks its signatures' types but not that
 their functions exist (`container-v1.md`). A producer that wants less in its
