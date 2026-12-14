@@ -11,10 +11,91 @@ internal struct CampCliNativeOutputPlan
 	fixed char[CAMP_FINGERPRINT_TEXT_LENGTH] reservation;
 }
 
+// The parent's model is reusable only when its producer has the same standalone root and a complete,
+// unconditional static closure. Exclusions and target-selected argument files keep the reload path.
+bool campCliNativeReservationModules(const CampCliNativeProjectRequest* prepared,
+	CampCliOptions* project, bool[] visible)
+{
+	BuildGraph* graph = prepared.graph;
+	CampCliBuildUniverse* universe = prepared.universe;
+	if (graph == null || universe == null || prepared.module >= graph.getModuleCount()
+		|| visible.length != graph.getModuleCount() || project.inputBuildText.length != 0
+		|| prepared.options.inputBuildText.length != 0 || universe.hasConditionalArgumentFiles()) return false;
+	BuildModuleDescriptor producer = graph.getModule(prepared.module);
+	CampCliBuildRoot root = findCampCliBuildRoot(project.input);
+	finally disposeCampCliBuildRoot(&root);
+	if (root.logicalInitialDirectory == null) return false;
+	string logical = campCliJoinPath(root.logicalInitialDirectory, campCliFileName(project.input)) finally delete;
+	string physical = campCliSharedApiAbsolutePath(universe.findPhysicalPath(producer.buildPath)) finally delete;
+	if (logical == null || physical == null || !campCliTextEquals(logical, producer.buildPath)
+		|| physical.compareTo(project.input, configured(OS_WINDOWS)) != 0) return false;
+	visible[prepared.module] = true;
+	bool changed = true;
+	while (changed)
+	{
+		changed = false;
+		for (uint module = 0; module < graph.getModuleCount(); module++)
+		{
+			if (!visible[module]) continue;
+			for (uint reference = 0; reference < graph.getReferenceCount(module); reference++)
+			{
+				if (graph.getReferenceMode(module, reference) != DependencyLinkMode.STATIC
+					|| graph.getReferenceCondition(module, reference) != null) return false;
+				bool found = false;
+				for (uint child = 0; child < graph.getModuleCount(); child++)
+					if (campCliTextEquals(graph.getReference(module, reference), graph.getModule(child).buildPath))
+					{
+						found = true;
+						if (!visible[child])
+						{
+							visible[child] = true;
+							changed = true;
+						}
+					}
+				if (!found) return false;
+			}
+			for (uint index = 0; index < graph.getDirectiveCount(module); index++)
+			{
+				BuildDirectiveKind kind = graph.getDirective(module, index).kind;
+				if (kind == BuildDirectiveKind.SOURCE_EXCLUDE || kind == BuildDirectiveKind.WAYSTONE_EXTENSION
+					|| kind == BuildDirectiveKind.NATIVE_IMPORT || kind == BuildDirectiveKind.NATIVE_LINK
+					|| kind == BuildDirectiveKind.NATIVE_FRAMEWORK || kind == BuildDirectiveKind.NATIVE_RUNTIME_PATH)
+					return false;
+			}
+		}
+	}
+	for (uint index = 0; index < graph.getSourceCount(); index++)
+	{
+		BuildSourceDescriptor source = graph.getSource(index);
+		if (!source.apiOnly && !source.explicitApi) continue;
+		for (uint module = 0; module < graph.getModuleCount(); module++)
+			if (visible[module] && source.moduleId == graph.getModule(module).id) return false;
+	}
+	return true;
+}
+
+bool tryReserveCampCliNativeView(const CampCliNativeProjectRequest* prepared, CampCliOptions* project,
+	const char[] key, CampNativeArtifact artifact, out CampCliResult result, within Allocator* allocator)
+{
+	result = default;
+	if (prepared == null || prepared.options == null || prepared.graph == null
+		|| prepared.selection == null || prepared.selection.configuration == null || project.sourceDelivery) return false;
+	bool[] visible = new bool[prepared.graph.getModuleCount()] {} finally delete;
+	if (visible.elements == null || !campCliNativeReservationModules(prepared, project, visible)) return false;
+	// Resolve only this producer's declarations, with the exact inherited definitions and resolved target/width
+	// of the normalized child request. The parent's own flags must not appear in the child's folder name.
+	CampCliSelection* selection = new CampCliSelection() finally delete;
+	if (selection == null || !resolveCampCliBuildSelection(prepared.service, prepared.graph,
+		prepared.universe, project, selection, visible)) return false;
+	result = reserveCampCliNativeOutput(project, prepared.graph, prepared.universe, selection,
+		prepared.session, key, artifact, prepared.graph.getModule(prepared.module).buildPath);
+	return true;
+}
+
 // Reserving a source scope's outputs before recursion makes ownership independent of dependency build order.
 internal CampCliResult reserveCampCliNativeProject(CompilerService* service, Workspace* workspace,
 	CampCliOptions* project, CampCliWriters writers, CampCliBuildSession* session, const char[] key,
-	CampNativeArtifact artifact, within Allocator* allocator)
+	CampNativeArtifact artifact, const CampCliNativeProjectRequest* prepared, within Allocator* allocator)
 {
 	// The session already shares a selected producer across repeated static edges. Its successful
 	// placement reservation can also be shared when the complete planning request is unchanged.
@@ -38,6 +119,12 @@ internal CampCliResult reserveCampCliNativeProject(CompilerService* service, Wor
 		hash.appendField(project.referenceCacheRoot);
 		hash.finish(request[..]);
 		if (session.hasNativeSourceReservation(key, request[..])) return { 0, OK };
+	}
+	CampCliResult borrowed = default;
+	if (repeatable && tryReserveCampCliNativeView(prepared, project, key, artifact, out borrowed))
+	{
+		if (borrowed.exitCode == 0) session.keepNativeSourceReservation(key, request[..]);
+		return borrowed;
 	}
 	CampCliBuildUniverse* universe = null;
 	bool timing = project.timing != null && artifact == CampNativeArtifact.STATIC_LIBRARY;
@@ -73,13 +160,14 @@ internal CampCliResult reserveCampCliNativeProject(CompilerService* service, Wor
 
 internal CampCliResult reserveCampCliNativeOutput(CampCliOptions* options, BuildGraph* graph,
 	CampCliBuildUniverse* universe, CampCliSelection* selection, CampCliBuildSession* session,
-	const char[] key, CampNativeArtifact artifact, within Allocator* allocator)
+	const char[] key, CampNativeArtifact artifact, const char[] producerRoot = default, within Allocator* allocator)
 {
 	if (selection == null || selection.configuration == null)
 		return { 1, FAILED };
-	const char[] name = campCliRootModuleName(graph, universe.getRootBuildPath());
+	const char[] root = producerRoot.length == 0 ? universe.getRootBuildPath() : producerRoot;
+	const char[] name = campCliRootModuleName(graph, root);
 	const char[] target = campCliNativeTarget(options);
-	string outputRoot = campCliOutputRoot(graph, universe.getRootBuildPath(), campCliOutputAnchor(options)) finally delete;
+	string outputRoot = campCliOutputRoot(graph, root, campCliOutputAnchor(options)) finally delete;
 	if (outputRoot == null)
 		return { 1, RESOURCE_LIMIT };
 	CampNativeResult placement = default;
@@ -153,7 +241,7 @@ escaped string campCliSharedProviderPath(BuildGraph* graph, CampCliBuildUniverse
 }
 
 /// Resolves a physical path against the process directory before comparing it with another scope.
-escaped string campCliSharedApiAbsolutePath(const char[] path, within allocator)
+internal escaped string campCliSharedApiAbsolutePath(const char[] path, within allocator)
 {
 	fixed char[CAMP_CLI_SOURCEFILE_PATH_CAPACITY] current = default;
 	nuint length = Env.getCurrentDirectory(buffer: current[..]);
