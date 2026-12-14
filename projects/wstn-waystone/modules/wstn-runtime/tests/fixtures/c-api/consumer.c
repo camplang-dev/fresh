@@ -52,13 +52,8 @@ int main(int argc, char **argv) {
     if (__wstn_runtime_invoke(runtime, id, NULL, 0, &result) != 0 || result != 37) return 20;
     if (__wstn_runtime_last_error(runtime) != 0) return 21;
     if (__wstn_runtime_find_export(runtime, "member:withCallback", &id) != 0) return 26;
-#if defined(_M_IX86) || defined(__i386__)
-    if (__wstn_runtime_invoke(runtime, id, NULL, 0, &result) != __WSTN_RUNTIME_UNSUPPORTED_NATIVE_SIGNATURE
-        || result != 0 || callback_calls || __wstn_runtime_last_error(runtime) != __WSTN_RUNTIME_UNSUPPORTED_NATIVE_SIGNATURE) return 27;
-#else
     if (__wstn_runtime_invoke(runtime, id, NULL, 0, &result) != 0 || result != 14) return 27;
     if (callback_calls != 1) return 39;
-#endif
     if (__wstn_runtime_find_export(runtime, "member:next", &id) != 0) return 28;
     if (__wstn_runtime_invoke(runtime, id, NULL, 0, &result) != 0 || result != 1) return 29;
     if (__wstn_runtime_invoke(runtime, id, NULL, 0, &result) != 0 || result != 2) return 30;

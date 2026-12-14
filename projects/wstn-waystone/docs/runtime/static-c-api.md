@@ -59,10 +59,10 @@ that invoke is outside the v1 contract. A callback trap fails the enclosing
 invoke and sets the same handle's last error. There is no separate callback
 trap policy.
 
-Interpreted callbacks currently require an x64 trampoline. On x86, passing an
-interpreted function to a native import returns `UNSUPPORTED_NATIVE_SIGNATURE`
-(31) before the host function is called. The handle remains usable after that
-failure. Native x86 callback trampolines are tracked separately in `camp/hq#779`.
+Interpreted callbacks use native trampolines on x64 and x86 cdecl hosts.
+A host without a supported trampoline returns `UNSUPPORTED_NATIVE_SIGNATURE`
+(31) before calling the host function. The handle remains usable after that
+failure. Distinct x86 stdcall native invocations remain unsupported.
 
 The functions return zero on success. Negative `WstnRuntimeError` values identify
 API, loading and binding failures. Positive values are Waystone diagnostic codes
