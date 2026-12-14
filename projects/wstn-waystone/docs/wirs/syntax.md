@@ -632,3 +632,5 @@ Any change that introduces a standard WIR construct or encoding must also
 confirm an existing semantic WIRS spelling or add one, add a
 round-trip fixture, and update this manual. Compatible producer-specific
 sections may continue to use complete-image `section` spelling.
+
+Global-subobject address descriptors and steps (WIR kinds 42/43) select the complete-image lossless form, preserving both typed paths and their root identities exactly.

@@ -20,6 +20,7 @@ internal struct WirInitializerTypes
 	WirSectionView literals;
 	bool hasFields;
 	bool hasLiterals;
+	WirSectionView globals;
 }
 
 // Reads the type kind, or NONE when the type has no record.
@@ -137,7 +138,7 @@ WirDiagnosticCode resolveInitializerPath(const WirInitializerTypes* view, uint r
 bool initializerValueFits(const WirInitializerTypes* view, uint destination, uint value)
 {
 	WirConstExprKind kind = readInitializerExprKind(view, value);
-	if (kind == NONE)
+	if (kind == NONE || kind == INIT_SOURCE_ADDRESS || kind == INIT_GLOBAL_SUBOBJECT_ADDRESS)
 		return false;
 	WirTypeKind destinationKind = readInitializerTypeKind(view, destination);
 	if (kind == LITERAL)
@@ -159,7 +160,7 @@ WirDiagnosticCode verifyGlobalInitializer(const WirInitializerTypes* view, uint 
 	if (initializer == 0)
 		return OK;
 	WirConstExprKind head = readInitializerExprKind(view, initializer);
-	if (head == GLOBAL_ADDRESS || head == FUNCTION_ADDRESS)
+	if (head == GLOBAL_ADDRESS || head == FUNCTION_ADDRESS || head == INIT_SOURCE_ADDRESS)
 		return INITIALIZER_KIND_INVALID;
 	if (head == BYTES)
 	{
@@ -170,14 +171,15 @@ WirDiagnosticCode verifyGlobalInitializer(const WirInitializerTypes* view, uint 
 			return INITIALIZER_KIND_INVALID;
 		return OK;
 	}
-	if (head != INIT_STORE && head != INIT_GLOBAL_ADDRESS && head != INIT_FUNCTION_ADDRESS)
+	if (head != INIT_STORE && head != INIT_GLOBAL_ADDRESS && head != INIT_FUNCTION_ADDRESS && head != INIT_GLOBAL_SUBOBJECT_ADDRESS)
 		return initializerValueFits(view, globalType, initializer) ? OK : INITIALIZER_TYPE_MISMATCH;
 	uint step = initializer;
 	// The chain visits each expression at most once, so a cycle ends at the section's count.
 	for (uint remaining = view.expressions.entryCount(); step != 0; remaining--)
 	{
 		WirConstExprKind kind = readInitializerExprKind(view, step);
-		if (remaining == 0 || (kind != INIT_STORE && kind != INIT_GLOBAL_ADDRESS && kind != INIT_FUNCTION_ADDRESS))
+		if (remaining == 0 || (kind != INIT_STORE && kind != INIT_GLOBAL_ADDRESS && kind != INIT_FUNCTION_ADDRESS
+			&& kind != INIT_GLOBAL_SUBOBJECT_ADDRESS))
 			return INITIALIZER_KIND_INVALID;
 		uint destination;
 		WirDiagnosticCode code = resolveInitializerPath(view, globalType, readInitializerExprSlot(view, step, 20), 0, out destination);
@@ -195,9 +197,37 @@ WirDiagnosticCode verifyGlobalInitializer(const WirInitializerTypes* view, uint 
 		else if (destinationKind != POINTER || readInitializerTypeKind(view, stored) != POINTER
 			|| !equivalentWirPointerTypes(view.types, destination, stored))
 			return INITIALIZER_TYPE_MISMATCH;
+		if (kind == INIT_GLOBAL_SUBOBJECT_ADDRESS)
+		{
+			uint source = readInitializerExprSlot(view, step, 12);
+			WirDiagnosticCode sourceCode = verifyInitializerSource(view, source);
+			if (sourceCode != OK) return sourceCode;
+		}
 		step = readInitializerExprSlot(view, step, 16);
 	}
 	return OK;
+}
+
+WirDiagnosticCode verifyInitializerSource(const WirInitializerTypes* view, uint source)
+{
+	if (readInitializerExprKind(view, source) != INIT_SOURCE_ADDRESS || readInitializerExprSlot(view, source, 20) != 0)
+		return INITIALIZER_PATH_INVALID;
+	uint target = readInitializerExprSlot(view, source, 12);
+	uint root = 0;
+	for (uint index = 0; index < view.globals.entryCount(); index++)
+	{
+		nuint at = (nuint)index * view.globals.entrySize();
+		if (readVerifyU32(view.globals.payload(), at) == target)
+		{
+			root = readVerifyU32(view.globals.payload(), at + 8);
+			break;
+		}
+	}
+	if (target == 0 || root == 0) return INITIALIZER_PATH_INVALID;
+	uint reached;
+	WirDiagnosticCode code = resolveInitializerPath(view, root, readInitializerExprSlot(view, source, 16), 0, out reached);
+	return code != OK ? code : equivalentWirPointerTypes(view.types, reached, readInitializerExprSlot(view, source, 8))
+		? OK : INITIALIZER_TYPE_MISMATCH;
 }
 
 // Checks the structure of one path node: its field, index and outer path name entities of the image.
@@ -214,7 +244,9 @@ internal bool verifyInitializerPathNode(const WirInitializerTypes* view, uint ex
 		uint type;
 		return findInitializerField(view, data, out owner, out type);
 	}
-	return data != 0 && data <= view.expressions.entryCount() && readInitializerExprSlot(view, expression, 8) != 0;
+	WirConstExprKind indexKind = readInitializerExprKind(view, data);
+	return data != 0 && data <= view.expressions.entryCount() && readInitializerExprSlot(view, expression, 8) != 0
+		&& indexKind != INIT_SOURCE_ADDRESS && indexKind != INIT_GLOBAL_SUBOBJECT_ADDRESS;
 }
 
 // Checks the typed initializers of every global of the image.
@@ -232,7 +264,14 @@ internal void verifyGlobalInitializers(WirImageView image, WirSectionView global
 	WirSectionView literals;
 	bool hasFields = image.findSection(FIELDS, out fields);
 	bool hasLiterals = image.findSection(CONST_LITERALS, out literals) && literals.entrySize() == WIR_CONST_LITERAL_RECORD_SIZE;
-	WirInitializerTypes view = { types, fields, expressions, literals, hasFields, hasLiterals };
+	WirInitializerTypes view = { types, fields, expressions, literals, hasFields, hasLiterals, globals };
+	for (uint index = 0; index < expressions.entryCount(); index++)
+		if (readInitializerExprKind(&view, index + 1) == INIT_SOURCE_ADDRESS)
+		{
+			WirDiagnosticCode code = verifyInitializerSource(&view, index + 1);
+			if (code != OK) diagnostics.add(errorDiagnostic(code,
+				{ RECORD, CONST_EXPR, (WirFunctionId)0, index, expressions.offset() + (ulong)index * WIR_CONST_EXPR_RECORD_SIZE }));
+		}
 	const byte[] bytes = globals.payload();
 	for (uint index = 0; index < globals.entryCount(); index++)
 	{

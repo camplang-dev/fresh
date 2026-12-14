@@ -211,6 +211,7 @@ public struct WirBinder
 					result.module.imports[importIndex].id.raw()));
 		clearBoundConstants(&result.module);
 		evaluateConstants(image, &selector, &result.module, &target, &result.diagnostics);
+		validateBoundInitializerSources(image, &selector, &result.module, &result.diagnostics);
 		if (options.evaluateConstraints)
 			evaluateConstraints(image, &selector, &result.module, &result.diagnostics);
 		if (image.requiresFeature(WirFeature.CONDITIONAL_CALL_CONVENTIONS))
@@ -496,7 +497,8 @@ void validateBoundConventionInitializers(
 		{
 			nuint at = (nuint)(step - 1) * WIR_CONST_EXPR_RECORD_SIZE;
 			WirConstExprKind kind = (WirConstExprKind)exprBytes[at + 4];
-			if (kind != INIT_STORE && kind != INIT_GLOBAL_ADDRESS && kind != INIT_FUNCTION_ADDRESS)
+			if (kind != INIT_STORE && kind != INIT_GLOBAL_ADDRESS && kind != INIT_FUNCTION_ADDRESS
+				&& kind != INIT_GLOBAL_SUBOBJECT_ADDRESS)
 				break;
 			if (kind == INIT_FUNCTION_ADDRESS && boundEntityActive(module, WirConditionEntityKind.INITIALIZER, 0, step)
 				&& !boundFunctionAddressConventionMatches(image, module, (WirTypeId)readBindU32(exprBytes, at + 8),
@@ -1286,8 +1288,11 @@ internal bool evaluateConstExpr(WirConstEvalContext* context, WirConstExprId id,
 	else if (kind == PREDICATE)
 		ok = boundPredicateValue(context, (WirPredicateId)payload, rawId, diagnostics, out value);
 	// A bytes expression only names initial data, which the runtime copies; it has no scalar value.
-	else if (kind == BYTES || kind == INIT_STORE || kind == INIT_GLOBAL_ADDRESS || kind == INIT_FUNCTION_ADDRESS)
+	else if (kind == BYTES || kind == INIT_STORE || kind == INIT_GLOBAL_ADDRESS || kind == INIT_FUNCTION_ADDRESS
+		|| kind == INIT_GLOBAL_SUBOBJECT_ADDRESS)
 		value = 0;
+	else if (kind == INIT_SOURCE_ADDRESS)
+		ok = left.raw() == 0 || evaluateConstExpr(context, left, diagnostics, out value);
 	// A destination path is the byte offset of the object it reaches: the outer path's offset plus one field's offset or
 	// one element's stride. An absent outer path is the start of the initialized object.
 	else if (kind == INIT_FIELD || kind == INIT_ELEMENT)
@@ -1340,6 +1345,85 @@ internal bool evaluateConstExpr(WirConstEvalContext* context, WirConstExprId id,
 		}
 	}
 	return ok;
+}
+
+// Checks each hop against the selected layout. A byte offset inside the root alone does not establish that an array
+// index names an element of that array, or that a conditional field exists on this target.
+bool boundInitializerSourcePath(WirBoundModule* module, const byte[] expressions, uint expressionCount,
+	WirTypeId root, uint path, uint depth, out WirTypeId reached)
+{
+	reached = root;
+	WirBoundType container;
+	if (!findBoundTypeRef(module, root, out container)) return false;
+	if (path == 0) return true;
+	if (path > expressionCount || depth >= 32) return false;
+	nuint at = (nuint)(path - 1) * WIR_CONST_EXPR_RECORD_SIZE;
+	WirTypeId outer;
+	if (!boundInitializerSourcePath(module, expressions, expressionCount, root,
+		readBindU32(expressions, at + 16), depth + 1, out outer)
+		|| !findBoundTypeRef(module, outer, out container)) return false;
+	WirConstExprKind kind = (WirConstExprKind)expressions[at + 4];
+	uint data = readBindU32(expressions, at + 12);
+	if (kind == INIT_FIELD)
+	{
+		uint index;
+		if (!findBoundFieldIndex(module, (WirFieldId)data, out index)) return false;
+		WirBoundField field = module.fields[index];
+		if ((container.kind != STRUCT && container.kind != UNION)
+			|| (field.ownerType != outer && field.ownerType != container.boundAggregate)) return false;
+		reached = field.fieldType;
+		return true;
+	}
+	if (kind != INIT_ELEMENT || container.kind != ARRAY) return false;
+	long element;
+	long count;
+	if (!findBoundConstRef(module, (WirConstExprId)data, out element)
+		|| !findBoundConstRef(module, container.countExpr, out count)
+		|| element < 0 || count <= 0 || element >= count) return false;
+	reached = container.relatedType;
+	return true;
+}
+
+void validateBoundInitializerSources(WirImageView image, WirEntitySelector* selector, WirBoundModule* module,
+	WirDiagnosticList* diagnostics)
+{
+	WirSectionView globals;
+	WirSectionView expressions;
+	if (!image.findSection(GLOBALS, out globals) || !image.findSection(CONST_EXPR, out expressions)) return;
+	const byte[] bytes = expressions.payload();
+	const byte[] records = globals.payload();
+	for (uint index = 0; index < globals.entryCount(); index++)
+	{
+		nuint at = (nuint)index * globals.entrySize();
+		if (!bindEntityActive(selector, WirConditionEntityKind.GLOBAL, 0, readBindU32(records, at), diagnostics)) continue;
+		uint chain = readBindU32(records, at + 12);
+		for (uint steps = 0; chain != 0 && chain <= expressions.entryCount() && steps < expressions.entryCount(); steps++)
+		{
+			nuint step = (nuint)(chain - 1) * WIR_CONST_EXPR_RECORD_SIZE;
+			WirConstExprKind kind = (WirConstExprKind)bytes[step + 4];
+			if (kind != INIT_STORE && kind != INIT_GLOBAL_ADDRESS && kind != INIT_FUNCTION_ADDRESS
+				&& kind != INIT_GLOBAL_SUBOBJECT_ADDRESS) break;
+			if (kind == INIT_GLOBAL_SUBOBJECT_ADDRESS
+				&& bindEntityActive(selector, WirConditionEntityKind.INITIALIZER, 0, chain, diagnostics))
+			{
+				uint source = readBindU32(bytes, step + 12);
+				bool valid = source != 0 && source <= expressions.entryCount();
+				nuint sourceAt = valid ? (nuint)(source - 1) * WIR_CONST_EXPR_RECORD_SIZE : 0;
+				uint target = valid ? readBindU32(bytes, sourceAt + 12) : 0;
+				WirTypeId root = (WirTypeId)0;
+				for (uint global = 0; global < globals.entryCount(); global++)
+					if (readBindU32(records, (nuint)global * globals.entrySize()) == target)
+						root = (WirTypeId)readBindU32(records, (nuint)global * globals.entrySize() + 8);
+				WirTypeId reached;
+				valid = valid && target != 0
+					&& bindEntityActive(selector, WirConditionEntityKind.GLOBAL, 0, target, diagnostics)
+					&& boundInitializerSourcePath(module, bytes, expressions.entryCount(), root,
+						readBindU32(bytes, sourceAt + 16), 0, out reached);
+				if (!valid) diagnostics.add(bindErrorWithValue(INITIALIZER_PATH_INVALID, chain));
+			}
+			chain = readBindU32(bytes, step + 16);
+		}
+	}
 }
 
 void evaluateConstraints(WirImageView image, WirEntitySelector* selector, WirBoundModule* module, WirDiagnosticList* diagnostics)

@@ -888,7 +888,9 @@ Late constants are represented as a typed, side-effect-free directed acyclic gra
 | `SPECWIDTH` | image string | width in bytes the bound target gives the type specifier of that name; the natural width (pointer size) when the target lists none |
 | `ADDRESS`, `FUNCTION_ADDRESS` | | retired kinds 9 and 10; a verifier rejects them |
 | `INIT_STORE`, `INIT_GLOBAL_ADDRESS`, `INIT_FUNCTION_ADDRESS` | value node or entity identity, destination path | typed initializer step that stores a value, a global's address or a function's address in the destination its path names |
-| `INIT_FIELD`, `INIT_ELEMENT` | field; index node and element type | destination path node: a field or an array element of the object the outer path names |
+| `INIT_FIELD`, `INIT_ELEMENT` | field; index node and element type | typed source or destination path node: a field or an array element of the object the outer path names |
+| `INIT_SOURCE_ADDRESS` | root global, source path, reached type | descriptor of an object inside static storage, not a scalar value |
+| `INIT_GLOBAL_SUBOBJECT_ADDRESS` | source descriptor, destination path, next step | stores the address of the source object into the separate destination |
 | `ADD`, `SUB`, `MUL` | two integer nodes | typed arithmetic |
 | `SDIV`, `UDIV`, `SREM`, `UREM` | two nodes | typed division/remainder |
 | `AND`, `OR`, `XOR`, `NOT` | integer nodes | bitwise operation |
@@ -932,6 +934,18 @@ Every global has a static initial value. No code runs to set it up: the interpre
 A typed step is `INIT_STORE` (a constant value), `INIT_GLOBAL_ADDRESS` (the address of a global) or `INIT_FUNCTION_ADDRESS` (the address of a defined or imported function), and each names its destination. The `type` slot of a step is the destination's type, the `data` slot its value node or target entity, the `right` slot the destination path (zero: the whole global), and the `left` slot the next step; the first step of the chain is the initializer. A path is a chain of nodes from the global inward, each an `INIT_FIELD` (the `data` slot holds the field; a struct or union global or an object inside it) or an `INIT_ELEMENT` (the `data` slot holds the index node, the `type` slot the element type; an array), and the outer path is the node's `left` slot. A producer never states a byte offset: the binder evaluates a path to `OFFSETOF` of each field and `SIZEOF` of each element type times its index, so one image places the same value correctly on every target.
 
 A verifier checks each step against the object it reaches. A path must walk a field of the struct or union it has reached (or of the bound arm the target chooses) and an element of an array whose element type it names. A store's value must be a `LITERAL` of the destination's type, or a late integer constant for an integer or `b1` destination, and the destination must be a primitive or a pointer. An address step needs a pointer destination of the stored pointer type, and an address of a global of another type keeps the producer's explicit pointer conversion in that type. Failures are `INITIALIZER_PATH_INVALID`, `INITIALIZER_TYPE_MISMATCH` and `INITIALIZER_KIND_INVALID` (a retired kind, `BYTES` beside a step, or a chain that does not end).
+
+Format 0.9 also represents an address inside a global, without confusing its source with the destination receiving
+the pointer. `INIT_SOURCE_ADDRESS` (kind 42) is a descriptor: `data` names the root global, `left` is its typed
+field/element path (zero: the root), `type` is the reached object's type, and `right` is zero. It is not a scalar
+constant or an initializer step. `INIT_GLOBAL_SUBOBJECT_ADDRESS` (kind 43) is the step: `data` names that descriptor,
+`type` is the stored pointer type, `right` is the separate destination path, and `left` is the next step.
+Both retain the 24-byte constant-expression record. The verifier resolves each path from its own root and checks
+the descriptor's reached type. Binding requires every source field to be active and every source index to name an
+element within its bound array, then computes the source offset from the selected layout. The runtime adds that
+offset only after all globals have storage. Portable C writes the corresponding static `&global.field[index]`
+expression; it never adds initialization code. Whole-global address steps remain valid. Camp accepts nested fields
+and constant fixed-array indices rooted in static storage; reads through a pointer and calls are not source paths.
 
 The Camp front ends emit only the subset C99 allows in a static initializer: constants, addresses of objects and functions, and no calls or reads of variables. A target that cannot express a supported initializer statically (a data address that is not a link-time constant, for example) reports a target-specific diagnostic and does not fall back to start-up code.
 
@@ -3942,6 +3956,8 @@ signatures. This changes which containers are valid; under the pre-1.0 policy,
 the format advances from 0.8 to 0.9.
 Both readers accept exactly 0.9; old images must be rebuilt, without a legacy
 fallback that would treat their missing names as unnamed parameters.
+The same format change includes the typed global-subobject source descriptor and address step (kinds 42 and 43),
+defined in Section 15. A 0.8 reader cannot interpret these records.
 
 ## 48.2 Feature declarations
 

@@ -1,0 +1,157 @@
+namespace Camp;
+
+struct ConstantAddressState
+{
+	SymbolIndex* symbols;
+	SemanticTypeSystem* types;
+	SemanticConstantSet* constants;
+	SemanticConstantRecord* record;
+	SemanticConstantPathStep[] path;
+	uint count;
+	SymbolId symbol;
+	SymbolId target;
+	SemanticTypeId type;
+}
+
+// An address keeps its declaration path until the target lays the global out.
+internal SymbolId constantGlobalAddressTarget(SymbolIndex* symbols, SemanticTypeSystem* types,
+	SemanticConstantRecord* record, SemanticConstantSet* constants, TextSpan span,
+	SemanticConstantPathStep[] path, out uint count, out SemanticTypeId storageType)
+{
+	count = 0;
+	SymbolId whole = constantWholeGlobalAddressTarget(symbols, types, record, span, out storageType);
+	if ((uint)whole != 0) return whole;
+	SyntaxNodeDescriptor expression = constantAddressExpression(record.tree, span);
+	while (expression.kind == SyntaxNodeKind.PARENTHESIZED_EXPRESSION)
+		expression = expressionFirstChildExpression(record.tree, expression);
+	if (expression.kind != SyntaxNodeKind.UNARY_EXPRESSION) return (SymbolId)0;
+	SyntaxNodeDescriptor prefix = bodyDirectNode(record.tree, expression, SyntaxNodeKind.UNARY_PREFIX, 0);
+	if (record.tree.viewSource(prefix.span).compareTo("&") != 0) return (SymbolId)0;
+	ConstantAddressState state = { symbols, types, constants, record, path };
+	if (!constantAddressOperand(&state, expressionFirstChildExpression(record.tree, expression), 0)
+		|| (uint)state.target == 0) return (SymbolId)0;
+	count = state.count;
+	storageType = state.type;
+	return state.target;
+}
+
+SyntaxNodeDescriptor constantAddressExpression(SyntaxTree* tree, TextSpan span)
+{
+	uint first;
+	uint end;
+	tree.nodeIndexWindow(span, out first, out end);
+	SyntaxNodeDescriptor found = default;
+	for (uint index = first; index < end; index++)
+	{
+		SyntaxNodeDescriptor node;
+		if (!tree.getNode(index, out node) || node.span.start != span.start || node.span.length != span.length) continue;
+		if (node.kind == SyntaxNodeKind.PARENTHESIZED_EXPRESSION || node.kind == SyntaxNodeKind.UNARY_EXPRESSION)
+			return node;
+		if (node.kind == SyntaxNodeKind.POSTFIX_EXPRESSION || node.kind == SyntaxNodeKind.QUALIFIED_NAME_EXPRESSION)
+			found = node;
+	}
+	return found;
+}
+
+bool constantAddressOperand(ConstantAddressState* state, SyntaxNodeDescriptor node, uint depth)
+{
+	if (depth >= CONSTANT_AGGREGATE_DEPTH) return false;
+	SyntaxTree* tree = state.record.tree;
+	if (node.kind == SyntaxNodeKind.PARENTHESIZED_EXPRESSION)
+		return constantAddressOperand(state, expressionFirstChildExpression(tree, node), depth + 1);
+	if (node.kind == SyntaxNodeKind.QUALIFIED_NAME_EXPRESSION)
+	{
+		state.symbol = constantInitializerNamedSymbol(state.symbols, state.record, node.span, false, true, true);
+		return constantAddressSelectRoot(state);
+	}
+	if (node.kind != SyntaxNodeKind.POSTFIX_EXPRESSION) return false;
+	SyntaxNodeDescriptor operand = expressionFirstChildExpression(tree, node);
+	if (!constantAddressOperand(state, operand, depth + 1)) return false;
+	for (uint index = 0; index < node.childCount; index++)
+	{
+		SyntaxChildDescriptor child;
+		if (!tree.getChild(node.id, index, out child) || child.kind != SyntaxChildKind.NODE || child.node.id == operand.id) continue;
+		if (child.node.kind == SyntaxNodeKind.MEMBER_POSTFIX)
+		{
+			if (!constantAddressMember(state, child.node)) return false;
+		}
+		else if (child.node.kind == SyntaxNodeKind.INDEX_POSTFIX)
+		{
+			if (!constantAddressElement(state, child.node)) return false;
+		}
+		else return false;
+	}
+	return true;
+}
+
+bool constantAddressSelectRoot(ConstantAddressState* state)
+{
+	if ((uint)state.symbol == 0) return false;
+	uint field = state.types.findFieldBySymbol(state.symbol);
+	if (field != uint.MAX && state.types.getField(field).isStaticMember())
+	{
+		state.target = state.symbol;
+		state.type = state.types.getField(field).getType();
+	}
+	return true;
+}
+
+bool constantAddressMember(ConstantAddressState* state, SyntaxNodeDescriptor member)
+{
+	fixed char[SEMANTIC_SIGNATURE_TEXT_CAPACITY] storage = default;
+	uint length = bodyLastIdentifier(state.record.tree, member, storage[..]);
+	if (length == 0) return false;
+	const char[] name = storage[..length];
+	if ((uint)state.target == 0)
+	{
+		SymbolLookupResult lookup = state.symbols.lookup(state.symbol, name, state.record.descriptor.document);
+		if (!lookup.succeeded()) return false;
+		state.symbol = lookup.symbol.id;
+		return constantAddressSelectRoot(state);
+	}
+	SemanticTypeCreateResult canonical = state.types.canonicalType(state.type);
+	SemanticTypeId instance = semanticUnqualifiedType(state.types, canonical.succeeded() ? canonical.type : state.type);
+	SemanticTypeId owner = semanticAggregateDeclaration(state.types, instance);
+	for (uint remaining = 0; remaining < CONSTANT_AGGREGATE_DEPTH && !owner.isNone(); remaining++)
+	{
+		SymbolId symbol = state.types.getType(owner).getSymbol();
+		if (!state.symbols.isOwnerVisibleFrom(symbol, state.record.descriptor.document)) return false;
+		SymbolLookupResult lookup = state.symbols.lookup(symbol, name, state.record.descriptor.document);
+		uint field = lookup.succeeded() ? state.types.findFieldBySymbol(lookup.symbol.id) : uint.MAX;
+		if (field != uint.MAX && !state.types.getField(field).isStaticMember())
+		{
+			SemanticFieldDescriptor declaration = state.types.getField(field);
+			if (state.count == state.path.length) return false;
+			state.path[state.count++] = { owner, declaration.getSymbol(), 0 };
+			state.type = state.types.substituteGenericInstanceType(instance, declaration.getType());
+			return true;
+		}
+		if (state.types.getType(owner).getKind() != SemanticTypeKind.CLASS) return false;
+		instance = state.types.resolveBaseClass(instance);
+		owner = semanticClassDefinition(state.types, instance);
+	}
+	return false;
+}
+
+bool constantAddressElement(ConstantAddressState* state, SyntaxNodeDescriptor element)
+{
+	if ((uint)state.target == 0 || state.count == state.path.length || element.span.length < 3) return false;
+	SemanticTypeCreateResult canonical = state.types.canonicalType(state.type);
+	SemanticTypeId container = semanticUnqualifiedType(state.types, canonical.succeeded() ? canonical.type : state.type);
+	SemanticTypeDescriptor array = state.types.getType(container);
+	if (array.getKind() != SemanticTypeKind.FIXED_ARRAY) return false;
+	SemanticConstantRecord index = *state.record;
+	index.state = 0;
+	index.descriptor.field = false;
+	index.descriptor.type = state.types.getPrimitive(SemanticPrimitiveKind.NUINT);
+	index.descriptor.expressionSpan = { element.span.start + 1, element.span.length - 2 };
+	index.descriptor.evaluated = false;
+	SemanticBodyDiagnostic diagnostic;
+	if (!evaluateConstantRecordValue(state.constants, state.types, state.symbols, &index, out diagnostic)
+		|| index.descriptor.kind != SemanticConstantKind.INTEGER || index.descriptor.residual
+		|| index.descriptor.integerValue < 0 || (ulong)index.descriptor.integerValue > uint.MAX
+		|| (!array.isLateFixedArray() && (ulong)index.descriptor.integerValue >= array.elementCount)) return false;
+	state.path[state.count++] = { container, (SymbolId)0, (uint)index.descriptor.integerValue };
+	state.type = array.relatedType;
+	return true;
+}

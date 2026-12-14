@@ -284,3 +284,5 @@ association without introducing a function definition. Source emitters intern
 the lowered ABI type from the declaration's resolved call-spec; neither names nor
 address uses infer it. C definitions and declarations and native manifest
 signature text use this association. This changes no runtime C API layout.
+
+Format 0.9 also carries `INIT_SOURCE_ADDRESS` (42) and `INIT_GLOBAL_SUBOBJECT_ADDRESS` (43) in the existing 24-byte `CONST_EXPR` record. The descriptor names a root global, typed source path and reached type; the address step separately names its destination path and next step. See specification section 15 for verification and binding.
