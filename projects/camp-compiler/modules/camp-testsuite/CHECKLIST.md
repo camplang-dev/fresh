@@ -57,7 +57,7 @@ Each group keeps its own checklist beside its goldens, with every ID and its his
 - [17. Construction, storage, deletion, and allocators](goldens/17-lifecycle/CHECKLIST.md) — 56 entries, 54 checked; constructor argument conversions included; declared default slots, partial/named within supply and ABI order in 17-1-25 (hq#926); receiver-specific argument preparation (hq#978); active-context generated destroy and owning delete in 17-1-40 (hq#1035)
 - [18. Shadow classes](goldens/18-shadow/CHECKLIST.md) — 28 entries, 27 checked
 - [19. Ordinary statements and explicit error channels](goldens/19-statements/CHECKLIST.md) — 33 entries, 33 checked
-- [20. Deferred: structured error handling and cleanup control flow](goldens/20-cleanup/CHECKLIST.md) — 23 entries, 23 checked
+- [20. Deferred: structured error handling and cleanup control flow](goldens/20-cleanup/CHECKLIST.md) — 25 entries, 25 checked
 - [21. Deferred: lambdas and owned callable contexts](goldens/21-lambdas/CHECKLIST.md) — 44 entries, 44 checked
 - [22. Deferred: async, await, resumers, and postpone](goldens/22-async/CHECKLIST.md) — 54 entries, 54 checked
 - [23. Deferred: iterator types, generators, and iterator foreach](goldens/23-iterators/CHECKLIST.md) — 48 entries, 48 checked
