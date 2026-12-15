@@ -36,9 +36,34 @@ campc_test() {
 	# The library's `std-beta.campbuild` uses the beta's own options, so the installed beta campc runs its suite.
 	local tool="$tool"
 	if [ "$build" = std-lib.campbuild ] && [ -x "$repo_root/bin/campc" ]; then tool="$repo_root/bin/campc"; fi
-	echo "+ (cd $dir && env -u CAMP_HOME $tool test $build $*)" | tee -a "$log"
+	local camp_cli_identity=""
+	if [ "$dir" = "$modules/camp-cli" ] && [ "$build" = camp-cli.campbuild ]; then
+		if ! camp_cli_identity="$(python3 - "$tool" <<'PY'
+import hashlib
+import sys
+
+digest = hashlib.sha256()
+with open(sys.argv[1], 'rb') as executable:
+    while True:
+        block = executable.read(1024 * 1024)
+        if not block:
+            break
+        digest.update(block)
+print(digest.hexdigest())
+PY
+)"; then
+			echo "run-tests: cannot compute the camp-cli test compiler identity" >&2
+			exit 2
+		fi
+	fi
 	local out="$logdir/run.$$.txt"
-	(cd "$repo_root/$dir" && env -u CAMP_HOME "$tool" test "$build" "$@") > "$out" 2>&1
+	if [ -n "$camp_cli_identity" ]; then
+		echo "+ (cd $dir && env -u CAMP_HOME CAMP_COMPILER_IDENTITY=$camp_cli_identity $tool test $build $*)" | tee -a "$log"
+		(cd "$repo_root/$dir" && env -u CAMP_HOME CAMP_COMPILER_IDENTITY="$camp_cli_identity" "$tool" test "$build" "$@") > "$out" 2>&1
+	else
+		echo "+ (cd $dir && env -u CAMP_HOME $tool test $build $*)" | tee -a "$log"
+		(cd "$repo_root/$dir" && env -u CAMP_HOME "$tool" test "$build" "$@") > "$out" 2>&1
+	fi
 	local status=$?
 	cat "$out" >> "$log"
 	local group_lines

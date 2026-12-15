@@ -24,14 +24,27 @@ $script:failed = 0
 $script:lines = @()
 
 function Invoke-CampcTest([string]$Dir, [string]$Build, [string[]]$Options = @()) {
-	Write-Output "+ (cd $Dir; $tool test $Build $($Options -join ' '))"
+	$isCampCli = $Dir -eq "$modules/camp-cli" -and $Build -eq 'camp-cli.campbuild'
+	$campCliIdentity = if ($isCampCli) { (Get-FileHash -LiteralPath $tool -Algorithm SHA256).Hash.ToLowerInvariant() } else { '' }
+	$identitySetup = if ($isCampCli) { '$env:CAMP_COMPILER_IDENTITY = "' + $campCliIdentity + '"; ' } else { '' }
+	Write-Output "+ (cd $Dir; $identitySetup$tool test $Build $($Options -join ' '))"
+	$hadHome = Test-Path Env:CAMP_HOME
+	$savedHome = $env:CAMP_HOME
+	$hadIdentity = Test-Path Env:CAMP_COMPILER_IDENTITY
+	$savedIdentity = $env:CAMP_COMPILER_IDENTITY
 	Push-Location (Join-Path $repoRoot $Dir)
 	try {
-		$saved = $env:CAMP_HOME; Remove-Item Env:CAMP_HOME -ErrorAction SilentlyContinue
+		Remove-Item Env:CAMP_HOME -ErrorAction SilentlyContinue
+		if ($isCampCli) { $env:CAMP_COMPILER_IDENTITY = $campCliIdentity }
 		$out = & $tool test $Build @Options 2>&1 | ForEach-Object { "$_" }
 		$status = $LASTEXITCODE
-		if ($saved) { $env:CAMP_HOME = $saved }
-	} finally { Pop-Location }
+	} finally {
+		if ($hadHome) { $env:CAMP_HOME = $savedHome } else { Remove-Item Env:CAMP_HOME -ErrorAction SilentlyContinue }
+		if ($isCampCli) {
+			if ($hadIdentity) { $env:CAMP_COMPILER_IDENTITY = $savedIdentity } else { Remove-Item Env:CAMP_COMPILER_IDENTITY -ErrorAction SilentlyContinue }
+		}
+		Pop-Location
+	}
 	Add-Content -Path $log -Value $out
 	$out | Where-Object { $_ -match '^(passed|failed): Camp::|^> failed' } | Write-Output
 	$summary = ($out | Where-Object { $_ -match '^test summary:' } | Select-Object -Last 1)
