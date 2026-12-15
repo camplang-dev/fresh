@@ -18,7 +18,7 @@ work="$repo_root/tmp/smoke-dap"
 rm -rf "$work"
 mkdir -p "$work/project"
 printf -- '--artifact exec\n--name app\n--nostdlib\nmain.camp\n' > "$work/project/app.campbuild"
-printf 'namespace App;\n\nint add(int a, int b)\n{\n\tint sum = a + b;\n\treturn sum;\n}\n\nint main()\n{\n\tint x = 4;\n\tint y = add(x, 5);\n\treturn y;\n}\n' > "$work/project/main.camp"
+printf 'namespace App;\n\nint add(int a, int b)\n{\n\tint sum = a + b;\n\treturn sum;\n}\n\nexport int main()\n{\n\tint x = 4;\n\tint y = add(x, 5);\n\treturn y;\n}\n' > "$work/project/main.camp"
 
 python3 -I - "$adapter" "$work/project" << 'PY'
 import json, subprocess, sys, threading, time

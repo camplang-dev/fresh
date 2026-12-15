@@ -16,7 +16,7 @@ New-Item -ItemType Directory -Force -Path (Join-Path $work 'project') | Out-Null
 $project = Join-Path $work 'project'
 $source = Join-Path $project 'main.camp'
 [IO.File]::WriteAllText((Join-Path $project 'app.campbuild'), "--artifact exec`n--name app`n--nostdlib`nmain.camp`n")
-[IO.File]::WriteAllText($source, "namespace App;`n`nint add(int a, int b)`n{`n`tint sum = a + b;`n`treturn sum;`n}`n`nint main()`n{`n`tint x = 4;`n`tint y = add(x, 5);`n`treturn y;`n}`n")
+[IO.File]::WriteAllText($source, "namespace App;`n`nint add(int a, int b)`n{`n`tint sum = a + b;`n`treturn sum;`n}`n`nexport int main()`n{`n`tint x = 4;`n`tint y = add(x, 5);`n`treturn y;`n}`n")
 
 $info = New-Object Diagnostics.ProcessStartInfo
 $info.FileName = $Adapter
