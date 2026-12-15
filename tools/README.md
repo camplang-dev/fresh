@@ -13,7 +13,7 @@ Fixture runners build copies under their own `tmp/` directory. See
 | `build-debug.sh`, `build-debug.ps1` | Compiler maintainers build modules in dependency order for local development. | Orchestrates several builds and configures the Debug compiler's library lookup. A single compiler invocation builds only its selected projects. | When a build entry point handles both the project graph and Debug installation. |
 | `build-release.sh`, `build-release.ps1` | Compiler maintainers promote a committed tree to an installation. | Builds, stages and smoke-tests the compiler, library and servers before replacing installed artifacts. The build command alone has no promotion step. | When the release orchestrator can stage and verify the complete installation. |
 | `stamp-compiler.sh`, `stamp-compiler.ps1` | Debug and Release builds stamp each compiler they produce. | Gets build identity from Git and the executable on disk outside the compiler. Tests can read the stamp but cannot create the identity. | When build publication writes the identity itself. |
-| `run-tests.sh`, `run-tests.ps1` | Maintainers run targeted checks during development and orchestrate full gates when directed. | Selects project-level runs and gate checks, records combined output, and supplies one native executable hash to the camp-cli suite. An isolated Camp test cannot share that computation with fresh test globals. | When the runner orchestrates repository-wide selections, or the compiler's build identity replaces the camp-cli launch hash. |
+| `run-tests.sh`, `run-tests.ps1` | Maintainers run targeted checks during development and orchestrate full gates when directed. | Selects project-level runs and gate checks, records combined output, and runs camp-cli natively in RELEASE with one executable hash. An isolated Camp test cannot share that computation with fresh test globals. | When the runner orchestrates repository-wide selections, or the compiler's build identity replaces the camp-cli launch hash. |
 | `accept.sh` | Test authors review and accept actual output for explicitly named golden or scenario IDs. | Updating tracked expectations is a separate authoring action. The test runner writes actual output for review. | When the testsuite supports reviewing and accepting selected outputs. |
 | `bootstrap-golden.sh` | Golden authors check a new or changed case against the bootstrap. The shell test wrapper also calls it. | Adapts fixtures for the bootstrap and shows its output or diagnostics before checking the fresh result. The regular golden runs only through fresh. | When the testsuite supports a bootstrap oracle for an individual golden. |
 | `validate.sh`, `validate.ps1` | Maintainers and the test gate run repository checks before merging. | Coordinates checks spanning project manifests, generated files and sources across modules. An `@test` sees one built test project. | When a repository check command covers the same checks on each host. |
@@ -47,8 +47,13 @@ the first line of the ignored `local/bootstrap-tool` and then `PATH`.
 
 For the `camp-cli` unit suite only, the launcher hashes the selected compiler
 executable once natively and supplies `CAMP_COMPILER_IDENTITY` to that child
-invocation. This preserves fresh globals in every test without hashing the same
-executable again inside each interpreted test. The shell launcher uses Python 3;
+invocation. It selects `--profile RELEASE` and uses `--target host` when the
+selected compiler advertises that native selector in its test help; the bootstrap
+already runs tests natively by default. Other suites and the CLI's own default
+profile are unchanged. Native roots share their Std fixture once per runner
+invocation, so the launcher does not prepare a second copy.
+This preserves fresh globals in every test without hashing the same
+executable again inside each test. The shell launcher uses Python 3;
 PowerShell uses `Get-FileHash`. Other suites retain their caller's environment.
 Tests that check computed, overridden or unknown identities must set or clear
 the override themselves and restore it. Revisit this launch step when the

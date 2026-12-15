@@ -25,6 +25,13 @@ $script:lines = @()
 
 function Invoke-CampcTest([string]$Dir, [string]$Build, [string[]]$Options = @()) {
 	$isCampCli = $Dir -eq "$modules/camp-cli" -and $Build -eq 'camp-cli.campbuild'
+	if ($isCampCli) {
+		# Fresh selects native tests with `host`; the bootstrap already defaults to native.
+		$testHelp = & $tool test --help 2>&1
+		if ($LASTEXITCODE -ne 0) { throw "run-tests: cannot read the selected compiler's test options" }
+		$Options = @('--profile', 'RELEASE') + $Options
+		if (($testHelp -join "`n").Contains('`host`')) { $Options = @('--target', 'host') + $Options }
+	}
 	$campCliIdentity = if ($isCampCli) { (Get-FileHash -LiteralPath $tool -Algorithm SHA256).Hash.ToLowerInvariant() } else { '' }
 	$identitySetup = if ($isCampCli) { '$env:CAMP_COMPILER_IDENTITY = "' + $campCliIdentity + '"; ' } else { '' }
 	Write-Output "+ (cd $Dir; $identitySetup$tool test $Build $($Options -join ' '))"

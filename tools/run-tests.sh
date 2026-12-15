@@ -38,6 +38,14 @@ campc_test() {
 	if [ "$build" = std-lib.campbuild ] && [ -x "$repo_root/bin/campc" ]; then tool="$repo_root/bin/campc"; fi
 	local camp_cli_identity=""
 	if [ "$dir" = "$modules/camp-cli" ] && [ "$build" = camp-cli.campbuild ]; then
+		# Fresh selects native tests with `host`; the bootstrap already defaults to native.
+		local test_help
+		if ! test_help="$("$tool" test --help)"; then
+			echo "run-tests: cannot read the selected compiler's test options" >&2
+			exit 2
+		fi
+		set -- --profile RELEASE "$@"
+		case "$test_help" in *'`host`'*) set -- --target host "$@" ;; esac
 		if ! camp_cli_identity="$(python3 - "$tool" <<'PY'
 import hashlib
 import sys
