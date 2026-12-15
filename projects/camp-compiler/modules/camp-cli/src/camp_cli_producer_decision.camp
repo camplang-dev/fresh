@@ -1,0 +1,248 @@
+namespace Camp;
+
+internal inline uint CAMP_CLI_PRODUCER_RECORD_LIMIT = 65536;
+
+internal bool campCliProducerDraftEnabled(CampCliOptions* options)
+{
+	fixed char[8] enabled = default;
+	return campCliObserveBuildInputs(options)
+		&& Env.getVariable("CAMP_BUILD_PRODUCER_DRAFT", buffer: enabled[..]) == 1 && enabled[0] == '1';
+}
+
+bool campCliProducerEligible(CampCliOptions* options, BuildGraph* graph, CampCliBuildUniverse* universe)
+{
+	if (options.session == null || options.session.hasNativeApis()
+		|| options.inputObservations == null || !options.inputObservations.isComplete()
+		|| !campCliProducerDraftEnabled(options) || options.nativeScopeDepth != 0
+		|| options.nativeLinkCount != 0 || options.nativeImportCount != 0 || options.runtimePathCount != 0
+		|| options.portableVariants.length != 0 || universe.hasConditionalArgumentFiles()) return false;
+	for (uint module = 0; module < graph.getModuleCount(); module++)
+		for (uint index = 0; index < graph.getReferenceCount(module); index++)
+			if (graph.getReferenceMode(module, index) != DependencyLinkMode.STATIC
+				|| graph.getReferenceCondition(module, index) != null) return false;
+	for (uint index = 0; index < graph.getSourceCount(); index++)
+		if (graph.getSource(index).apiOnly || graph.getSource(index).explicitApi) return false;
+	return true;
+}
+
+internal bool campCliBeginProducerDecision(CampCliOptions* options, BuildGraph* graph,
+	CampCliBuildUniverse* universe, ResolvedConfiguration* configuration, const char[] frontend,
+	const CampCliModuleKeys* keys, CampCliReferences* references, within Allocator* allocator)
+{
+	CampCliNativeReference* node = options.nativeReference;
+	if (node == null || node.getArtifact() != CampNativeArtifact.STATIC_LIBRARY || options.nativeCacheDirectory)
+		return true;
+	const char[] rootPath = universe.getRootBuildPath();
+	const char[] target = campCliNativeTarget(options);
+	string root = campCliOutputRoot(graph, rootPath, campCliOutputAnchor(options)) finally delete;
+	if (root == null) return true;
+	string directory = campCliNativeDirectory(root, configuration, target, options.releaseProfile,
+		CampNativeArtifact.STATIC_LIBRARY) finally delete;
+	if (directory == null || campCliNativeToolchainDirectory(root, directory).length == 0) return true;
+	string work = campCliNativeToolWorkDirectory(root, directory, configuration, target, options.releaseProfile,
+		CampNativeArtifact.STATIC_LIBRARY, campCliRootModuleName(graph, rootPath)) finally delete;
+	if (work == null || !campCliOwnsNativeWork(work)) return true;
+	// Even a forced or ordinary build can replace the outputs covered by an earlier decision.
+	if (!campCliProducerEligible(options, graph, universe))
+		return campCliWriteNativeStamp(work, CAMP_CLI_NATIVE_STAMP_ACTION, default);
+	return node.beginDecision(work, frontend, keys, references);
+}
+
+// A decision owns scalar facts only. The provider cache still owns every opened image.
+internal escaped class CampCliProducerDecision
+{
+	escaped string work;
+	escaped string frontend;
+	escaped string previous;
+	escaped string dependencies;
+	CampCliModuleKeys keys;
+	bool armed;
+
+	internal CampCliProducerDecision(within this.allocator) { }
+
+	internal ~CampCliProducerDecision()
+	{
+		within (this.allocator)
+		{
+			delete this.work;
+			delete this.frontend;
+			delete this.previous;
+			delete this.dependencies;
+		}
+	}
+
+	// Use the action slot for this module only. A root and a referenced producer have different
+	// version lines, so changing roles always misses without changing the stamp container format.
+	internal bool begin(const char[] work, const char[] frontend, const CampCliModuleKeys* keys,
+		CampCliReferences* references)
+	{
+		within (this.allocator)
+		{
+			if (this.work != null) return false;
+			this.work = copyCampCliText(work);
+			if (this.work == null) return campCliWriteNativeStamp(work, CAMP_CLI_NATIVE_STAMP_ACTION, default);
+			IoError reason = default;
+			this.previous = campCliReadNativeStamp(work, CAMP_CLI_NATIVE_STAMP_ACTION, out reason,
+				CAMP_CLI_PRODUCER_RECORD_LIMIT);
+			// A failed or interrupted fallback must leave no usable earlier decision.
+			if (!campCliWriteNativeStamp(work, CAMP_CLI_NATIVE_STAMP_ACTION, default)) return false;
+			this.keys = *keys;
+			this.frontend = copyCampCliText(frontend);
+			this.dependencies = campCliProducerDependencies(references);
+			this.armed = this.frontend != null && this.dependencies != null;
+			return true;
+		}
+	}
+
+	// Reconstruct the proof from current, trusted paths. Never interpret a stored path as a
+	// command or a write destination. A malformed, oversized or unknown record cannot equal it.
+	escaped string capture(CampCliNativeReference* node, within Allocator* allocator)
+	{
+		if (!this.armed || node == null || node.getEnvironment() == null
+			|| node.getArtifact() != CampNativeArtifact.STATIC_LIBRARY
+			|| !campCliTextEquals(this.work, node.getWork()) || !campCliOwnsNativeWork(this.work)) return null;
+		string build = campCliParentPath(this.work) finally delete;
+		string portable = build == null ? null : new $"{build}/{node.getName()}.wir" finally delete;
+		CampCliWirBuildSummary current = default;
+		CampCliWirBuildSummary published = default;
+		if (portable == null || !campCliReadWirBuildSummary(this.frontend, &current)
+			|| !campCliReadWirBuildSummary(portable, &published)
+			|| !campCliTextEquals(this.keys.compile[..], current.keys.compile[..])
+			|| !campCliTextEquals(this.keys.inputs[..], current.keys.inputs[..])
+			|| !campCliSameProducerFacts(&current, &published)) return null;
+
+		CampCliNativeAction* proof = new CampCliNativeAction() finally delete;
+		string outputs = proof == null ? null : proof.producerOutputs(node, this.frontend, portable) finally delete;
+		if (outputs == null) return null;
+		CampFingerprintHasher hash = default;
+		hash.begin();
+		hash.appendField("camp-native-producer-context 1");
+		hash.appendField(node.getBuildPath());
+		hash.appendField(node.getKey());
+		hash.appendField(node.getInputKey());
+		hash.appendField(node.getEnvironment().getTargetFingerprint());
+		hash.appendField(node.getEnvironment().getToolchainIdentity());
+		hash.appendField(node.getPublicDirectory());
+		hash.appendField(node.getFile());
+		hash.appendField(node.getTree());
+		hash.appendField(this.work);
+		if (!campCliAppendProducerIdentity(&hash, node.getSource(), &current)
+			|| !campCliAppendNativeEnvironment(&hash)) return null;
+		fixed char[CAMP_FINGERPRINT_TEXT_LENGTH] context = default;
+		hash.finish(context[..]);
+		return campCliProducerRecord(context[..], &current, this.dependencies, outputs);
+	}
+
+	internal bool matches(CampCliNativeReference* node, string destination, const byte[] image,
+		within Allocator* allocator)
+	{
+		if (!this.armed || this.previous == null) return false;
+		string expected = this.capture(node) finally delete;
+		return expected != null && campCliTextEquals(this.previous, expected)
+			&& campCliProducerCopyMatches(destination, image);
+	}
+
+	internal bool needsPublication() => this.armed;
+
+	internal void publish(CampCliNativeReference* node, within Allocator* allocator)
+	{
+		if (!this.armed || node == null || !node.isReady() || node.getProvider() == null) return;
+		string record = this.capture(node) finally delete;
+		if (record != null)
+			campCliWriteNativeStamp(this.work, CAMP_CLI_NATIVE_STAMP_ACTION, record);
+		this.armed = false;
+	}
+}
+
+// The header hash alone cannot prove that an existing copy is intact. Compare the exact bytes
+// the ordinary writer would publish, including the CBR, before suppressing that write.
+internal bool campCliProducerCopyMatches(string destination, const byte[] image)
+{
+	IoError reason = default;
+	FileHandle file = FileHandle.open(destination, READ, OPEN_EXISTING, SHARE_READ, catch reason);
+	if (reason != default) return false;
+	finally file.close();
+	if (file.getLength(catch reason) != (ulong)image.length || reason != default) return false;
+	fixed byte[16384] bytes = default;
+	nuint offset = 0;
+	while (offset < image.length)
+	{
+		nuint count = image.length - offset;
+		if (count > bytes.length) count = bytes.length;
+		nuint read = 0;
+		file.read(bytes[..count], out read, catch reason);
+		if (reason != default || read != count) return false;
+		for (nuint index = 0; index < count; index++)
+			if (bytes[index] != image[offset + index]) return false;
+		offset += count;
+	}
+	return true;
+}
+
+// The companion .static.wir is a projected image. Only the frontend and the portable
+// build/<module>.wir have a CBR and must agree on every producer fact.
+bool campCliSameProducerFacts(const CampCliWirBuildSummary* left, const CampCliWirBuildSummary* right)
+{
+	if (!campCliTextEquals(left.image[..], right.image[..])
+		|| !campCliTextEquals(left.keys.compile[..], right.keys.compile[..])
+		|| !campCliTextEquals(left.keys.inputs[..], right.keys.inputs[..])
+		|| !campCliTextEquals(left.api[..], right.api[..])) return false;
+	PackageWirIdentity a = left.identity;
+	PackageWirIdentity b = right.identity;
+	SourceLocation first = a.getEntryLocation();
+	SourceLocation second = b.getEntryLocation();
+	return a.getRootProject() == b.getRootProject() && a.getRootModule() == b.getRootModule()
+		&& a.getGraphFingerprint() == b.getGraphFingerprint()
+		&& a.getSemanticFingerprint() == b.getSemanticFingerprint()
+		&& a.getConfigurationFingerprint() == b.getConfigurationFingerprint()
+		&& a.getTargetFingerprint() == b.getTargetFingerprint()
+		&& a.getEntrySymbol() == b.getEntrySymbol() && a.getEntrySource() == b.getEntrySource()
+		&& first.document == second.document && first.span.start == second.span.start
+		&& first.span.length == second.span.length;
+}
+
+internal escaped string campCliProducerDependencies(CampCliReferences* references, within Allocator* allocator)
+{
+	if (references == null) return null;
+	CompilationCompiledModule[] modules = references.list();
+	if (modules.length > CAMP_CLI_MAX_COMPILED_REFERENCES) return null;
+	List<char>* rows = new List<char>() finally delete;
+	if (rows == null) return null;
+	for (uint index = 0; index < modules.length; index++)
+	{
+		const char[] name = modules[index].name;
+		const char[] api = references.getBuildApiKey(index);
+		if (api.length != CAMP_FINGERPRINT_TEXT_LENGTH || name.length == 0
+			|| name.length > CAMP_CLI_SOURCEFILE_PATH_CAPACITY
+			|| modules[index].referenceRole == CompilationReferenceRole.API_ONLY) return null;
+		for (uint part = 0; part < name.length; part++)
+			if (name[part] == '\0' || name[part] == '\r' || name[part] == '\n' || name[part] == '\t') return null;
+		uint role = (uint)modules[index].referenceRole;
+		string owned = new $"dependency {role}\t{api}\t{name}\n" finally delete;
+		if (owned == null) return null;
+		const char[] row = owned;
+		if (row.length > CAMP_CLI_PRODUCER_RECORD_LIMIT - rows.Length) return null;
+		for (nuint part = 0; part < row.length; part++) rows.add(row[part]);
+	}
+	if (rows.Length == 0) return copyCampCliText("");
+	char[] text = rows.copyArray() finally delete;
+	return text.elements == null ? null : copyCampCliText(text);
+}
+
+internal escaped string campCliProducerRecord(const char[] context, const CampCliWirBuildSummary* source,
+	const char[] dependencies, const char[] outputs, within Allocator* allocator)
+{
+	if (context.length != CAMP_FINGERPRINT_TEXT_LENGTH || source == null || outputs.length == 0
+		|| dependencies.length > CAMP_CLI_PRODUCER_RECORD_LIMIT || outputs.length > CAMP_CLI_PRODUCER_RECORD_LIMIT)
+		return null;
+	const char[] header = $"campc-native-producer 1\ncontext {context}\ncompile {source.keys.compile[..]}\ninputs {source.keys.inputs[..]}\napi {source.api[..]}\nimage {source.image[..]}\n";
+	if (header.length + dependencies.length + outputs.length + 70 > CAMP_CLI_PRODUCER_RECORD_LIMIT) return null;
+	CampFingerprintHasher hash = default;
+	hash.begin();
+	hash.appendText(header);
+	hash.appendText(dependencies);
+	hash.appendText(outputs);
+	fixed char[CAMP_FINGERPRINT_TEXT_LENGTH] digest = default;
+	hash.finish(digest[..]);
+	return new $"{header}{dependencies}{outputs}hash {digest[..]}\n";
+}

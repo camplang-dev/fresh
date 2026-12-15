@@ -59,6 +59,7 @@ internal escaped class CampCliNativeReference
 	escaped CampNativeLibraryProvider* provider;
 	escaped CampNativeLibraryProvider* pendingProvider;
 	escaped CampNativeLibraryCache* providerCache;
+	escaped CampCliProducerDecision* decision;
 
 	internal CampNativeLibraryEnvironment* getEnvironment() => this.environment;
 
@@ -91,11 +92,49 @@ internal escaped class CampCliNativeReference
 			delete this.work;
 			delete this.link;
 			delete this.runtime;
+			delete this.decision;
 			releaseCampNativeLibraryEnvironment(this.environment);
 		}
 	}
 
 	internal bool valid() => this.key != null && this.buildPath != null && this.consumer != null;
+
+	internal bool beginDecision(const char[] work, const char[] frontend, const CampCliModuleKeys* keys,
+		CampCliReferences* references)
+	{
+		within (this.ownerAllocator)
+		{
+			if (this.decision != null) return false;
+			this.decision = new CampCliProducerDecision();
+			return this.decision == null ? campCliWriteNativeStamp(work, CAMP_CLI_NATIVE_STAMP_ACTION, default)
+				: this.decision.begin(work, frontend, keys, references);
+		}
+	}
+
+	internal bool hasCurrentDecision(string destination, const byte[] image, within Allocator* allocator)
+		=> this.decision != null && this.decision.matches(this, destination, image);
+
+	internal void publishDecision(within Allocator* allocator)
+	{
+		if (this.decision != null) this.decision.publish(this);
+	}
+
+	// A cold producer is adopted after its child build returns. Recheck under the folder lock
+	// before completing the decision that the child could not publish while it was unready.
+	internal void finishDecision(CampCliWriters writers, within Allocator* allocator)
+	{
+		if (this.decision == null || !this.decision.needsPublication() || !this.ready) return;
+		string build = campCliParentPath(this.work) finally delete;
+		string path = build == null ? null : campCliJoinPath(build, "publish.lock") finally delete;
+		if (path == null) return;
+		CampCliPublishLock lock = default;
+		finally campCliReleasePublishLock(&lock);
+		campCliAcquirePublishLock(&lock, path, writers.error);
+		fixed char[4096] detail = default;
+		if (campCliOwnsNativeWork(this.work) && this.recheck(detail[..]).succeeded())
+			this.decision.publish(this);
+	}
+
 	internal const char[] getKey() => this.key;
 	internal const char[] getBuildPath() => this.buildPath;
 	internal const char[] getName() => this.name;
@@ -578,6 +617,8 @@ internal CampCliResult campCliSelectNativeProject(const CampCliNativeProjectRequ
 		if (node == null)
 			return { 1, RESOURCE_LIMIT };
 		project.nativeReference = node;
+		CampCliResult derived = prepareCampCliDerivedProducer(input, &project);
+		if (derived.exitCode != 0) return derived;
 		List<char>* messages = new List<char>() finally delete;
 		if (messages == null)
 			return { 1, RESOURCE_LIMIT };
@@ -596,6 +637,7 @@ internal CampCliResult campCliSelectNativeProject(const CampCliNativeProjectRequ
 			return { 1, FAILED };
 		}
 	}
+	node.finishDecision(writers);
 	if (!node.isReady() || node.getProvider() == null)
 		return { 1, FAILED };
 	return campCliKeepNativeReference(options, writers, logical, node, artifact, references);
@@ -603,7 +645,7 @@ internal CampCliResult campCliSelectNativeProject(const CampCliNativeProjectRequ
 
 internal CampCliResult campCliKeepNativeReference(CampCliOptions* options, CampCliWriters writers,
 	const char[] logical, CampCliNativeReference* node, CampNativeArtifact artifact, CampCliReferences* references,
-	within Allocator* allocator)
+	bool defer = true, within Allocator* allocator)
 {
 	// A diamond can reach the same selected producer more than once in this scope.
 	CampCliNativeReference* kept = references.nativeFor(node.getName());
@@ -622,6 +664,22 @@ internal CampCliResult campCliKeepNativeReference(CampCliOptions* options, CampC
 		writers.error.write(")");
 		writers.error.newLine();
 		return { 1, INCOMPATIBLE };
+	}
+	// A successfully admitted provider already owns its immutable source image. Its checked CBR
+	// supplies the API key until a consumer actually needs to compile against the interface.
+	fixed char[8] enabled = default;
+	if (defer && artifact == CampNativeArtifact.STATIC_LIBRARY && campCliObserveBuildInputs(options)
+		&& Env.getVariable("CAMP_BUILD_PRODUCER_DRAFT", buffer: enabled[..]) == 1 && enabled[0] == '1')
+	{
+		const byte[] bytes = node.getSource();
+		CampCliWirBuildSummary summary = default;
+		if (node.isReady() && node.getProvider() != null && campCliSummarizeProducerImage(bytes, &summary))
+		{
+			if (!references.appendSummary(logical, node.getName(), node.getBuildPath(), &summary))
+				return { 1, RESOURCE_LIMIT };
+			references.keepNative(node);
+			return { 0, OK };
+		}
 	}
 	// Static scopes retain symbolic target conditions for their portable API and canonical headers.
 	// A shared boundary instead exposes its settled selected interface.
