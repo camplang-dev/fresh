@@ -1,0 +1,164 @@
+namespace Camp;
+
+bool campCliObservedAsciiPath(const char[] path)
+{
+	for (uint index = 0; index < path.length; index++)
+		if ((uint)(byte)path[index] >= 128u) return false;
+	return true;
+}
+
+internal bool campCliObservedPathSpelling(const char[] path)
+{
+	if (!campCliObservedAsciiPath(path)) return false;
+	if (path.length == 0 || campCliPathSeparator(path[path.length - 1])) return false;
+	nuint last = path.length;
+	while (last != 0 && !campCliPathSeparator(path[last - 1])) last--;
+	// A final separator or dot can require a directory where the collapsed name is a file.
+	if ((path.length - last == 1 && path[last] == '.')
+		|| (path.length - last == 2 && path[last] == '.' && path[last + 1] == '.')) return false;
+	if (configured(OS_WINDOWS))
+	{
+		// UNC/device paths and drive-relative roots have different normalization rules.
+		if (path.length != 0 && campCliPathSeparator(path[0])) return false;
+		return path.length < 2 || path[1] != ':'
+			|| (path.length >= 3 && campCliPathSeparator(path[2]));
+	}
+	if (path.length >= 2 && ((path[0] == '/' && path[1] == '/') || path[1] == ':')) return false;
+	for (uint index = 0; index < path.length; index++)
+	{
+		// A POSIX parent after a symlink cannot be collapsed lexically; backslashes are literal.
+		if (path[index] == '\\') return false;
+		if (path[index] == '.' && (index == 0 || path[index - 1] == '/')
+			&& index + 1 < path.length && path[index + 1] == '.'
+			&& (index + 2 == path.length || path[index + 2] == '/')) return false;
+	}
+	return true;
+}
+
+struct CampCliObservedInput
+{
+	escaped string path;
+	escaped string text;
+	uint length;
+	IoError error;
+}
+
+// A command observes each physical source/build document once. Graphs own their copies;
+// neither their destructors nor rewritten build text can change the observed bytes.
+internal escaped class CampCliInputObservations
+{
+	fixed CampCliObservedInput[CAMP_CLI_MAX_BUILD_DOCUMENTS] entries;
+	fixed uint[CAMP_CLI_MAX_BUILD_DOCUMENTS * 2] slots;
+	uint count;
+	uint reads;
+	ulong bytes;
+	uint hits;
+	bool incomplete;
+
+	internal CampCliInputObservations(within this.allocator) { }
+
+	internal ~CampCliInputObservations()
+	{
+		within (this.allocator)
+			for (uint index = 0; index < this.count; index++)
+			{
+				delete this.entries[index].path;
+				delete this.entries[index].text;
+			}
+	}
+
+	escaped string canonicalPath(const char[] path, within Allocator* allocator)
+	{
+		fixed char[CAMP_CLI_SOURCEFILE_PATH_CAPACITY] current = default;
+		nuint currentLength = Env.getCurrentDirectory(buffer: current[..]);
+		return currentLength == 0 || currentLength > current.length ? null
+			: campCliLexicalPath(current[..currentLength], path);
+	}
+
+	uint findSlot(const char[] name)
+	{
+		uint hash = 2166136261u;
+		for (uint index = 0; index < name.length; index++)
+		{
+			char value = name[index];
+			hash = (hash ^ (uint)value) * 16777619u;
+		}
+		uint slot = hash % (uint)this.slots.length;
+		while (this.slots[slot] != 0)
+		{
+			uint index = this.slots[slot] - 1;
+			if (this.entries[index].path.compareTo(name) == 0) break;
+			slot = (slot + 1) % (uint)this.slots.length;
+		}
+		return slot;
+	}
+
+	internal uint identity(const char[] path, within Allocator* allocator)
+	{
+		string canonical = this.canonicalPath(path) finally delete;
+		return canonical == null || !campCliObservedPathSpelling(path) || !campCliObservedPathSpelling(canonical)
+			? 0u : this.slots[this.findSlot(canonical)];
+	}
+
+	internal bool isComplete() => !this.incomplete;
+
+	internal escaped string copyText(string path, out uint length, out IoError error, within Allocator* allocator)
+	{
+		length = 0;
+		error = default;
+		string canonical = this.canonicalPath(path) finally delete;
+		if (canonical == null) { error = NO_MEMORY; return null; }
+		// Exact case preserves case-sensitive Windows directories. Unproved spellings retain
+		// the ordinary reader and cannot seed a shared fingerprint.
+		if (!campCliObservedPathSpelling(path) || !campCliObservedPathSpelling(canonical))
+		{
+			this.incomplete = true;
+			return readCampCliBuildText(path, out length, out error);
+		}
+		uint slot = this.findSlot(canonical);
+		if (this.slots[slot] != 0)
+		{
+			uint index = this.slots[slot] - 1;
+			this.hits++;
+			length = this.entries[index].length;
+			error = this.entries[index].error;
+			string result = this.entries[index].text == null ? null
+				: copyCampCliText({ .elements = this.entries[index].text, .length = length });
+			if (result == null && this.entries[index].text != null) error = NO_MEMORY;
+			return result;
+		}
+		// Capacity limits keep the ordinary reader; an entry is never published partially.
+		if (this.count == this.entries.length)
+		{
+			this.incomplete = true;
+			return readCampCliBuildText(path, out length, out error);
+		}
+		within (this.allocator)
+		{
+			string retained = copyCampCliText(canonical);
+			if (retained == null) { error = NO_MEMORY; return null; }
+			string text = readCampCliBuildText(path, out length, out error);
+			this.entries[this.count] = { retained, text, length, error };
+			this.slots[slot] = ++this.count;
+			this.reads++;
+			this.bytes += length;
+		}
+		string result = this.entries[this.count - 1].text == null ? null
+			: copyCampCliText({ .elements = this.entries[this.count - 1].text, .length = length });
+		if (result == null && this.entries[this.count - 1].text != null) error = NO_MEMORY;
+		return result;
+	}
+
+	internal uint getReadCount() => this.reads;
+	internal ulong getReadBytes() => this.bytes;
+	internal uint getHitCount() => this.hits;
+}
+
+internal bool campCliObserveBuildInputs(CampCliOptions* options)
+{
+	fixed char[8] ordinary = default;
+	return Env.getVariable("CAMP_BUILD_ORDINARY", buffer: ordinary[..]) == 0
+		&& options.command == CampCliCommand.BUILD && options.outputTarget == CampCliOutputTarget.NATIVE
+		&& !options.rebuild && !options.verify && !options.clean && !options.sourceDelivery
+		&& options.debugProgram == null && options.inputBuildText.length == 0 && options.extensionCount == 0;
+}

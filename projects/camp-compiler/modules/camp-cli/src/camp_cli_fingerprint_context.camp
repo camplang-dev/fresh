@@ -1,0 +1,214 @@
+namespace Camp;
+
+struct CampCliFingerprintDefinition
+{
+	ConfigurationDefinitionKind kind;
+	escaped string value;
+}
+
+internal escaped class CampCliFingerprintContext
+{
+	escaped string compiler;
+	escaped string images;
+	fixed CampCliFingerprintDefinition[CAMP_CLI_MAX_DEFINITIONS] definitions;
+	uint count;
+	escaped CampBuildFingerprintResults* results;
+	escaped CampCliFingerprintContext* next;
+	bool ready;
+
+	internal CampCliFingerprintContext(ConfigurationDefinitionInput[] definitions, const char[] compiler,
+		const char[] images, within this.allocator)
+	{
+		this.compiler = copyCampCliText(compiler);
+		this.images = copyCampCliText(images);
+		this.results = new CampBuildFingerprintResults();
+		if (this.compiler == null || this.images == null || this.results == null
+			|| definitions.length > this.definitions.length) return;
+		for (uint index = 0; index < definitions.length; index++)
+		{
+			this.definitions[index].kind = definitions[index].kind;
+			this.definitions[index].value = copyCampCliText(definitions[index].value);
+			this.count++;
+			if (this.definitions[index].value == null) return;
+		}
+		this.ready = true;
+	}
+
+	internal ~CampCliFingerprintContext()
+	{
+		within (this.allocator)
+		{
+			for (uint index = 0; index < this.count; index++) delete this.definitions[index].value;
+			delete this.compiler;
+			delete this.images;
+			delete this.results;
+		}
+	}
+
+	internal bool isReady() => this.ready;
+
+	internal bool matches(ConfigurationDefinitionInput[] definitions, const char[] compiler, const char[] images)
+	{
+		if (!this.ready || definitions.length != this.count || !campCliTextEquals(this.compiler, compiler)
+			|| !campCliTextEquals(this.images, images)) return false;
+		for (uint index = 0; index < this.count; index++)
+			if (this.definitions[index].kind != definitions[index].kind
+				|| !campCliTextEquals(this.definitions[index].value, definitions[index].value)) return false;
+		return true;
+	}
+
+	internal OperationStatus compute(BuildGraph* graph, BuildModelInput[] inputs, uint module,
+		ConfigurationDefinitionInput[] definitions, char[] text)
+		=> this.results.compute(graph, inputs, module, definitions, false, text, this.compiler, this.images);
+}
+
+// The root owns this view until all synchronous child builds return. It never transfers its graph
+// to a producer, and destruction touches only owned scalar contexts, never the borrowed root model.
+internal escaped class CampCliFingerprintCache
+{
+	escaped BuildGraph* graph;
+	escaped CampCliBuildUniverse* universe;
+	escaped CampCliCompilationInputs* inputs;
+	escaped CampCliInputObservations* observations;
+	escaped CampCliFingerprintContext* contexts;
+	uint contextCount;
+	uint queries;
+	uint reused;
+
+	internal CampCliFingerprintCache(escaped BuildGraph* graph, escaped CampCliBuildUniverse* universe,
+		escaped CampCliCompilationInputs* inputs, escaped CampCliInputObservations* observations,
+		within this.allocator)
+	{
+		this.graph = graph;
+		this.universe = universe;
+		this.inputs = inputs;
+		this.observations = observations;
+	}
+
+	internal ~CampCliFingerprintCache()
+	{
+		within (this.allocator)
+			while (this.contexts != null)
+			{
+				CampCliFingerprintContext* entry = this.contexts;
+				this.contexts = entry.next;
+				delete entry;
+			}
+	}
+
+	uint findModule(const char[] path)
+	{
+		for (uint index = 0; index < this.graph.getModuleCount(); index++)
+			if (campCliTextEquals(this.graph.getModule(index).buildPath, path)) return index;
+		return this.graph.getModuleCount();
+	}
+
+	bool sameDocument(CampCliBuildUniverse* universe, const char[] path, within Allocator* allocator)
+	{
+		string original = this.universe.findPhysicalPath(path);
+		string current = universe.findPhysicalPath(path);
+		if (original == null || current == null) return false;
+		uint identity = this.observations.identity(original);
+		return identity != 0 && identity == this.observations.identity(current);
+	}
+
+	bool sameModule(BuildGraph* graph, uint module, uint original, CampCliBuildUniverse* universe,
+		within Allocator* allocator)
+	{
+		BuildModuleDescriptor left = graph.getModule(module);
+		BuildModuleDescriptor right = this.graph.getModule(original);
+		if (!campCliTextEquals(left.name, right.name) || !this.sameDocument(universe, left.buildPath)
+			|| graph.getDirectiveCount(module) != this.graph.getDirectiveCount(original)
+			|| graph.getReferenceCount(module) != this.graph.getReferenceCount(original)) return false;
+		for (uint index = 0; index < graph.getDirectiveCount(module); index++)
+		{
+			BuildDirectiveDescriptor current = graph.getDirective(module, index);
+			BuildDirectiveDescriptor saved = this.graph.getDirective(original, index);
+			// Absent directive fields are null strings, which cannot be converted to counted views.
+			if (current.kind != saved.kind
+				|| !campCliTextEquals(current.value == null ? "" : current.value, saved.value == null ? "" : saved.value)
+				|| !campCliTextEquals(current.condition == null ? "" : current.condition,
+					saved.condition == null ? "" : saved.condition)) return false;
+		}
+		for (uint index = 0; index < graph.getReferenceCount(module); index++)
+		{
+			if (graph.getReferenceMode(module, index) != DependencyLinkMode.STATIC
+				|| this.graph.getReferenceMode(original, index) != DependencyLinkMode.STATIC
+				|| graph.getReferenceCondition(module, index) != null
+				|| this.graph.getReferenceCondition(original, index) != null
+				|| !campCliTextEquals(graph.getReference(module, index), this.graph.getReference(original, index))) return false;
+			bool found = false;
+			for (uint target = 0; target < graph.getModuleCount(); target++)
+				if (campCliTextEquals(graph.getModule(target).buildPath, graph.getReference(module, index))) found = true;
+			if (!found) return false;
+		}
+		uint next = 0;
+		for (uint index = 0; index < graph.getSourceCount(); index++)
+		{
+			BuildSourceDescriptor source = graph.getSource(index);
+			if (source.moduleId != left.id || source.projectId != left.projectId) continue;
+			while (next < this.graph.getSourceCount())
+			{
+				BuildSourceDescriptor candidate = this.graph.getSource(next);
+				if (candidate.moduleId == right.id && candidate.projectId == right.projectId) break;
+				next++;
+			}
+			if (next == this.graph.getSourceCount() || source.apiOnly || source.explicitApi
+				|| this.graph.getSource(next).apiOnly || this.graph.getSource(next).explicitApi
+				|| !campCliTextEquals(source.path, this.graph.getSource(next).path)
+				|| !this.sameDocument(universe, source.path)) return false;
+			next++;
+		}
+		while (next < this.graph.getSourceCount())
+		{
+			BuildSourceDescriptor candidate = this.graph.getSource(next++);
+			if (candidate.moduleId == right.id && candidate.projectId == right.projectId) return false;
+		}
+		return true;
+	}
+
+	bool project(BuildGraph* graph, uint module, CampCliBuildUniverse* universe, CampCliCompilationInputs* inputs,
+		out uint original,
+		within Allocator* allocator)
+	{
+		original = this.findModule(graph.getModule(module).buildPath);
+		if (original == this.graph.getModuleCount() || !this.observations.isComplete()
+			|| universe.getObservations() != this.observations || !inputs.observes(this.observations)
+			|| universe.hasConditionalArgumentFiles() || this.universe.hasConditionalArgumentFiles()) return false;
+		if (graph == this.graph && universe == this.universe) return true;
+		for (uint index = 0; index < graph.getModuleCount(); index++)
+		{
+			uint match = this.findModule(graph.getModule(index).buildPath);
+			if (match == this.graph.getModuleCount() || !this.sameModule(graph, index, match, universe)) return false;
+		}
+		return true;
+	}
+
+	internal bool compute(BuildGraph* graph, uint module, CampCliBuildUniverse* universe, CampCliCompilationInputs* inputs,
+		ConfigurationDefinitionInput[] definitions, const char[] compiler, const char[] images,
+		char[] text, out OperationStatus status, within Allocator* allocator)
+	{
+		status = OK;
+		uint original = 0;
+		if (!this.project(graph, module, universe, inputs, out original)) return false;
+		CampCliFingerprintContext* entry = this.contexts;
+		while (entry != null && !entry.matches(definitions, compiler, images)) entry = entry.next;
+		if (entry == null)
+		{
+			if (this.contextCount == CAMP_CLI_MAX_COMPILED_REFERENCES) return false;
+			within (this.allocator)
+			{
+				entry = new CampCliFingerprintContext(definitions, compiler, images);
+				if (entry == null || !entry.isReady()) { delete entry; return false; }
+				entry.next = this.contexts;
+				this.contexts = entry;
+				this.contextCount++;
+			}
+		}
+		uint previous = entry.results.getCount();
+		status = entry.compute(this.graph, this.inputs.inputs[..this.inputs.count], original, definitions, text);
+		this.queries++;
+		if (status == OK && entry.results.getCount() == previous) this.reused++;
+		return true;
+	}
+}
