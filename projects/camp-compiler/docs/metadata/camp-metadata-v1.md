@@ -128,6 +128,13 @@ and preserve the complete metadata section when performing a semantic
 round-trip. Unknown required major versions are rejected before declaration
 import.
 
+An addition can still change what a consumer must do with a declaration. From
+minor version 12 the generated `create` of a public class takes the allocator of
+the allocation context, as `destroy` does, and the binding projection records
+it as `@owningCreateAllocator`. A consumer cannot learn the shape of `create`
+from an image of an older minor, so the Camp source projection of a class from
+such an image fails with `SCHEMA_VERSION_UNSUPPORTED`: rebuild the module.
+
 The `camp.api` set is required, preservable, documentation-bearing, and marked
 as a complete dependency interface. `camp.wir-map` is preservable and may be
 empty in a metadata-only native interface companion. A runtime-stripped image
