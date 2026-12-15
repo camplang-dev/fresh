@@ -21,6 +21,8 @@ public inline uint WIR_RUNTIME_LINK_NAME_STORAGE_CAPACITY = WIR_RUNTIME_LINK_MOD
 /// Bounds recorded resolved module-import edges.
 public inline uint WIR_RUNTIME_LINK_EDGE_CAPACITY = 1048576;
 
+inline uint WIR_RUNTIME_DUPLICATE_EXPORT_BIT = (uint)1 << 31;
+
 /// Identifies how one loader input is supplied.
 public enum WirRuntimeInputKind
 {
@@ -181,9 +183,20 @@ public struct WirRuntimeLinkResult
 	public bool succeeded() => this.status == OK && this.program != null;
 }
 
+struct WirRuntimeLinkNameIndex
+{
+	const byte[] stringBytes;
+	escaped nuint[] stringOffsets;
+	const byte[] exportBytes;
+	escaped uint[] exportSlots;
+	WirRuntimeLinkStatus exportStatus;
+}
+
 struct WirRuntimeLinkModuleInfo
 {
 	WirImageView image;
+	WirEntitySelector conditions;
+	WirRuntimeLinkNameIndex names;
 	bool hasConditionalConventions;
 	fixed char[WIR_RUNTIME_LINK_MODULE_NAME_CAPACITY] name;
 	uint nameLength;
@@ -631,6 +644,7 @@ internal WirRuntimeLinkResult linkWirRuntimeModulesInContext(
 		return { CAPACITY_EXCEEDED, null, 0, RESOURCE_LIMIT };
 
 	fixed WirRuntimeLinkModuleInfo[WIR_RUNTIME_LINK_MODULE_CAPACITY] infos = default;
+	finally releaseRuntimeLinkIndexes(infos[..]);
 	bool portableConventions = false;
 	for (uint index = 0; index < request.modules.length; index++)
 	{
@@ -660,6 +674,16 @@ internal WirRuntimeLinkResult linkWirRuntimeModulesInContext(
 				return { DUPLICATE_MODULE, null, index, UNRESOLVED_IMPORT };
 	}
 
+	for (uint index = 0; index < request.modules.length; index++)
+	{
+		infos[index].conditions = createWirEntitySelector(infos[index].image, runtimeInputFacts(request, index), true);
+		if (infos[index].conditions.allocationFailed())
+			return { ALLOCATION_FAILED, null, index, RESOURCE_LIMIT };
+		WirRuntimeLinkStatus prepared = prepareRuntimeLinkIndexes(infos[index].image, out infos[index].names);
+		if (prepared != OK)
+			return { prepared, null, index, runtimeLinkDiagnostic(prepared) };
+	}
+
 	WirBoundModule[] conventionBindings = default;
 	finally delete conventionBindings;
 	finally releaseRuntimeConventionBindings(conventionBindings);
@@ -675,12 +699,12 @@ internal WirRuntimeLinkResult linkWirRuntimeModulesInContext(
 
 	for (uint linkIndex = 0; linkIndex < request.modules.length; linkIndex++)
 	{
-		WirRuntimeLinkStatus status = validateRuntimeExports(infos[linkIndex].image);
+		WirRuntimeLinkStatus status = infos[linkIndex].names.exportStatus;
 		if (status != OK)
 			return { status, null, linkIndex, runtimeLinkDiagnostic(status) };
 		WirRuntimeLinkDetail detail = default;
 		status = collectRuntimeDependencies(infos, (uint)request.modules.length,
-			linkIndex, runtimeInputFacts(request, linkIndex), conventionBindings, &detail);
+			linkIndex, conventionBindings, &detail);
 		if (status != OK)
 			return { status, null, linkIndex, runtimeLinkDiagnostic(status), detail };
 	}
@@ -872,8 +896,7 @@ uint countRuntimeGlobalImports(
 		nuint offset = importIndex * WIR_IMPORT_RECORD_SIZE;
 		if (((WirImportSource)bytes[offset + 5] == WIR_MODULE || (WirImportSource)bytes[offset + 5] == NATIVE_LIBRARY)
 			&& (WirSymbolKind)bytes[offset + 4] == SYMBOL_GLOBAL
-			&& evaluateRuntimeImportCondition(infos[inputIndex].image, bytes, offset,
-				runtimeInputFacts(request, inputIndex)) != WirPredicateEvaluationStatus.FALSE)
+			&& evaluateRuntimeLinkImportCondition(&infos[inputIndex], bytes, offset) != WirPredicateEvaluationStatus.FALSE)
 			count++;
 	}
 	return count;
@@ -990,19 +1013,18 @@ void fillRuntimeGlobalImports(
 	{
 		nuint offset = importIndex * WIR_IMPORT_RECORD_SIZE;
 		if ((WirImportSource)bytes[offset + 5] != WIR_MODULE || (WirSymbolKind)bytes[offset + 4] != SYMBOL_GLOBAL
-			|| evaluateRuntimeImportCondition(infos[inputIndex].image, bytes, offset,
-				runtimeInputFacts(request, inputIndex)) == WirPredicateEvaluationStatus.FALSE)
+			|| evaluateRuntimeLinkImportCondition(&infos[inputIndex], bytes, offset) == WirPredicateEvaluationStatus.FALSE)
 			continue;
 		fixed char[WIR_RUNTIME_LINK_MODULE_NAME_CAPACITY] moduleName = default;
 		fixed char[WIR_RUNTIME_LINK_NAME_CAPACITY] entryName = default;
 		uint moduleNameLength;
 		uint entryNameLength;
-		copyRuntimeImageString(infos[inputIndex].image, (WirStringId)runtimeLinkU32(bytes, offset + 24), moduleName, out moduleNameLength);
-		copyRuntimeImageString(infos[inputIndex].image, (WirStringId)runtimeLinkU32(bytes, offset + 28), entryName, out entryNameLength);
+		copyRuntimeLinkString(&infos[inputIndex], (WirStringId)runtimeLinkU32(bytes, offset + 24), moduleName, out moduleNameLength);
+		copyRuntimeLinkString(&infos[inputIndex], (WirStringId)runtimeLinkU32(bytes, offset + 28), entryName, out entryNameLength);
 		uint provider = (uint)findRuntimeModule(infos, moduleCount, moduleName, moduleNameLength);
 		WirSymbolKind exportKind;
 		uint exportedGlobal;
-		findRuntimeExportRecord(infos[provider].image, entryName, entryNameLength, out exportKind, out exportedGlobal);
+		findRuntimeLinkExport(&infos[provider], entryName, entryNameLength, out exportKind, out exportedGlobal);
 		uint providerPosition = 0;
 		for (uint candidate = 0; candidate < position; candidate++)
 			if (order[candidate] == provider)
@@ -1040,7 +1062,7 @@ uint countRuntimeActiveModuleImports(
 		{
 			nuint offset = importIndex * WIR_IMPORT_RECORD_SIZE;
 			if ((WirImportSource)bytes[offset + 5] == WIR_MODULE
-				&& evaluateRuntimeImportCondition(infos[importer].image, bytes, offset, runtimeInputFacts(request, importer))
+				&& evaluateRuntimeLinkImportCondition(&infos[importer], bytes, offset)
 					!= WirPredicateEvaluationStatus.FALSE)
 				count++;
 		}
@@ -1071,22 +1093,21 @@ bool recordRuntimeProgramLinks(
 			nuint offset = importIndex * WIR_IMPORT_RECORD_SIZE;
 			if ((WirImportSource)bytes[offset + 5] != WIR_MODULE)
 				continue;
-			if (evaluateRuntimeImportCondition(infos[importer].image, bytes, offset,
-				runtimeInputFacts(request, importer)) == WirPredicateEvaluationStatus.FALSE)
+			if (evaluateRuntimeLinkImportCondition(&infos[importer], bytes, offset) == WirPredicateEvaluationStatus.FALSE)
 				continue;
 			fixed char[WIR_RUNTIME_LINK_MODULE_NAME_CAPACITY] moduleName = default;
 			fixed char[WIR_RUNTIME_LINK_NAME_CAPACITY] entryName = default;
 			uint moduleNameLength;
 			uint entryNameLength;
-			copyRuntimeImageString(infos[importer].image, (WirStringId)runtimeLinkU32(bytes, offset + 24), moduleName, out moduleNameLength);
-			copyRuntimeImageString(infos[importer].image, (WirStringId)runtimeLinkU32(bytes, offset + 28), entryName, out entryNameLength);
+			copyRuntimeLinkString(&infos[importer], (WirStringId)runtimeLinkU32(bytes, offset + 24), moduleName, out moduleNameLength);
+			copyRuntimeLinkString(&infos[importer], (WirStringId)runtimeLinkU32(bytes, offset + 28), entryName, out entryNameLength);
 			uint provider = (uint)findRuntimeModule(infos, moduleCount, moduleName, moduleNameLength);
 			if (program.linkCount < program.links.length)
 			{
 				WirSymbolKind importKind = (WirSymbolKind)bytes[offset + 4];
 				WirSymbolKind exportKind;
 				uint exportEntity;
-				findRuntimeExportRecord(infos[provider].image, entryName, entryNameLength, out exportKind, out exportEntity);
+				findRuntimeLinkExport(&infos[provider], entryName, entryNameLength, out exportKind, out exportEntity);
 				WirRuntimeLinkEdge edge = default;
 				edge.importerInitializationIndex = initializationIndexes[importer];
 				edge.providerInitializationIndex = initializationIndexes[provider];
@@ -1172,19 +1193,60 @@ bool runtimeIdentityEqual(const byte[] left, const byte[] right)
 	return true;
 }
 
-internal WirRuntimeLinkStatus validateRuntimeExports(WirImageView image, within allocator)
+// The link owns these indexes only until it has copied the resolved edges into the program.
+void releaseRuntimeLinkIndexes(WirRuntimeLinkModuleInfo[] infos, within Allocator* allocator)
+{
+	for (uint index = 0; index < infos.length; index++)
+	{
+		infos[index].conditions.release();
+		delete infos[index].names.stringOffsets;
+		delete infos[index].names.exportSlots;
+	}
+}
+
+internal WirRuntimeLinkStatus validateRuntimeExports(WirImageView image, within Allocator* allocator)
 {
 	WirSectionView exports;
-	if (!image.findSection(EXPORTS, out exports) || exports.entryCount() < 2)
-		return OK;
+	if (!image.findSection(EXPORTS, out exports) || exports.entryCount() < 2) return OK;
+	fixed WirRuntimeLinkModuleInfo[1] infos = default;
+	infos[0].image = image;
+	finally releaseRuntimeLinkIndexes(infos[..]);
+	WirRuntimeLinkStatus prepared = prepareRuntimeLinkIndexes(infos[0].image, out infos[0].names);
+	return prepared == OK ? infos[0].names.exportStatus : prepared;
+}
+
+WirRuntimeLinkStatus prepareRuntimeLinkIndexes(WirImageView image,
+	out unscoped(image) WirRuntimeLinkNameIndex names, within Allocator* allocator)
+{
+	names = default;
+	WirSectionView exports;
 	WirSectionView strings;
-	if (!image.findSection(STRINGS, out strings)) return OK;
-	const byte[] records = exports.payload();
-	if (exports.entryCount() > records.length / WIR_EXPORT_RECORD_SIZE) return INVALID_WIR;
-	const byte[] text = strings.payload();
-	uint stringCount = strings.entryCount();
-	// Even empty strings require a length word; malformed counts cannot demand a larger index.
-	if (stringCount > text.length / 4) stringCount = (uint)(text.length / 4);
+	if (image.findSection(STRINGS, out strings))
+	{
+		names.stringBytes = strings.payload();
+		uint stringCount = strings.entryCount();
+		// Even empty strings require a length word; malformed counts cannot demand a larger index.
+		if (stringCount > names.stringBytes.length / 4) stringCount = (uint)(names.stringBytes.length / 4);
+		names.stringOffsets = new nuint[stringCount] {};
+		if (stringCount != 0 && names.stringOffsets.elements == null) return ALLOCATION_FAILED;
+		nuint offset = 0;
+		for (uint index = 0; index < stringCount; index++)
+		{
+			if (names.stringBytes.length - offset < 4) break;
+			uint length = runtimeLinkU32(names.stringBytes, offset);
+			if (length > names.stringBytes.length - offset - 4) break;
+			// Zero marks an unresolved string; valid records keep the prefix offset plus one.
+			names.stringOffsets[index] = offset + 1;
+			offset += 4 + (nuint)length;
+		}
+	}
+	if (!image.findSection(EXPORTS, out exports) || exports.entryCount() == 0) return OK;
+	names.exportBytes = exports.payload();
+	if (exports.entryCount() > names.exportBytes.length / WIR_EXPORT_RECORD_SIZE)
+	{
+		names.exportStatus = INVALID_WIR;
+		return OK;
+	}
 	if (exports.entryCount() > uint.MAX / 2) return CAPACITY_EXCEEDED;
 	uint capacity = 1;
 	while (capacity < exports.entryCount() * 2)
@@ -1192,45 +1254,92 @@ internal WirRuntimeLinkStatus validateRuntimeExports(WirImageView image, within 
 		if (capacity > uint.MAX / 2) return CAPACITY_EXCEEDED;
 		capacity *= 2;
 	}
-	nuint[] offsets = new nuint[stringCount] {} finally delete;
-	uint[] names = new uint[capacity] {} finally delete;
-	if ((stringCount != 0 && offsets.elements == null) || names.elements == null)
-		return ALLOCATION_FAILED;
-	nuint offset = 0;
-	for (uint index = 0; index < stringCount; index++)
-	{
-		if (text.length - offset < 4) break;
-		uint length = runtimeLinkU32(text, offset);
-		if (length > text.length - offset - 4) break;
-		// Zero marks an unresolved string; a valid record retains its prefix offset plus one.
-		offsets[index] = offset + 1;
-		offset += 4 + (nuint)length;
-	}
+	names.exportSlots = new uint[capacity] {};
+	if (names.exportSlots.elements == null) return ALLOCATION_FAILED;
 	for (uint index = 0; index < exports.entryCount(); index++)
 	{
-		uint id = runtimeLinkU32(records, (nuint)index * WIR_EXPORT_RECORD_SIZE + 20);
+		uint id = runtimeLinkU32(names.exportBytes, (nuint)index * WIR_EXPORT_RECORD_SIZE + 20);
 		const byte[] name;
-		if (!runtimeIndexedExportName(text, offsets, id, out name)) continue;
+		if (!runtimeIndexedExportName(names.stringBytes, names.stringOffsets, id, out name)) continue;
 		uint hash = 2166136261;
 		for (nuint character = 0; character < name.length; character++)
 			hash = (hash ^ name[character]) * 16777619;
 		uint slot = hash & (capacity - 1);
-		while (names[slot] != 0)
+		bool duplicate = false;
+		while (names.exportSlots[slot] != 0)
 		{
+			uint prior = (names.exportSlots[slot] & ~WIR_RUNTIME_DUPLICATE_EXPORT_BIT) - 1;
+			uint priorId = runtimeLinkU32(names.exportBytes, (nuint)prior * WIR_EXPORT_RECORD_SIZE + 20);
 			const byte[] previous;
-			if (runtimeIndexedExportName(text, offsets, names[slot], out previous)
+			if (runtimeIndexedExportName(names.stringBytes, names.stringOffsets, priorId, out previous)
 				&& previous.length == name.length)
 			{
 				bool same = true;
 				for (nuint character = 0; same && character < name.length; character++)
 					same = previous[character] == name[character];
-				if (same) return DUPLICATE_EXPORT;
+				if (same)
+				{
+					names.exportSlots[slot] |= WIR_RUNTIME_DUPLICATE_EXPORT_BIT;
+					names.exportStatus = DUPLICATE_EXPORT;
+					duplicate = true;
+					break;
+				}
 			}
 			slot = (slot + 1) & (capacity - 1);
 		}
-		names[slot] = id;
+		if (!duplicate) names.exportSlots[slot] = index + 1;
 	}
 	return OK;
+}
+
+uint runtimeLinkTextHash(const char[] text, uint length)
+{
+	uint hash = 2166136261;
+	for (uint index = 0; index < length; index++) hash = (hash ^ (byte)text[index]) * 16777619;
+	return hash;
+}
+
+bool copyRuntimeLinkString(WirRuntimeLinkModuleInfo* info, WirStringId id, char[] destination, out uint written)
+{
+	written = 0;
+	const byte[] name;
+	if (!runtimeIndexedExportName(info.names.stringBytes, info.names.stringOffsets, id.raw(), out name)
+		|| name.length >= destination.length) return false;
+	for (uint index = 0; index < name.length; index++) destination[index] = (char)name[index];
+	written = (uint)name.length;
+	return true;
+}
+
+bool findRuntimeLinkExport(WirRuntimeLinkModuleInfo* info, const char[] name, uint length,
+	out WirSymbolKind kind, out uint entity)
+{
+	kind = WirSymbolKind.NONE;
+	entity = 0;
+	if (info.names.exportSlots.length == 0) return false;
+	uint mask = (uint)info.names.exportSlots.length - 1;
+	uint slot = runtimeLinkTextHash(name, length) & mask;
+	while (info.names.exportSlots[slot] != 0)
+	{
+		uint value = info.names.exportSlots[slot];
+		uint index = (value & ~WIR_RUNTIME_DUPLICATE_EXPORT_BIT) - 1;
+		nuint offset = (nuint)index * WIR_EXPORT_RECORD_SIZE;
+		const byte[] found;
+		if (runtimeIndexedExportName(info.names.stringBytes, info.names.stringOffsets,
+			runtimeLinkU32(info.names.exportBytes, offset + 20), out found) && found.length == length)
+		{
+			bool same = true;
+			for (uint character = 0; same && character < length; character++) same = (char)found[character] == name[character];
+			if (same)
+			{
+				if ((value & WIR_RUNTIME_DUPLICATE_EXPORT_BIT) != 0) return false;
+				kind = (WirSymbolKind)info.names.exportBytes[offset + 4];
+				entity = runtimeLinkU32(info.names.exportBytes, offset + (kind == SYMBOL_GLOBAL ? 16 : 12));
+				return true;
+			}
+		}
+		slot = (slot + 1) & mask;
+	}
+	return false;
 }
 
 // Keep the old bounded-copy contract, but borrow the indexed bytes during this preflight only.
@@ -1249,21 +1358,36 @@ WirRuntimeLinkStatus collectRuntimeDependencies(
 	WirRuntimeLinkModuleInfo[] infos,
 	uint moduleCount,
 	uint importerIndex,
-	const WirFactAssignment[] selectedFacts,
 	WirBoundModule[] conventionBindings,
-	WirRuntimeLinkDetail* detail)
+	WirRuntimeLinkDetail* detail,
+	within Allocator* allocator)
 {
 	WirSectionView imports;
 	if (!infos[importerIndex].image.findSection(IMPORTS, out imports))
 		return OK;
 	const byte[] bytes = imports.payload();
+	if (imports.entryCount() > bytes.length / WIR_IMPORT_RECORD_SIZE) return INVALID_WIR;
+	uint moduleImports = 0;
+	for (uint index = 0; index < imports.entryCount(); index++)
+	{
+		if ((WirImportSource)bytes[(nuint)index * WIR_IMPORT_RECORD_SIZE + 5] == WIR_MODULE) moduleImports++;
+	}
+	if (moduleImports == 0) return OK;
+	if (moduleImports > uint.MAX / 2) return CAPACITY_EXCEEDED;
+	uint capacity = 1;
+	while (capacity < moduleImports * 2)
+	{
+		if (capacity > uint.MAX / 2) return CAPACITY_EXCEEDED;
+		capacity *= 2;
+	}
+	uint[] seen = new uint[capacity] {} finally delete;
+	if (seen.elements == null) return ALLOCATION_FAILED;
 	for (uint importIndex = 0; importIndex < imports.entryCount(); importIndex++)
 	{
 		nuint offset = importIndex * WIR_IMPORT_RECORD_SIZE;
 		if ((WirImportSource)bytes[offset + 5] != WIR_MODULE)
 			continue;
-		WirPredicateEvaluationStatus condition = evaluateRuntimeImportCondition(
-			infos[importerIndex].image, bytes, offset, selectedFacts);
+		WirPredicateEvaluationStatus condition = evaluateRuntimeLinkImportCondition(&infos[importerIndex], bytes, offset);
 		if (condition == WirPredicateEvaluationStatus.FALSE)
 			continue;
 		if (condition != WirPredicateEvaluationStatus.TRUE)
@@ -1272,49 +1396,46 @@ WirRuntimeLinkStatus collectRuntimeDependencies(
 		fixed char[WIR_RUNTIME_LINK_NAME_CAPACITY] entryName = default;
 		uint moduleNameLength;
 		uint entryNameLength;
-		if (!copyRuntimeImageString(infos[importerIndex].image, (WirStringId)runtimeLinkU32(bytes, offset + 24), moduleName, out moduleNameLength)
-			|| !copyRuntimeImageString(infos[importerIndex].image, (WirStringId)runtimeLinkU32(bytes, offset + 28), entryName, out entryNameLength))
+		if (!copyRuntimeLinkString(&infos[importerIndex], (WirStringId)runtimeLinkU32(bytes, offset + 24), moduleName, out moduleNameLength)
+			|| !copyRuntimeLinkString(&infos[importerIndex], (WirStringId)runtimeLinkU32(bytes, offset + 28), entryName, out entryNameLength))
 			return MISSING_IMPORT;
-		for (uint prior = 0; prior < importIndex; prior++)
+		uint hash = runtimeLinkTextHash(moduleName, moduleNameLength);
+		for (uint character = 0; character < entryNameLength; character++)
+			hash = (hash ^ (byte)entryName[character]) * 16777619;
+		uint slot = hash & (capacity - 1);
+		while (seen[slot] != 0)
 		{
-			nuint priorOffset = prior * WIR_IMPORT_RECORD_SIZE;
-			if ((WirImportSource)bytes[priorOffset + 5] != WIR_MODULE)
-				continue;
-			WirPredicateEvaluationStatus priorCondition = evaluateRuntimeImportCondition(
-				infos[importerIndex].image, bytes, priorOffset, selectedFacts);
-			if (priorCondition == WirPredicateEvaluationStatus.FALSE)
-				continue;
-			if (priorCondition != WirPredicateEvaluationStatus.TRUE)
-				return INVALID_WIR;
+			nuint priorOffset = (nuint)(seen[slot] - 1) * WIR_IMPORT_RECORD_SIZE;
 			fixed char[WIR_RUNTIME_LINK_MODULE_NAME_CAPACITY] priorModule = default;
 			fixed char[WIR_RUNTIME_LINK_NAME_CAPACITY] priorEntry = default;
 			uint priorModuleLength;
 			uint priorEntryLength;
-			if (copyRuntimeImageString(infos[importerIndex].image, (WirStringId)runtimeLinkU32(bytes, priorOffset + 24), priorModule, out priorModuleLength)
-				&& copyRuntimeImageString(infos[importerIndex].image, (WirStringId)runtimeLinkU32(bytes, priorOffset + 28), priorEntry, out priorEntryLength)
+			if (copyRuntimeLinkString(&infos[importerIndex], (WirStringId)runtimeLinkU32(bytes, priorOffset + 24), priorModule, out priorModuleLength)
+				&& copyRuntimeLinkString(&infos[importerIndex], (WirStringId)runtimeLinkU32(bytes, priorOffset + 28), priorEntry, out priorEntryLength)
 				&& runtimeCharsEqual(moduleName, moduleNameLength, priorModule, priorModuleLength)
 				&& runtimeCharsEqual(entryName, entryNameLength, priorEntry, priorEntryLength))
 			{
 				recordRuntimeLinkDetail(detail, importIndex, findRuntimeModule(infos, moduleCount, moduleName, moduleNameLength), moduleName, moduleNameLength, entryName, entryNameLength);
 				return DUPLICATE_IMPORT;
 			}
+			slot = (slot + 1) & (capacity - 1);
 		}
+		seen[slot] = importIndex + 1;
 		int provider = findRuntimeModule(infos, moduleCount, moduleName, moduleNameLength);
-		if (provider >= 0 && !runtimeImportInterfaceMatches(infos[importerIndex].image, bytes, offset, &infos[(uint)provider], detail))
+		if (provider >= 0 && !runtimeImportInterfaceMatches(&infos[importerIndex], bytes, offset, &infos[(uint)provider], detail))
 		{
 			// The interface text of the detail is complete: add the link name that the caller reports beside it.
 			recordRuntimeLinkDetail(detail, importIndex, provider, moduleName, moduleNameLength, entryName, entryNameLength);
 			return INTERFACE_MISMATCH;
 		}
-		if (provider < 0 || countRuntimeExports(infos[(uint)provider].image, entryName, entryNameLength) != 1)
+		WirSymbolKind exportKind;
+		uint exportEntity;
+		if (provider < 0 || !findRuntimeLinkExport(&infos[(uint)provider], entryName, entryNameLength, out exportKind, out exportEntity))
 		{
 			recordRuntimeLinkDetail(detail, importIndex, provider, moduleName, moduleNameLength, entryName, entryNameLength);
 			return MISSING_IMPORT;
 		}
 		WirSymbolKind importKind = (WirSymbolKind)bytes[offset + 4];
-		WirSymbolKind exportKind;
-		uint exportEntity;
-		findRuntimeExportRecord(infos[(uint)provider].image, entryName, entryNameLength, out exportKind, out exportEntity);
 		WirBoundModule* consumerBinding = conventionBindings.length == 0 ? null : &conventionBindings[importerIndex];
 		WirBoundModule* providerBinding = conventionBindings.length == 0 ? null : &conventionBindings[(uint)provider];
 		// A function imports a function and a global a global; the shapes of the two ends must agree.
@@ -1343,7 +1464,7 @@ WirRuntimeLinkStatus collectRuntimeDependencies(
 // fingerprint the embedder gave for the provider; either one missing skips the comparison. On a difference the detail
 // says which interface each side has, by the first 12 characters of the fingerprints.
 bool runtimeImportInterfaceMatches(
-	WirImageView consumer,
+	WirRuntimeLinkModuleInfo* consumer,
 	const byte[] importBytes,
 	nuint offset,
 	const WirRuntimeLinkModuleInfo* provider,
@@ -1352,7 +1473,7 @@ bool runtimeImportInterfaceMatches(
 	fixed char[WIR_RUNTIME_FINGERPRINT_CAPACITY + 1] recorded = default;
 	uint recordedLength = 0;
 	if (provider.fingerprintLength == 0
-		|| !copyRuntimeImageString(consumer, (WirStringId)runtimeLinkU32(importBytes, offset + 20), recorded[..], out recordedLength)
+		|| !copyRuntimeLinkString(consumer, (WirStringId)runtimeLinkU32(importBytes, offset + 20), recorded[..], out recordedLength)
 		|| recordedLength == 0)
 		return true;
 	if (runtimeCharsEqual(recorded[..], recordedLength, provider.fingerprint[..], provider.fingerprintLength))
@@ -1696,6 +1817,12 @@ internal bool runtimeTypeShapesEqual(WirImageView left, WirTypeId leftType, WirI
 bool runtimeTypeKindIsAddress(WirTypeKind kind) =>
 	kind == WirTypeKind.POINTER || kind == WirTypeKind.ARRAY || kind == WirTypeKind.STRUCT || kind == WirTypeKind.UNION;
 
+WirPredicateEvaluationStatus evaluateRuntimeLinkImportCondition(
+	WirRuntimeLinkModuleInfo* info, const byte[] importBytes, nuint offset)
+{
+	return info.conditions.evaluate(WirConditionEntityKind.IMPORT, 0, runtimeLinkU32(importBytes, offset));
+}
+
 WirPredicateEvaluationStatus evaluateRuntimeImportCondition(
 	WirImageView image,
 	const byte[] importBytes,
@@ -1770,24 +1897,6 @@ int findRuntimeModule(
 			return (int)index;
 	}
 	return -1;
-}
-
-uint countRuntimeExports(WirImageView image, const char[] name, uint nameLength)
-{
-	WirSectionView exports;
-	if (!image.findSection(EXPORTS, out exports))
-		return 0;
-	uint count = 0;
-	const byte[] bytes = exports.payload();
-	for (uint index = 0; index < exports.entryCount(); index++)
-	{
-		fixed char[WIR_RUNTIME_LINK_NAME_CAPACITY] exportedName = default;
-		uint exportedLength;
-		if (copyRuntimeImageString(image, (WirStringId)runtimeLinkU32(bytes, index * WIR_EXPORT_RECORD_SIZE + 20), exportedName, out exportedLength)
-			&& runtimeCharsEqual(exportedName, exportedLength, name, nameLength))
-			count++;
-	}
-	return count;
 }
 
 // Finds the export named [name] and reports what it exports: the kind, and the function or global it names.
