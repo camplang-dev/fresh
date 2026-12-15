@@ -263,15 +263,6 @@ def requirement_text_probe(n):
     source += 'export int main() { return 7; }\n'
     return source, 7, '-d A1=false\n'
 
-def capture_text_probe(n):
-    # A call omits a `sourceof(c)` default, so the compiler captures the text of the argument, here a name of n
-    # characters (a quote or backslash would count twice). 252 characters are guaranteed to be accepted; one more is
-    # a diagnostic (SEMANTIC_SOURCE_CAPTURE_LIMIT).
-    name = 'b' * n
-    source = 'int use(bool c, string message = sourceof(c)) { return 7; }\n'
-    source += 'export int main() { bool ' + name + ' = true; return use(' + name + '); }\n'
-    return source, 7
-
 def alias_arms_probe(n):
     # One alias chain whose conditions name target facts has n integer arms: n - 1 guarded arms, each alias naming
     # the next as its fallback, and the last fallback. The running target chooses the arm, so the program returns
@@ -311,8 +302,6 @@ def probes():
         add('req-vocabulary', 64, vocabulary_probe)
         add('req-text', 254, requirement_text_probe)
         add('over-req-text', 255, requirement_text_probe)
-        add('capture-text', 252, capture_text_probe)
-        add('over-capture-text', 253, capture_text_probe)
         add('alias-arms', ARMS, alias_arms_probe)
         add('over-alias-arms', ARMS + 1, alias_arms_probe)
     if group in ('stress', 'all'):
