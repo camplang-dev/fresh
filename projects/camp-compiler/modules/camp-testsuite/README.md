@@ -45,8 +45,8 @@ covers it.
 (no target selection, cause-specific error diagnostics, headers), with a fixed
 allowlist for pre-existing transcripts pending diagnostic migration.
 
-The module links `camp-service` as a native shared project and `camp-build`
-statically for production build-model inspection. Its harness source under
+The module links `camp-service` and `camp-build` statically for compiler
+execution and build-model inspection. Its harness source under
 `src/camp_testsuite_*.camp` is an independent implementation, not a consumer
 of the now-removed `camp-test-support` module: `camp-service`'s and
 `camp-syntax`'s own former asset-based module-local golden fixtures and

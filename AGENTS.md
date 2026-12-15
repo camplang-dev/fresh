@@ -158,8 +158,8 @@ These instructions apply to all work under `beta/`.
   consumer of the service's native shared artifact. Its `:shared` reference is
   confined to that test project; it is excluded from the production module
   graph by structure validation. Production compiler modules keep static links.
-- `camp-testsuite` is an independent test-only module and may reference only
-  `camp-service` as a shared project. It owns `src/camp_testsuite_*.camp`
+- `camp-testsuite` is an independent test-only module that links
+  `camp-service` statically. It owns `src/camp_testsuite_*.camp`
   harness implementation and numbered `goldens/` fixtures; production modules
   do not reference it. `camp-service`'s and `camp-syntax`'s old asset-based
   module-local golden fixtures and runners are both fully retired (BETA-013);

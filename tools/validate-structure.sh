@@ -154,13 +154,6 @@ while IFS=$'\t' read -r module build_path; do
 		reference="${reference#--project-reference }"
 	case "$reference" in
 		*:static) reference="${reference%:static}" ;;
-		../camp-service/camp-service.campbuild:shared)
-			if [ "$module" != "camp-testsuite" ]; then
-				echo "STRUCT107 non-static-project-reference $module" >&2
-				exit 1
-			fi
-			reference="${reference%:shared}"
-			;;
 		*)
 				echo "STRUCT107 non-static-project-reference $module" >&2
 				exit 1
