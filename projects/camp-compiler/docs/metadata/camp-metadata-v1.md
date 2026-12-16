@@ -1,4 +1,4 @@
-# Camp metadata schemas version 1
+# Camp metadata schemas
 
 Camp packages store two independently versioned producer schemas in Waystone's
 language-neutral `METADATA_TABLES` section. `camp.api` describes normalized Camp
@@ -21,6 +21,38 @@ reconstruction contracts. Table IDs `0x1001` through `0x1013` belong to
 `camp.api`; `0x2001` through `0x2003` belong to
 `camp.wir-map`. Row IDs are physical one-based WIR metadata references only and
 must not be persisted as Camp declaration identity.
+
+## Camp API version 3
+
+Version 3.0 records the effective constness of scoped results and explicit
+`constof` relationships. It includes the existing callable lifetime,
+structured alias condition, and owning-create allocator features. Readers
+accept legacy `camp.api` version 2 under its minor-version rules. The
+`camp.wir-map` schema and WIR container keep their versions.
+
+The `qualifier_contract` table (0x1014) has rows in increasing TYPE row order.
+Each row records a TYPE reference, a mode (`MUTABLE` = 0, `CONST` = 1,
+`OR` = 2), and a zero-based start and count in `qualifier_anchor` (0x1015).
+An anchor row refers to its qualifier row and contains an ordinary one-based
+parameter position or the all-ones receiver token. OR rows have nonempty,
+strictly increasing anchor lists. The other modes have no anchors. An
+unqualified type level is writable. The contract table carries dependent
+constness, so a version 3 qualified TYPE row writes zero in `element_count`.
+
+The `qualifier_source` table (0x1016) keeps the declaration, affected TYPE,
+source span, written spelling, and inference flag for a particular use. Source
+spans distinguish occurrences that share the same canonical TYPE. These
+records do not participate in type equality or interface fingerprints. The
+metadata for a body-local postponed callable keeps its ordinary callable
+shape. Its saved-input clauses are checked when binding the body.
+
+Camp source projections write the explicit dependent qualifier at the
+affected type level. The active binder provides the parameter names for the
+positional anchors. Legacy unqualified scoped API types keep their original
+writable contract. The interface fingerprint includes the Camp schema
+revision and the resolved source projection.
+
+## Earlier versions
 
 Version 1.2 adds `CALLABLE_IN_PARAMETER` (3) and `CALLABLE_OUT_PARAMETER` (4)
 to `type_component.role`, retaining ordinary callable parameters at 2. These
