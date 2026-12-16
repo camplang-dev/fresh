@@ -50,6 +50,9 @@ public struct WirAotTreeBuildRequest
 	ToolchainDiscovery* discovery;
 	/// Dynamic loader search directories for the final executable or shared library.
 	const TargetAotText[] runtimeSearchDirectories;
+	/// A digest for the caller-owned compiler and inputs outside the C tree, when the work directory is locked.
+	/// With a digest, each compiler command can reuse its object after checking the tree's shared files and its own C.
+	TargetAotText objectContext;
 }
 
 /// Builds the executable or library of the portable C tree in [request], and reports how that went.
@@ -143,7 +146,7 @@ bool readWirAotTreeFile(TargetAotText directory, const char[] name, char[] text,
 }
 
 // The path of the next manifest line after [position], which holds a digest, a length and the path.
-bool nextWirAotTreePath(const char[] manifest, uint* position, out scoped(manifest) const char[] path)
+bool nextWirAotTreePath(const char[] manifest, uint* position, out scoped(manifest) const char[] path, uint* rowStart = null)
 {
 	path = default;
 	while (*position < manifest.length)
@@ -167,6 +170,7 @@ bool nextWirAotTreePath(const char[] manifest, uint* position, out scoped(manife
 		if (cursor >= last || last - start < 66)
 			continue;
 		path = manifest[cursor..last];
+		if (rowStart != null) *rowStart = (uint)start;
 		return true;
 	}
 	return false;
@@ -199,6 +203,52 @@ bool collectWirAotTreeSources(const WirAotTreeBuildRequest* request, const char[
 	return sources.count != 0;
 }
 
+_wstncall TargetAotStatus appendWirAotTreeFileHash(void* context, const byte* bytes, uint length)
+{
+	appendWirContentHash((WirContentHashState*)context, { .elements = bytes, .length = length },
+		(ulong)WIR_CONTENT_HASH_OFFSET + WIR_CONTENT_HASH_SIZE);
+	return OK;
+}
+
+// A generated source includes files in the tree. Treat every non-C input as shared, except the
+// delivery notes and makefile, which the native toolchain does not compile or include.
+bool wirAotTreeObjectContext(TargetAotText caller, TargetAotText tree, const char[] manifest, char[] digest)
+{
+	if (caller.length != TOOLCHAIN_DIGEST_LENGTH)
+		return false;
+	WirContentHashState hash = default;
+	initializeWirContentHash(&hash);
+	ulong plain = (ulong)WIR_CONTENT_HASH_OFFSET + WIR_CONTENT_HASH_SIZE;
+	appendWirContentHash(&hash, { .elements = (const byte*)caller.bytes, .length = caller.length }, plain);
+	uint position = 0;
+	uint start = 0;
+	const char[] path = default;
+	while (nextWirAotTreePath(manifest, &position, out path, &start))
+	{
+		if (path.compareTo("Makefile") == 0 || path.compareTo("README.md") == 0
+			|| path.length >= 2 && path[path.length - 2..].compareTo(".c") == 0)
+			continue;
+		// A retained tree can outlive external edits. Hash its on-disk bytes as well as the manifest row.
+		nuint end = position < manifest.length ? position : manifest.length;
+		const char[] row = manifest[start..end];
+		appendWirContentHash(&hash, { .elements = (const byte*)row.elements, .length = row.length }, plain);
+		fixed char[TOOLCHAIN_PATH_CAPACITY] full;
+		uint length;
+		if (!joinWirAotNativePath(full[..], tree, path, out length))
+			return false;
+		WirContentHashState file = default;
+		initializeWirContentHash(&file);
+		ToolchainChunkWriter writer = { &file, (ToolchainWriteChunk)appendWirAotTreeFileHash, default };
+		if (streamToolchainFile({ &full[0], length }, &writer) != OK)
+			return false;
+		fixed byte[WIR_CONTENT_HASH_SIZE] fileDigest;
+		finishWirContentHash(&file, fileDigest[..]);
+		appendWirContentHash(&hash, fileDigest[..], plain);
+	}
+	finishWirAotHexDigest(&hash, digest);
+	return true;
+}
+
 struct WirAotTreeLinkValidation
 {
 	const WirAotTreeBuildRequest* request;
@@ -222,7 +272,8 @@ _wstncall bool validateWirAotTreeLink(void* context)
 // Plans and runs one build of [toolchain], and keeps the failure when it does not succeed.
 TargetAotStatus runWirAotTreeToolchain(WirAotNativePublication* publication, const WirAotTreeBuildRequest* request,
 	ToolchainTargetSet* targets, ToolchainDiscovery* discovery, ToolchainRequest* toolchain,
-	TargetAotControl control, ToolchainObserveCommand observer, void* observerContext, within Allocator* allocator)
+	TargetAotControl control, ToolchainObserveCommand observer, void* observerContext, TargetAotText objectContext,
+	within Allocator* allocator)
 {
 	toolchain.privateStaticDependencies = request.privateStaticDependencies;
 	for (uint index = 1; index < request.images.length; index++)
@@ -261,7 +312,7 @@ TargetAotStatus runWirAotTreeToolchain(WirAotNativePublication* publication, con
 	WirAotTreeLinkValidation validation = { .request = request, .archives = archives };
 	ToolchainExecutionResult executed = executeObservedToolchainPlan(commandPlan, toolchain.workDirectory,
 		discovery, (ToolchainValidateLink)validateWirAotTreeLink, &validation,
-		observer, observerContext, request.reuseCompilation, request.compileJobs);
+		observer, observerContext, request.reuseCompilation, request.compileJobs, objectContext);
 	if (executed.status == ToolchainExecutionStatus.INPUT_REFUSED)
 	{
 		if (archives != null && archives.outcome() != OK)
@@ -420,6 +471,10 @@ TargetAotStatus runWirAotTreeBuild(WirAotNativePublication* publication, const W
 		return publication.keepToolFailure(describeToolchainExecutionFailure({ WORK_DIRECTORY_FAILED }, request.tree));
 	const char[] manifestText = manifest[..manifestLength];
 	const char[] makeText = makefile[..makefileLength];
+	fixed char[TOOLCHAIN_DIGEST_LENGTH] objectDigest = default;
+	TargetAotText objectContext = default;
+	if (!request.reuseCompilation && wirAotTreeObjectContext(request.objectContext, request.tree, manifestText, objectDigest[..]))
+		objectContext = { &objectDigest[0], TOOLCHAIN_DIGEST_LENGTH };
 	WirAotNativeSources sources = { sourceText, sourcePaths };
 	// A modified Makefile must not consume the slots reserved for native inputs. Check before compiling providers.
 	const char[] remaining = makeText;
@@ -482,7 +537,8 @@ TargetAotStatus runWirAotTreeBuild(WirAotNativePublication* publication, const W
 			.sourceCount = sources.count,
 			.tools = discovery.tools(),
 		};
-		status = runWirAotTreeToolchain(publication, request, targets, discovery, &toolchain, control, observer, observerContext);
+		status = runWirAotTreeToolchain(publication, request, targets, discovery, &toolchain, control, observer, observerContext,
+			objectContext);
 		if (status != OK)
 			return status;
 		if (libraryTextUsed + libraryLength + 1 > libraryText.length)
@@ -519,5 +575,6 @@ TargetAotStatus runWirAotTreeBuild(WirAotNativePublication* publication, const W
 		.importCount = imports.importCount,
 		.tools = discovery.tools(),
 	};
-	return runWirAotTreeToolchain(publication, request, targets, discovery, &toolchain, control, observer, observerContext);
+	return runWirAotTreeToolchain(publication, request, targets, discovery, &toolchain, control, observer, observerContext,
+		objectContext);
 }
