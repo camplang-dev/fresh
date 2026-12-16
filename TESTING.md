@@ -341,6 +341,8 @@ int main() => tw/*^symbol^definition^documentation^references*/ice(4);
 - **Before a commit,** run the module tests and golden groups the change
   touches, plus `tools/compare-outputs.sh` against the newest record. These
   checks show nothing obvious is broken; they are not exhaustive.
+- **While the bootstrap still builds Fresh,** run a Fresh self-build for
+  every change that adds or changes a language rule.
 - **Full suites run only at a gate, or when steering asks.** After a fix
   found by a full run, rerun only the affected groups, not the whole suite
   again, and only on hosts that already had a full run.
