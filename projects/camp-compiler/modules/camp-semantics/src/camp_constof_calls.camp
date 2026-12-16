@@ -1,0 +1,216 @@
+namespace Camp;
+
+/// Null/default supply a writable fact only when they have no static type of their own.
+bool semanticConstofUntypedZero(SyntaxTree* tree, SyntaxNodeDescriptor expression)
+{
+	expression = expressionStripParentheses(tree, expression);
+	while (expression.kind == SyntaxNodeKind.CAST_EXPRESSION)
+	{
+		SyntaxNodeDescriptor lifetime = bodyDirectNode(tree, expression, SyntaxNodeKind.TYPE_DECLARATOR, 0);
+		if (lifetime.id == (SyntaxId)0 || semanticLifetimeKeyword(tree, lifetime) == SemanticLifetimeKind.NONE) return false;
+		expression = expressionStripParentheses(tree, expressionLastChildExpression(tree, expression));
+	}
+	if (expression.kind == SyntaxNodeKind.DEFAULT_EXPRESSION) return true;
+	if (expression.kind != SyntaxNodeKind.LITERAL_EXPRESSION) return false;
+	fixed char[16] word = default;
+	uint length = bodyFirstToken(tree, expression, word);
+	return bodyTextEquals(word[..length], "null") || bodyTextEquals(word[..length], "default");
+}
+
+/// Records a pre-conversion caller view, including a receiver's positional and hidden aliases.
+internal void semanticConstofRecordExpressionFact(SemanticTypeSystem* types, SemanticConstofFacts* facts,
+	uint ordinal, SemanticTypeId declared, SemanticTypeId actual, SyntaxTree* tree, SyntaxNodeDescriptor expression)
+{
+	if (actual.isNone() && semanticConstofUntypedZero(tree, expression)) facts.set(ordinal, false);
+	else semanticConstofRecordFact(types, facts, ordinal, declared, actual);
+}
+
+internal void semanticConstofRecordCallArgument(SemanticTypeSystem* types, SemanticConstofFacts* facts,
+	SemanticSignatureDescriptor* callee, SemanticParameterDescriptor parameter, uint ordinal,
+	SemanticTypeId actual, SyntaxTree* tree, SyntaxNodeDescriptor expression)
+{
+	semanticConstofRecordExpressionFact(types, facts, ordinal, parameter.getType(), actual, tree, expression);
+	if (parameter.getKind() != SemanticParameterKind.THIS) return;
+	if (actual.isNone() && semanticConstofUntypedZero(tree, expression)) facts.set(SEMANTIC_CONSTOF_THIS_ANCHOR, false);
+	else semanticConstofRecordReceiverFact(types, facts, callee, parameter, ordinal, actual);
+}
+
+/// Reads a default in its declaring document before the parameter's ordinary conversion.
+internal void semanticConstofRecordDefaultFact(SemanticTypeSystem* types, SemanticSignatureSet* signatures,
+	SymbolIndex* symbols, SemanticConstantSet* constants, SyntaxTree* callerTree,
+	SemanticSignatureDescriptor* caller, SemanticSignatureDescriptor* callee,
+	SemanticParameterDescriptor parameter, uint ordinal, SemanticConstofFacts* facts)
+{
+	if (!parameter.hasDefault()) return;
+	const char[] text = parameter.getDefaultValue();
+	if (text.compareTo("null") == 0 || text.compareTo("default") == 0)
+	{
+		facts.set(ordinal, false);
+		if (parameter.getKind() == SemanticParameterKind.THIS) facts.set(SEMANTIC_CONSTOF_THIS_ANCHOR, false);
+		return;
+	}
+	if (parameter.getSourceCapture() != SemanticSourceCaptureKind.NONE
+		&& parameter.getSourceCapture() != SemanticSourceCaptureKind.CALLER_SOURCE_LINE)
+	{
+		semanticConstofRecordFact(types, facts, ordinal, parameter.getType(), types.getPrimitive(SemanticPrimitiveKind.STRING));
+		return;
+	}
+	SyntaxTree* tree = semanticSourceTree(types.sourceInputs(), callee.document);
+	if (tree == null && caller != null && caller.document == callee.document) tree = callerTree;
+	if (tree == null || parameter.defaultSpan.length == 0) return;
+	uint first = 0;
+	uint end = 0;
+	tree.nodeIndexWindow(parameter.defaultSpan, out first, out end);
+	for (uint index = first; index < end; index++)
+	{
+		SyntaxNodeDescriptor node = default;
+		if (!tree.getNode(index, out node) || !bodyIsExpressionKind(node.kind)
+			|| node.span.start != parameter.defaultSpan.start || node.span.length != parameter.defaultSpan.length) continue;
+		SemanticTypeId actual = describeSemanticExpression(types, signatures, symbols, tree, node,
+			default, callee, constants).type;
+		semanticConstofRecordCallArgument(types, facts, callee, parameter, ordinal, actual, tree, node);
+		return;
+	}
+}
+
+/// Uses source binding for both written inputs and omitted defaults, without redescribing arguments.
+internal SemanticConstofFacts semanticConstofCallFacts(SemanticTypeSystem* types,
+	SemanticSignatureSet* signatures, SymbolIndex* symbols, SyntaxTree* tree,
+	SyntaxNodeDescriptor list, SemanticSignatureDescriptor* body, SemanticConstantSet* constants,
+	SemanticSignatureDescriptor* callee, SemanticTypeId[] sourceTypes, SemanticTypeId receiver,
+	out bool resourceFailed)
+{
+	SemanticConstofFacts facts = default;
+	resourceFailed = false;
+	SyntaxNodeDescriptor[] arguments = stackalloc SyntaxNodeDescriptor[semanticArgumentStorageCount(tree, list)];
+	SemanticArgumentMask skip = callee.completesThroughCallback() ? semanticAsyncCatchMask(tree, list) : default;
+	uint count = semanticCollectArguments(tree, list, skip, arguments[..]);
+	// An empty argument list has no syntax node whose parents distinguish a bound receiver call.
+	bool includeThis = receiver.isNone() && semanticSourceArgumentsIncludeThis(tree, list, callee);
+	SemanticArgumentNames names = semanticSignatureArgumentNames(signatures, callee.id, includeThis);
+	names.includeCompilerSlots = true;
+	SemanticArgumentBinding binding = default;
+	finally { binding.release(); }
+	semanticBindArguments(tree, arguments[..], count, &names, SEMANTIC_ARGUMENT_BINDING_CAPACITY, &binding);
+	if (binding.resourceFailed) { resourceFailed = true; return facts; }
+	if (binding.failed) return facts;
+	if (!receiver.isNone() && callee.getKind() == SemanticCallableKind.METHOD
+		&& ((uint)callee.getFlags() & (uint)SemanticCallableFlags.STATIC) == 0
+		&& expressionImplicitConstThis(signatures, callee)
+		&& types.typeKind(callee.getResultType()) != SemanticTypeKind.VOID)
+		semanticConstofRecordReceiverFact(types, &facts, callee, default, SEMANTIC_CONSTOF_THIS_ANCHOR, receiver);
+	uint slot = 0;
+	for (uint ordinal = 0; ordinal < callee.parameterCount; ordinal++)
+	{
+		SemanticParameterDescriptor parameter = signatures.getParameter(callee.id, ordinal);
+		if (parameter.kind == SemanticParameterKind.THIS && !includeThis)
+		{
+			if (!receiver.isNone())
+				semanticConstofRecordReceiverFact(types, &facts, callee, parameter, ordinal + 1, receiver);
+			continue;
+		}
+		uint written = binding.getWritten(slot++);
+		if ((parameter.kind != SemanticParameterKind.VALUE && parameter.kind != SemanticParameterKind.THIS)
+			|| ((uint)parameter.flags & ((uint)SemanticParameterFlags.OUT | (uint)SemanticParameterFlags.THROWN)) != 0)
+			continue;
+		if (written == uint.MAX)
+			semanticConstofRecordDefaultFact(types, signatures, symbols, constants, tree, body, callee,
+				parameter, ordinal + 1, &facts);
+		else
+		{
+			uint source = semanticConstofSourceIndex(skip, written);
+			if (source < sourceTypes.length)
+				semanticConstofRecordCallArgument(types, &facts, callee, parameter, ordinal + 1, sourceTypes[source],
+					tree, bodyFirstExpressionDescendant(tree, arguments[written]));
+		}
+	}
+	return facts;
+}
+
+/// Defaults of a callable newtype retain the expression written in that newtype's document.
+internal void semanticConstofCallableDefaultFact(SemanticTypeSystem* types,
+	SemanticSignatureSet* signatures, SymbolIndex* symbols, SemanticConstantSet* constants,
+	SyntaxTree* tree, SemanticSignatureDescriptor* body, SemanticArgumentNames* names,
+	SemanticTypeId declared, uint ordinal, SemanticTypeId type, SemanticConstofFacts* facts)
+{
+	SemanticTypeId nominal = semanticUnqualifiedType(types, declared);
+	if (names.tree == null || types.typeKind(nominal) != SemanticTypeKind.NEWTYPE) return;
+	SyntaxNodeDescriptor node = semanticNewtypeParameter(names.tree, names.written, ordinal);
+	DocumentId document = body.document;
+	SymbolIndexInput[] inputs = types.sourceInputs();
+	for (uint input = 0; input < inputs.length; input++)
+		if (inputs[input].tree == names.tree) { document = inputs[input].document; break; }
+	SemanticParameterDescriptor parameter = default;
+	if (!semanticNewtypeParameterDefault(signatures, types, names.tree, node, document, type, out parameter)) return;
+	SemanticSignatureDescriptor declaration = default;
+	declaration.document = document;
+	declaration.symbol = types.getType(nominal).symbol;
+	declaration.owner = declaration.symbol;
+	semanticConstofRecordDefaultFact(types, signatures, symbols, constants, tree, body, &declaration,
+		parameter, ordinal + 1, facts);
+}
+
+/// Substitutes a callable value from the same source-slot map used by its input validator.
+internal SemanticConstofFacts semanticConstofCallableFacts(SemanticTypeSystem* types,
+	SemanticSignatureSet* signatures, SymbolIndex* symbols, SyntaxTree* tree,
+	SyntaxNodeDescriptor primary, SyntaxNodeDescriptor list, SemanticLocalRecord[] locals,
+	SemanticSignatureDescriptor* body, SemanticConstantSet* constants, SemanticTypeId declared,
+	SemanticTypeDescriptor callable, SymbolId sourceSymbol, SemanticTypeId[] sourceTypes,
+	out bool resourceFailed, bool raw = false)
+{
+	resourceFailed = false;
+	SemanticConstofFacts facts = default;
+	SymbolIndexInput[] inputs = types.sourceInputs();
+	if (callable.kind != SemanticTypeKind.FUNCTION)
+		facts.set(SEMANTIC_CONSTOF_THIS_ANCHOR, !semanticCallableReceiverKnownMutable(types,
+			signatures, symbols, tree, primary, locals, body, constants));
+	fixed SymbolIndexInput[1] fallback = default;
+	if (inputs.length == 0)
+	{
+		fallback[0].document = body.document;
+		fallback[0].tree = tree;
+		inputs = fallback[..];
+	}
+	SemanticArgumentNames names = raw ? semanticCallableArgumentNames(types, &callable)
+		: semanticCallableSourceArgumentNames(types, signatures, symbols,
+			inputs, tree, locals, body, constants, primary, declared, &callable, sourceSymbol);
+	names.includeCompilerSlots = true;
+	SyntaxNodeDescriptor[] arguments = stackalloc SyntaxNodeDescriptor[semanticArgumentStorageCount(tree, list)];
+	SemanticArgumentMask skip = callable.kind == SemanticTypeKind.ASYNC && callable.getThrownOrdinal() == uint.MAX
+		? semanticAsyncCatchMask(tree, list) : default;
+	uint count = semanticCollectArguments(tree, list, skip, arguments[..]);
+	SemanticArgumentBinding binding = default;
+	finally { binding.release(); }
+	semanticBindArguments(tree, arguments[..], count, &names, SEMANTIC_ARGUMENT_BINDING_CAPACITY, &binding);
+	if (binding.resourceFailed) { resourceFailed = true; return facts; }
+	if (binding.failed) return facts;
+	for (uint ordinal = 0; ordinal < callable.componentCount; ordinal++)
+	{
+		if (callable.isOutParameter(ordinal) || callable.isThrownParameter(ordinal)
+			|| callable.isWithinParameter(ordinal) || semanticCallableSlotIsCapability(types, &callable, ordinal)) continue;
+		SemanticTypeId type = types.getComponent(callable.componentStart + ordinal);
+		uint written = binding.getWritten(ordinal);
+		if (written == uint.MAX)
+		{
+			if (!raw) semanticConstofCallableDefaultFact(types, signatures, symbols, constants, tree, body,
+				&names, declared, ordinal, type, &facts);
+			continue;
+		}
+		SyntaxNodeDescriptor expression = bodyFirstExpressionDescendant(tree, arguments[written]);
+		uint source = semanticConstofSourceIndex(skip, written);
+		if (source >= sourceTypes.length) continue;
+		SemanticTypeId actual = sourceTypes[source];
+		semanticConstofRecordExpressionFact(types, &facts, ordinal + 1, type, actual, tree, expression);
+	}
+	return facts;
+}
+
+// Source views use original written positions, including catch targets omitted from physical binding.
+uint semanticConstofSourceIndex(SemanticArgumentMask skip, uint written)
+{
+	if ((skip.words[0] | skip.words[1] | skip.words[2] | skip.words[3]) == 0) return written;
+	uint source = written;
+	for (uint position = 0; position <= source; position++)
+		if (skip.contains(position)) source++;
+	return source;
+}

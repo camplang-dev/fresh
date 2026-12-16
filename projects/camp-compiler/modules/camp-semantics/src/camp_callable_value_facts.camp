@@ -1,0 +1,253 @@
+namespace Camp;
+
+// These bits accompany a local's lifetime value fact without adding a word to every local.
+// The storage bits belong to the local, and must not be inherited from a copied value.
+internal inline uint SEMANTIC_CALLABLE_RECEIVER_MUTABLE = 2048;
+inline uint SEMANTIC_CALLABLE_STORAGE_UNKNOWN = 4096;
+inline uint SEMANTIC_CALLABLE_STORAGE_CHECKED = 8192;
+internal inline uint SEMANTIC_CALLABLE_STORAGE_MASK = 12288;
+internal inline uint SEMANTIC_CALLABLE_FACT_MASK = 14336;
+
+internal bool callableValueHasContext(SemanticTypeSystem* types, SemanticTypeId type)
+{
+	SemanticTypeKind kind = types.typeKind(semanticCallableCarrier(types, semanticUnqualifiedType(types, type)));
+	return kind == SemanticTypeKind.DELEGATE || kind == SemanticTypeKind.ONCE || kind == SemanticTypeKind.ASYNC;
+}
+
+bool callableLocalReceiverMutable(SemanticTypeSystem* types, SyntaxTree* tree,
+	SyntaxNodeDescriptor expression, SemanticLocalRecord[] locals)
+{
+	fixed char[SEMANTIC_SIGNATURE_TEXT_CAPACITY] name = default;
+	uint length = bodyLastIdentifier(tree, expression, name);
+	nuint found = expressionFindLocal(locals, name[..length], expression.span.start);
+	return found < locals.length && locals[found].parameterOrdinal == 0 && !locals[found].lambdaParameter
+		&& callableValueHasContext(types, locals[found].type)
+		&& (locals[found].lifetimeFact.origin & SEMANTIC_CALLABLE_RECEIVER_MUTABLE) != 0
+		&& (locals[found].lifetimeFact.origin & SEMANTIC_CALLABLE_STORAGE_UNKNOWN) == 0;
+}
+
+// Kept outside the iterative walk so its full expression descriptor does not enlarge every step.
+bool callableBoundReceiverMutable(SemanticTypeSystem* types, SemanticSignatureSet* signatures,
+	SymbolIndex* symbols, SyntaxTree* tree, SyntaxNodeDescriptor expression, SemanticLocalRecord[] locals,
+	SemanticSignatureDescriptor* body, SemanticConstantSet* constants)
+{
+	SemanticBoundExpressionDescriptor bound = describeSemanticExpression(types, signatures, symbols,
+		tree, expression, locals, body, constants);
+	return (semanticNodeIsPostpone(tree, expression)
+		|| bound.category == SemanticValueCategory.CALLABLE && !bound.getSelectedSignature().isNone())
+		&& callableValueHasContext(types, bound.type) && bound.boundReceiverMutable;
+}
+
+/// Reads a receiver fact from the value, not from its structural callable type. Unknown
+/// storage and call results do not prove mutable access; a conditional joins both arms.
+internal bool semanticCallableReceiverKnownMutable(SemanticTypeSystem* types,
+	SemanticSignatureSet* signatures, SymbolIndex* symbols, SyntaxTree* tree,
+	SyntaxNodeDescriptor expression, SemanticLocalRecord[] locals,
+	SemanticSignatureDescriptor* body, SemanticConstantSet* constants,
+	const SemanticBoundExpressionDescriptor* described = null)
+{
+	Table<SyntaxNodeDescriptor> pending = default;
+	finally { within (types.ownerAllocator) pending.release(); }
+	while (true)
+	{
+		expression = expressionStripParentheses(tree, expression);
+		if (expression.kind == SyntaxNodeKind.CAST_EXPRESSION)
+		{
+			expression = expressionLastChildExpression(tree, expression);
+			continue;
+		}
+		if (expression.kind == SyntaxNodeKind.ASSIGNMENT_EXPRESSION)
+		{
+			expression = bodyNthDirectExpression(tree, expression, 1);
+			continue;
+		}
+		if (expression.kind == SyntaxNodeKind.CONDITIONAL_EXPRESSION)
+		{
+			bool appended = false;
+			within (types.ownerAllocator) appended = pending.append(expressionNthChildExpression(tree, expression, 2));
+			if (!appended) return false;
+			expression = expressionNthChildExpression(tree, expression, 1);
+			continue;
+		}
+		bool postponed = expression.kind == SyntaxNodeKind.UNARY_EXPRESSION && semanticNodeIsPostpone(tree, expression);
+		bool formation = postponed || expression.kind == SyntaxNodeKind.POSTFIX_EXPRESSION
+			&& bodyLastDirectNode(tree, expression).kind == SyntaxNodeKind.MEMBER_POSTFIX;
+		bool mutable = expression.kind == SyntaxNodeKind.QUALIFIED_NAME_EXPRESSION
+			? callableLocalReceiverMutable(types, tree, expression, locals)
+			: formation
+				&& (described != null && described.syntax == expression.id
+					? (postponed || described.category == SemanticValueCategory.CALLABLE && !described.getSelectedSignature().isNone())
+						&& callableValueHasContext(types, described.type) && described.boundReceiverMutable
+					: callableBoundReceiverMutable(types, signatures, symbols, tree, expression, locals, body, constants));
+		if (!mutable) return false;
+		if (pending.count == 0) return true;
+		expression = *pending.at(pending.count - 1);
+		pending.count--;
+	}
+	return false;
+}
+
+// Address/out exposure, closure captures and loop-carried writes make storage reads opaque. Use the
+// existing name index; the scan visits occurrences of this local's name, not the whole body.
+bool callableLocalStorageUnknown(SemanticBodyBindState* state, SemanticLocalRecord* local)
+{
+	if (state.tree.nodeContainsWord(state.body.id, SyntaxWord.GOTO)) return true;
+	LexedDocument* lexical = state.tree.getLexedDocument();
+	uint end = bodyTokenIndexAtOrAfter(lexical, local.scopeEnd);
+	for (uint index = bodyNameFirst(state, local.name(), bodyTokenIndexAtOrAfter(lexical, local.declarationSpan.start));
+		index < end; index = bodyNameAfter(state, index))
+	{
+		SyntaxToken token = default;
+		if (!lexical.getToken(index, out token)) break;
+		bool written = false;
+		SyntaxNodeDescriptor inner = bodyInnermostNodeAt(state.tree, token.span);
+		for (SyntaxNodeDescriptor node = inner; node.id != (SyntaxId)0 && node.id != state.body.id;
+			node = state.tree.getParent(node.id))
+		{
+			if (node.kind == SyntaxNodeKind.UNARY_EXPRESSION
+				&& expressionHasUnaryPrefix(state.tree, node, SyntaxOperator.BITWISE_AND))
+			{
+				SyntaxNodeDescriptor value = expressionStripParentheses(state.tree, expressionLastChildExpression(state.tree, node));
+				if (value.kind == SyntaxNodeKind.QUALIFIED_NAME_EXPRESSION && value.span.start == token.span.start) return true;
+			}
+			if (node.kind == SyntaxNodeKind.ARGUMENT && state.tree.nodeContainsWord(node.id, SyntaxWord.OUT))
+			{
+				SyntaxNodeDescriptor value = expressionStripParentheses(state.tree, bodyFirstExpressionDescendant(state.tree, node));
+				if (value.kind == SyntaxNodeKind.QUALIFIED_NAME_EXPRESSION && value.span.start == token.span.start) return true;
+			}
+			// The body replay orders statements, not side effects inside one expression.
+			if (written && bodyIsExpressionKind(node.kind)) return true;
+			if (node.kind == SyntaxNodeKind.ASSIGNMENT_EXPRESSION)
+			{
+				SyntaxNodeDescriptor value = expressionStripParentheses(state.tree, bodyFirstDirectNode(state.tree, node));
+				written = written || value.kind == SyntaxNodeKind.QUALIFIED_NAME_EXPRESSION && value.span.start == token.span.start;
+			}
+			if (node.kind == SyntaxNodeKind.LAMBDA_EXPRESSION
+				&& !bodySpanContains(node.span, local.declarationSpan)) return true;
+			if (written && node.kind == SyntaxNodeKind.KEYWORD_STATEMENT
+				&& (bodyKeywordEquals(state.tree, node, "for") || bodyKeywordEquals(state.tree, node, "while")
+					|| bodyKeywordEquals(state.tree, node, "do") || bodyKeywordEquals(state.tree, node, "foreach")))
+			{
+				SyntaxNodeDescriptor iteration = bodyDirectNode(state.tree, node, SyntaxNodeKind.BLOCK_STATEMENT, 0);
+				if (iteration.id == (SyntaxId)0) iteration = bodyLastDirectNode(state.tree, node);
+				if (!bodySpanContains(iteration.span, local.declarationSpan)) return true;
+			}
+		}
+	}
+	return false;
+}
+
+void callableCheckLocalStorage(SemanticBodyBindState* state, uint index)
+{
+	SemanticLocalRecord* local = state.locals.at(index);
+	if ((local.lifetimeFact.origin & SEMANTIC_CALLABLE_STORAGE_CHECKED) != 0) return;
+	local.lifetimeFact.origin |= SEMANTIC_CALLABLE_STORAGE_CHECKED;
+	if (callableLocalStorageUnknown(state, local)) local.lifetimeFact.origin |= SEMANTIC_CALLABLE_STORAGE_UNKNOWN;
+}
+
+/// Stores just the receiver fact, leaving the local's lifetime and storage flags intact.
+internal void bodySetCallableReceiverFact(SemanticBodyBindState* state, uint index, bool mutable)
+{
+	callableCheckLocalStorage(state, index);
+	SemanticLocalRecord* local = state.locals.at(index);
+	mutable = mutable && (local.lifetimeFact.origin & SEMANTIC_CALLABLE_STORAGE_UNKNOWN) == 0;
+	uint before = local.lifetimeFact.origin;
+	local.lifetimeFact.origin = before & ~SEMANTIC_CALLABLE_RECEIVER_MUTABLE;
+	if (mutable) local.lifetimeFact.origin |= SEMANTIC_CALLABLE_RECEIVER_MUTABLE;
+	if (before != local.lifetimeFact.origin) bodyLocalsChanged(state);
+}
+
+/// Records a declaration's value during local collection and again during lifetime replay.
+internal void bodyRecordCallableDeclarationFact(SemanticBodyBindState* state, SyntaxNodeDescriptor declaration)
+{
+	if (!state.hasCallableReceiverFacts) return;
+	SyntaxNodeDescriptor target = bodyDirectNode(state.tree, declaration, SyntaxNodeKind.DECLARATION_TARGET, 0);
+	fixed char[SEMANTIC_SIGNATURE_TEXT_CAPACITY] name = default;
+	uint length = bodyLastIdentifier(state.tree, target, name);
+	nuint found = expressionFindLocal(state.locals.range(0, state.locals.count), name[..length], declaration.span.start + declaration.span.length);
+	if (found >= state.locals.count || !callableValueHasContext(state.types, state.locals.at((uint)found).type)) return;
+	SyntaxNodeDescriptor assignment = bodyDirectNode(state.tree, declaration, SyntaxNodeKind.ASSIGNMENT, 0);
+	SyntaxNodeDescriptor value = bodyFirstExpressionDescendant(state.tree, assignment);
+	bodySetCallableReceiverFact(state, (uint)found, semanticCallableReceiverKnownMutable(state.types,
+		state.signatures, state.symbols, state.tree, value, state.locals.range(0, state.locals.count), state.signature, state.constants));
+}
+
+/// Computes a rebinding's fact before the lifetime store replaces its prior value.
+internal bool bodyCallableAssignmentFact(SemanticBodyBindState* state, SyntaxNodeDescriptor assignment,
+	out uint local, out bool mutable)
+{
+	local = uint.MAX;
+	mutable = false;
+	if (!state.hasCallableReceiverFacts || bodyAssignmentIsCompound(state, assignment)) return false;
+	SyntaxNodeDescriptor left = expressionStripParentheses(state.tree, bodyFirstDirectNode(state.tree, assignment));
+	if (left.kind != SyntaxNodeKind.QUALIFIED_NAME_EXPRESSION) return false;
+	fixed char[SEMANTIC_SIGNATURE_TEXT_CAPACITY] name = default;
+	uint length = bodyLastIdentifier(state.tree, left, name);
+	nuint found = expressionFindLocal(state.locals.range(0, state.locals.count), name[..length], left.span.start);
+	if (found >= state.locals.count || state.locals.at((uint)found).parameterOrdinal != 0
+		|| state.locals.at((uint)found).lambdaParameter
+		|| !callableValueHasContext(state.types, state.locals.at((uint)found).type)) return false;
+	local = (uint)found;
+	mutable = semanticCallableReceiverKnownMutable(state.types, state.signatures, state.symbols, state.tree,
+		bodyNthDirectExpression(state.tree, assignment, 1), state.locals.range(0, state.locals.count), state.signature, state.constants);
+	for (SyntaxNodeDescriptor node = state.tree.getParent(assignment.id); node.id != (SyntaxId)0 && node.id != state.body.id;
+		node = state.tree.getParent(node.id))
+		if (node.kind == SyntaxNodeKind.KEYWORD_STATEMENT || node.kind == SyntaxNodeKind.CONDITIONAL_EXPRESSION
+			|| node.kind == SyntaxNodeKind.BINARY_EXPRESSION)
+			mutable = mutable && (state.locals.at(local).lifetimeFact.origin & SEMANTIC_CALLABLE_RECEIVER_MUTABLE) != 0;
+	return true;
+}
+
+internal void bodyRecordCallableAssignmentFact(SemanticBodyBindState* state, SyntaxNodeDescriptor assignment)
+{
+	uint local = 0;
+	bool mutable = false;
+	if (bodyCallableAssignmentFact(state, assignment, out local, out mutable)) bodySetCallableReceiverFact(state, local, mutable);
+}
+
+/// Finds a receiver-dependent slot without searching inside a nested callable's own scope.
+bool semanticTypeHasReceiverConstof(SemanticTypeSystem* types, SemanticTypeId type)
+{
+	return semanticTypeHasConstofAnchor(types, type, SEMANTIC_CONSTOF_THIS_ANCHOR);
+}
+
+internal bool semanticCallableHasReceiverConstof(SemanticTypeSystem* types, SemanticTypeId type)
+{
+	SemanticTypeDescriptor callable = types.getType(semanticCallableCarrier(types, semanticUnqualifiedType(types, type)));
+	if (!semanticCallableTypeKind(callable.kind)) return false;
+	if (semanticTypeHasReceiverConstof(types, callable.relatedType)) return true;
+	for (uint index = 0; index < callable.componentCount; index++)
+		if (semanticTypeHasReceiverConstof(types, types.getComponent(callable.componentStart + index))) return true;
+	return false;
+}
+
+/// Produces a caller's receiver view while leaving open ordinary-parameter dependencies intact.
+internal SemanticTypeId semanticCallableReceiverView(SemanticTypeSystem* types, SemanticTypeId type, bool mutable)
+{
+	if (!semanticCallableHasReceiverConstof(types, type)) return type;
+	SemanticTypeDescriptor callable = types.getType(semanticCallableCarrier(types, semanticUnqualifiedType(types, type)));
+	SemanticConstofFacts facts = default;
+	facts.set(SEMANTIC_CONSTOF_THIS_ANCHOR, !mutable);
+	SemanticTypeId result = semanticConstofSubstitute(types, callable.relatedType, &facts);
+	if (result.isNone()) return result;
+	SemanticTypeId[] parameters = stackalloc SemanticTypeId[callable.componentCount] {};
+	for (uint index = 0; index < callable.componentCount; index++)
+	{
+		parameters[index] = semanticConstofSubstitute(types, types.getComponent(callable.componentStart + index), &facts);
+		if (parameters[index].isNone()) return (SemanticTypeId)0;
+	}
+	return semanticSubstitutedCallable(types, callable, result, parameters);
+}
+
+/// Checks an ordinary callable promise at binding. A dependent target retains the original
+/// contract and receives the value fact separately. Nominal identity remains the caller's rule.
+internal SemanticTypeId semanticCallableCopyView(SemanticTypeSystem* types,
+	SemanticTypeId source, SemanticTypeId destination, bool mutable)
+{
+	SemanticTypeId from = semanticCallableCarrier(types, semanticUnqualifiedType(types, source));
+	if (!callableValueHasContext(types, from)) return source;
+	SemanticTypeId to = semanticUnqualifiedType(types, destination);
+	if (semanticCallableCarrier(types, to) != to || !semanticCallableTypeKind(types.typeKind(to))
+		|| semanticCallableHasReceiverConstof(types, to)) return source;
+	return semanticCallableReceiverView(types, from, mutable);
+}

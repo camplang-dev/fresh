@@ -233,9 +233,40 @@ internal void expressionPostfixOmittedPrep(ExpressionPostfixScope* scope)
 	}
 }
 
+/// Binds the typed source function exposed by a context-carrying value's `call` member.
+internal void expressionPostfixBindRawCall(ExpressionPostfixScope* scope, uint argumentCount,
+	SemanticTypeId[] sourceTypes, SyntaxNodeDescriptor list)
+{
+	SemanticTypeSystem* types = scope.types;
+	SemanticTypeId raw = semanticCallableCallMember(types, scope.receiverType);
+	scope.found = true;
+	// This invokes the exposed function value, not the declaration that formed its context.
+	scope.result.selectedSignature = default;
+	scope.result.referencedSymbol = (SymbolId)0;
+	if (raw.isNone())
+	{
+		scope.result.callFailure = SemanticSignatureDiagnosticCode.RESOURCE_LIMIT;
+		return;
+	}
+	SemanticTypeDescriptor callable = types.getType(raw);
+	scope.result.type = callable.prepSlot != 0 && argumentCount + 1 == callable.prepSlot
+		? types.getComponent(callable.componentStart + callable.prepSlot - 1) : callable.relatedType;
+	if (semanticTypeHasConstof(types, scope.result.type))
+	{
+		bool resourceFailed = false;
+		SemanticConstofFacts facts = semanticConstofCallableFacts(types, scope.signatures,
+			scope.symbols, scope.tree, scope.primary, list, scope.locals, scope.body,
+			scope.constants, scope.receiverType, callable, (SymbolId)0,
+			sourceTypes, out resourceFailed, raw: true);
+		if (resourceFailed) scope.result.callFailure = SemanticSignatureDiagnosticCode.RESOURCE_LIMIT;
+		scope.result.type = semanticConstofSubstitute(types, scope.result.type, &facts);
+	}
+}
+
 /// Resolves the method a member call names from its argument types and binds the step to it.
 internal void expressionPostfixSelectMemberCall(ExpressionPostfixScope* postfixScope, char[] memberName,
-	SemanticTypeId[] arguments, uint argumentCount, SemanticArgumentFolds* folds)
+	SemanticTypeId[] arguments, uint argumentCount, SemanticArgumentFolds* folds,
+	SemanticTypeId[] sourceTypes, SyntaxNodeDescriptor list)
 {
 	SemanticTypeSystem* types = postfixScope.types;
 	SemanticSignatureSet* signatures = postfixScope.signatures;
@@ -428,11 +459,10 @@ internal void expressionPostfixSelectMemberCall(ExpressionPostfixScope* postfixS
 				selected.inferredTypes[..selected.inferredTypeCount]);
 		if (semanticSignatureUsesConstof(types, signatures, called))
 		{
-			SemanticConstofFacts facts = semanticConstofCallFacts(types, signatures,
-				called, arguments[..argumentCount], receiverArgumentType);
-			// A method's implicit receiver is the anchor `this`.
-			if (!facts.known(SEMANTIC_CONSTOF_THIS_ANCHOR))
-				facts.set(SEMANTIC_CONSTOF_THIS_ANCHOR, constReceiver);
+			bool resourceFailed = false;
+			SemanticConstofFacts facts = semanticConstofCallFacts(types, signatures, symbols, tree,
+				list, body, constants, called, sourceTypes, receiverArgumentType, out resourceFailed);
+			if (resourceFailed) result.callFailure = SemanticSignatureDiagnosticCode.RESOURCE_LIMIT;
 			result.type = semanticConstofSubstitute(types, result.type, &facts);
 		}
 		// A `classtype*` result is the receiver's own class, or the class a static call names.
@@ -489,6 +519,15 @@ internal void expressionPostfixSelectMemberCall(ExpressionPostfixScope* postfixS
 				result.referencedSymbol = field.symbol;
 				result.calledFieldType = held;
 				result.type = heldCallable.relatedType;
+				if (semanticTypeHasConstof(types, result.type))
+				{
+					bool resourceFailed = false;
+					SemanticConstofFacts facts = semanticConstofCallableFacts(types, signatures, symbols, tree,
+						postfixScope.primary, list, locals, body, constants, held, *heldCallable, field.symbol,
+						sourceTypes, out resourceFailed);
+					if (resourceFailed) result.callFailure = SemanticSignatureDiagnosticCode.RESOURCE_LIMIT;
+					result.type = semanticConstofSubstitute(types, result.type, &facts);
+				}
 				fieldWritable = false;
 				found = true;
 			}
@@ -778,6 +817,7 @@ internal void expressionPostfixBindMemberAccess(ExpressionPostfixScope* postfixS
 			uint[] starts = stackalloc uint[method.getParameterCount()] {};
 			uint[] counts = stackalloc uint[method.getParameterCount()] {};
 			uint parameterCount = 0;
+			uint prepSlot = 0;
 			SemanticCallableParameterFlags directions = default;
 			if (unboundSlot)
 			{
@@ -835,6 +875,8 @@ internal void expressionPostfixBindMemberAccess(ExpressionPostfixScope* postfixS
 					directions.output.include(parameterCount);
 				if (((uint)declared.getFlags() & (uint)SemanticParameterFlags.THROWN) != 0)
 					directions.thrownSlots.include(parameterCount);
+				if (((uint)declared.getFlags() & (uint)SemanticParameterFlags.PREP) != 0)
+					prepSlot = parameterCount + 1;
 				parameters[parameterCount++] = types.substituteGenericInstanceType(
 					receiverType, semanticSubstituteParameterType(
 						signatures, types, method, declared.getType(),
@@ -862,14 +904,30 @@ internal void expressionPostfixBindMemberAccess(ExpressionPostfixScope* postfixS
 						== SemanticCallableDeclarationForm.TOP_LEVEL_RECEIVER);
 			SemanticTypeKind referenceKind = ((uint)method.getFlags() & (uint)SemanticCallableFlags.ASYNC) != 0
 				? SemanticTypeKind.ASYNC : boundReceiver ? SemanticTypeKind.DELEGATE : SemanticTypeKind.FUNCTION;
-			// The bound receiver fixes `constof(this)` when the reference is formed; the
-			// other anchors stay dependent on the arguments of the eventual call.
-			if (boundReceiver && semanticTypeHasConstof(types, returned))
+			directions.constReceiver = boundReceiver
+				&& semanticCallableSignatureAcceptsConstReceiver(types, signatures, method);
+			// A bound value keeps its receiver fact separately from its callable contract.
+			if (boundReceiver)
 			{
 				SemanticConstofFacts bound = default;
-				bound.set(SEMANTIC_CONSTOF_THIS_ANCHOR, constReceiver);
-				returned = semanticConstofSubstitute(types, returned, &bound, 0,
-					true);
+				for (uint parameter = 0; parameter < method.getParameterCount(); parameter++)
+				{
+					SemanticParameterDescriptor declared = signatures.getParameter(method.id, parameter);
+					if (declared.getKind() != SemanticParameterKind.THIS) continue;
+					semanticConstofRecordReceiverFact(types, &bound, method, declared, parameter + 1, receiverArgumentType);
+					if (!bound.known(parameter + 1)) bound.set(parameter + 1, constReceiver);
+				}
+				if (!bound.known(SEMANTIC_CONSTOF_THIS_ANCHOR)) bound.set(SEMANTIC_CONSTOF_THIS_ANCHOR, constReceiver);
+				result.boundReceiverMutable = bound.known(SEMANTIC_CONSTOF_THIS_ANCHOR)
+					&& !bound.isConst(SEMANTIC_CONSTOF_THIS_ANCHOR);
+			}
+			uint receiverSlot = boundReceiver ? SEMANTIC_CONSTOF_THIS_ANCHOR : rawVtableInterface.isNone() ? 0 : 1;
+			returned = semanticConstofRemap(types, returned, starts, counts, receiverSlot);
+			if (returned.isNone()) return;
+			for (uint parameter = 0; parameter < parameterCount; parameter++)
+			{
+				parameters[parameter] = semanticConstofRemap(types, parameters[parameter], starts, counts, receiverSlot);
+				if (parameters[parameter].isNone()) return;
 			}
 			SemanticLifetimeAnnotation[] lifetimes = stackalloc SemanticLifetimeAnnotation[parameterCount + 1] {};
 			if (!semanticSignatureCallableLifetimes(types, signatures, method, parameters[..parameterCount], starts, counts,
@@ -880,7 +938,7 @@ internal void expressionPostfixBindMemberAccess(ExpressionPostfixScope* postfixS
 				: types.callableWithParameterFlags(referenceKind,
 					returned, parameters[..parameterCount], directions, default,
 					method.getDeferredCallSpec() != 0 ? method.callableTypeCallSpec() : default,
-					0, lifetimes, method.getDeferredCallSpec());
+					prepSlot, lifetimes, method.getDeferredCallSpec());
 			if (callable.succeeded())
 			{
 				result.referencedSymbol = method.getSymbol();

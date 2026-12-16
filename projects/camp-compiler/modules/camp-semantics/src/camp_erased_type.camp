@@ -154,11 +154,20 @@ internal bool semanticCallablePairTarget(SemanticTypeSystem* types, SemanticType
 		== SemanticTypeKind.DELEGATE;
 }
 
+// A generated completion's own delivery ABI cannot remap enclosing anchors as
+// payload parameters. Its body view is readonly. Projecting the surrounding async
+// value still remaps the marked completion as one component of that outer shape.
+SemanticTypeId callableRawProjectionView(SemanticTypeSystem* types, SemanticTypeId type)
+{
+	SemanticTypeId view = semanticCallableReceiverView(types, semanticCallableCarrier(types, type), false);
+	return types.typeRef(view).hasEnclosingConstof() ? semanticConstofView(types, view) : view;
+}
+
 /// Returns the raw call member of a delegate, including its explicit context parameter.
 internal SemanticTypeId semanticCallableCallMember(SemanticTypeSystem* types,
 	SemanticTypeId type)
 {
-	SemanticTypeDescriptor* shape = types.typeRef(semanticCallableCarrier(types, type));
+	SemanticTypeDescriptor* shape = types.typeRef(callableRawProjectionView(types, type));
 	uint capacity = shape.componentCount + 1;
 	SemanticTypeId[] parameters = stackalloc SemanticTypeId[capacity] {};
 	SemanticCallableParameterFlags flags = default;
@@ -167,16 +176,28 @@ internal SemanticTypeId semanticCallableCallMember(SemanticTypeSystem* types,
 	parameters[0] = types.pointer(types.getVoid()).type;
 	for (uint index = 0; index < shape.componentCount; index++)
 	{
-		parameters[index + 1] = types.getComponent(shape.componentStart + index);
 		starts[index] = index + 2;
 		counts[index] = 1;
 		flags.copyParameter(shape, index, index + 1);
 	}
+	// Fill the complete map first: a dependent input may name a later parameter.
+	for (uint index = 0; index < shape.componentCount; index++)
+	{
+		parameters[index + 1] = semanticConstofRemap(types,
+			types.getComponent(shape.componentStart + index), starts, counts,
+			SEMANTIC_CONSTOF_THIS_ANCHOR);
+		if (parameters[index + 1].isNone()) return (SemanticTypeId)0;
+	}
+	SemanticTypeId result = semanticConstofRemap(types, shape.relatedType, starts, counts,
+		SEMANTIC_CONSTOF_THIS_ANCHOR);
+	if (result.isNone()) return (SemanticTypeId)0;
 	SemanticLifetimeAnnotation[] lifetimes = stackalloc SemanticLifetimeAnnotation[capacity + 1] {};
 	if (!semanticRemapCallableLifetimes(types, shape.id, parameters, starts, counts, 1, lifetimes))
 		return (SemanticTypeId)0;
 	semanticCallableContextOutputs(types, shape, lifetimes, starts, counts);
-	return types.callableWithParameterFlags(SemanticTypeKind.FUNCTION, shape.relatedType,
+	flags.savedInputRequirements = semanticConstofRemapRequirements(types, shape.getSavedInputRequirements(), starts, counts);
+	if (flags.savedInputRequirements == uint.MAX) return (SemanticTypeId)0;
+	return types.callableWithParameterFlags(SemanticTypeKind.FUNCTION, result,
 		parameters, flags, shape.typeSpec(), shape.getCallSpecName(), (shape.prepSlot == 0 ? 0 : shape.prepSlot + 1),
 		lifetimes, shape.getDeferredCallSpec()).type;
 }
@@ -187,7 +208,7 @@ internal SemanticTypeId semanticCallableCallMember(SemanticTypeSystem* types,
 internal SemanticTypeId semanticCallablePairFunction(SemanticTypeSystem* types,
 	SemanticTypeId type)
 {
-	SemanticTypeDescriptor* shape = types.typeRef(semanticCallableCarrier(types, type));
+	SemanticTypeDescriptor* shape = types.typeRef(callableRawProjectionView(types, type));
 	uint capacity = 1;
 	for (uint index = 0; index < shape.componentCount; index++)
 	{
@@ -226,7 +247,40 @@ internal SemanticTypeId semanticCallablePairFunction(SemanticTypeSystem* types,
 	if (!semanticRemapCallableLifetimes(types, shape.id, parameters[..count], positions, counts, 1, lifetimes))
 		return (SemanticTypeId)0;
 	semanticCallableContextOutputs(types, shape, lifetimes, positions, counts);
-	return types.callableWithParameterFlags(SemanticTypeKind.FUNCTION, shape.relatedType, parameters[..count], flags,
+	bool dependent = shape.getSavedInputRequirements() != 0 || semanticTypeHasConstof(types, shape.relatedType);
+	for (uint index = 0; index < count && !dependent; index++)
+		dependent = semanticTypeHasConstof(types, parameters[index]);
+	if (!dependent)
+		return types.callableWithParameterFlags(SemanticTypeKind.FUNCTION, shape.relatedType,
+			parameters[..count], flags, shape.typeSpec(), shape.getCallSpecName(), prepSlot, lifetimes, shape.getDeferredCallSpec()).type;
+	// Lifetimes may name every leaf. A constof anchor instead names the unique leaf
+	// carrying its const slot: a slice's element pointer or an optional pointer's payload.
+	for (uint index = 0; index < shape.componentCount; index++)
+	{
+		uint leaves = counts[index];
+		positions[index] = 0;
+		counts[index] = 0;
+		for (uint leaf = 0; leaf < leaves; leaf++)
+		{
+			uint slots = semanticConstofSlotCount(types, parameters[starts[index] + leaf]);
+			if (slots == uint.MAX) return (SemanticTypeId)0;
+			if (slots == 0) continue;
+			positions[index] = starts[index] + leaf + 1;
+			counts[index] += slots;
+		}
+	}
+	SemanticTypeId result = semanticConstofRemap(types, shape.relatedType, positions, counts,
+		SEMANTIC_CONSTOF_THIS_ANCHOR);
+	if (result.isNone()) return (SemanticTypeId)0;
+	for (uint index = 0; index < count; index++)
+	{
+		parameters[index] = semanticConstofRemap(types, parameters[index], positions, counts,
+			SEMANTIC_CONSTOF_THIS_ANCHOR);
+		if (parameters[index].isNone()) return (SemanticTypeId)0;
+	}
+	flags.savedInputRequirements = semanticConstofRemapRequirements(types, shape.getSavedInputRequirements(), positions, counts);
+	if (flags.savedInputRequirements == uint.MAX) return (SemanticTypeId)0;
+	return types.callableWithParameterFlags(SemanticTypeKind.FUNCTION, result, parameters[..count], flags,
 		shape.typeSpec(), shape.getCallSpecName(), prepSlot, lifetimes, shape.getDeferredCallSpec()).type;
 }
 
@@ -455,7 +509,26 @@ bool semanticCallableShapeViewsMatch(SemanticTypeSystem* types, SemanticTypeId s
 {
 	SemanticTypeDescriptor from = types.getType(source);
 	SemanticTypeDescriptor to = types.getType(destination);
+	uint fromRequirements = from.getSavedInputRequirements();
+	uint toRequirements = to.getSavedInputRequirements();
+	if (fromRequirements != toRequirements)
+	{
+		bool requirementsMatch = variance == SEMANTIC_VARIANCE_CONTRAVARIANT
+			? semanticConstofRequirementsImply(types, fromRequirements, toRequirements)
+			: variance != SEMANTIC_VARIANCE_EXACT && semanticConstofRequirementsImply(types, toRequirements, fromRequirements);
+		if (!requirementsMatch) return false;
+	}
+	if (from.hasEnclosingConstof() != to.hasEnclosingConstof()
+		&& callableHasDependentSlots(types, from) && callableHasDependentSlots(types, to)) return false;
+	bool receiverMismatch = variance == SEMANTIC_VARIANCE_EXACT
+		? from.hasConstReceiver() != to.hasConstReceiver()
+		: variance == SEMANTIC_VARIANCE_CONTRAVARIANT
+			? from.hasConstReceiver() && !to.hasConstReceiver()
+			: to.hasConstReceiver() && !from.hasConstReceiver();
+	// A receiverless function's existing context adapter cannot require a mutable receiver.
+	if (from.kind == SemanticTypeKind.FUNCTION || to.kind == SemanticTypeKind.FUNCTION) receiverMismatch = false;
 	if (!semanticCallableTypeKind(from.getKind()) || !semanticCallableTypeKind(to.getKind())
+		|| receiverMismatch
 		|| from.getPrepSlot() != to.getPrepSlot()
 		|| from.typeSpec().compareTo(to.typeSpec()) != 0
 		|| !semanticCallableConventionsMatch(&from, &to)
@@ -466,6 +539,14 @@ bool semanticCallableShapeViewsMatch(SemanticTypeSystem* types, SemanticTypeId s
 	return semanticCallableComponentsCompatible(types, from.relatedType, to.relatedType, true, depth, variance, ignoreLifetimes)
 		&& semanticCallableParametersCompatible(types, from, to, from.componentCount,
 			variance, ignoreLifetimes);
+}
+
+bool callableHasDependentSlots(SemanticTypeSystem* types, SemanticTypeDescriptor callable)
+{
+	if (semanticTypeHasConstof(types, callable.relatedType)) return true;
+	for (uint index = 0; index < callable.componentCount; index++)
+		if (semanticTypeHasConstof(types, types.getComponent(callable.componentStart + index))) return true;
+	return false;
 }
 
 /// Compares the first [count] parameters of two callable shapes, modifiers included.
@@ -739,6 +820,7 @@ internal SemanticTypeId semanticSignatureCallableShape(SemanticTypeSystem* types
 			if (signatures.getParameter(signature, index).getKind() == SemanticParameterKind.THIS) capacity--;
 	SemanticTypeId[] parameters = stackalloc SemanticTypeId[capacity] {};
 	SemanticCallableParameterFlags directions = default;
+	directions.constReceiver = boundReceiver && semanticCallableSignatureAcceptsConstReceiver(types, signatures, declared);
 	uint[] starts = stackalloc uint[declared.getParameterCount()] {};
 	uint[] counts = stackalloc uint[declared.getParameterCount()] {};
 	uint prepSlot = 0;
@@ -1222,6 +1304,30 @@ internal bool semanticContractConstReceiver(SemanticSignatureSet* signatures,
 			return ((uint)parameter.flags & (uint)SemanticParameterFlags.CONST_RECEIVER) != 0;
 	}
 	return false;
+}
+
+/// Recognizes the const receiver constraint of a bound reference, including typed
+/// extension receivers and the non-void getter convention.
+internal bool semanticCallableSignatureAcceptsConstReceiver(SemanticTypeSystem* types,
+	SemanticSignatureSet* signatures, SemanticSignatureDescriptor* signature)
+{
+	for (uint ordinal = 0; ordinal < signature.getParameterCount(); ordinal++)
+	{
+		SemanticParameterDescriptor parameter = signatures.getParameter(signature.id, ordinal);
+		if (parameter.getKind() != SemanticParameterKind.THIS) continue;
+		if (((uint)parameter.getFlags() & (uint)SemanticParameterFlags.CONST_RECEIVER) != 0) return true;
+		SemanticTypeCreateResult canonical = types.canonicalType(parameter.getType());
+		if (!canonical.succeeded()) return false;
+		SemanticTypeId view = semanticPointerReceiver(types, canonical.type);
+		SemanticTypeDescriptor receiver = types.getType(view);
+		if (semanticTypeIsConstQualified(types, view) || semanticConstofIsText(types, view)) return true;
+		if (receiver.kind != SemanticTypeKind.POINTER && receiver.kind != SemanticTypeKind.ARRAY) return false;
+		canonical = types.canonicalType(receiver.relatedType);
+		return canonical.succeeded() && semanticTypeIsConstQualified(types, canonical.type);
+	}
+	return signature.getKind() == SemanticCallableKind.METHOD
+		&& types.typeKind(semanticUnqualifiedType(types, signature.getResultType())) != SemanticTypeKind.VOID
+		&& expressionImplicitConstThis(signatures, signature);
 }
 
 /// Returns the interface of the witness that supplies dispatch on the void-represented type

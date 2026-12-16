@@ -55,12 +55,16 @@ internal uint semanticPostponedArgumentCount(SyntaxTree* tree, SyntaxNodeDescrip
 /// arguments evaluates to. Its parameters are the value parameters the call leaves open, in source
 /// order, and its result is the callee's. The result is none when a slot has a shape the postponed
 /// context cannot hold.
-internal SemanticTypeId semanticPostponeCallable(
+SemanticTypeId semanticPostponeCallable(
 	SemanticTypeSystem* types,
 	SemanticSignatureSet* signatures,
 	SemanticSignatureId calledId,
-	uint written)
+	uint written,
+	SemanticConstofFacts* captured,
+	SemanticTypeId[] savedViews,
+	out bool receiverMutable)
 {
+	receiverMutable = false;
 	if (calledId.isNone())
 		return (SemanticTypeId)0;
 	SemanticSignatureDescriptor* called = signatures.signatureRef(calledId);
@@ -106,9 +110,166 @@ internal SemanticTypeId semanticPostponeCallable(
 	SemanticLifetimeAnnotation[] lifetimes = stackalloc SemanticLifetimeAnnotation[openCount + 1] {};
 	if (!semanticSignatureCallableLifetimes(types, signatures, called, open[..openCount], starts, counts,
 		SEMANTIC_CONSTOF_THIS_ANCHOR, lifetimes)) return (SemanticTypeId)0;
+	receiverMutable = postponeOutputReceiverMutable(types, result, counts, captured);
+	// Lifetimes already mapped the closed slots to the retained context. Constness has
+	// separate input promises: substitute captured facts before remapping the open slots.
+	for (uint index = 0; index < counts.length; index++)
+	{
+		if (counts[index] != 0) continue;
+		if (!captured.known(index + 1)) captured.set(index + 1, true);
+	}
+	if (!captured.known(SEMANTIC_CONSTOF_THIS_ANCHOR)) captured.set(SEMANTIC_CONSTOF_THIS_ANCHOR, true);
+	uint requirements = postponeSavedInputRequirements(types, signatures, calledId, savedViews, captured, starts, counts);
+	if (requirements == uint.MAX) return (SemanticTypeId)0;
+	for (uint index = 0; index < counts.length; index++)
+		if (counts[index] == 0) counts[index] = 1;
+	for (uint index = 0; index < openCount; index++)
+	{
+		open[index] = semanticConstofSubstitute(types, open[index], captured);
+		open[index] = semanticConstofRemap(types, open[index], starts, counts, SEMANTIC_CONSTOF_THIS_ANCHOR);
+		if (open[index].isNone()) return (SemanticTypeId)0;
+	}
+	result = semanticConstofRemap(types, result, starts, counts, SEMANTIC_CONSTOF_THIS_ANCHOR);
+	if (result.isNone()) return result;
+	SemanticCallableParameterFlags flags = default;
+	// The generated context reads its saved values without rebinding them.
+	flags.constReceiver = true;
+	flags.savedInputRequirements = requirements;
 	SemanticTypeCreateResult shape = types.callableWithParameterFlags(SemanticTypeKind.ONCE, result,
-		open[..openCount], default, default, called.callableTypeCallSpec(), 0, lifetimes, called.getDeferredCallSpec());
+		open[..openCount], flags, default, called.callableTypeCallSpec(), 0, lifetimes, called.getDeferredCallSpec());
 	return shape.succeeded() ? shape.type : (SemanticTypeId)0;
+}
+
+// Saved readonly dependent inputs constrain only anchors left open. A closed readonly
+// anchor absorbs its OR; closed contradictions remain ordinary formation-time input errors.
+uint postponeSavedInputRequirements(SemanticTypeSystem* types, SemanticSignatureSet* signatures,
+	SemanticSignatureId called, SemanticTypeId[] savedViews, SemanticConstofFacts* captured,
+	uint[] starts, uint[] counts)
+{
+	uint result = 0;
+	for (uint index = 0; index < savedViews.length; index++)
+	{
+		if (savedViews[index].isNone() || counts[index] != 0) continue;
+		SemanticTypeId declared = signatures.getParameter(called, index).getType();
+		SemanticTypeId actual = savedViews[index];
+		while (!declared.isNone() && !actual.isNone())
+		{
+			SemanticTypeDescriptor from = types.getType(declared);
+			if (from.kind == SemanticTypeKind.QUALIFIED)
+			{
+				SemanticTypeDescriptor view = types.getType(actual);
+				bool readonly = semanticConstofIsText(types, actual) || view.kind == SemanticTypeKind.QUALIFIED
+					&& semanticHasQualifier(view.qualifiers, SemanticTypeQualifier.CONST);
+				if (from.elementCount != 0 && readonly)
+				{
+					SemanticConstofAnchorSet anchors = types.constofAnchors(from.elementCount);
+					SemanticConstofAnchorSet remaining = default;
+					bool absorbed = false;
+					for (uint slot = 1; slot < SEMANTIC_CONSTOF_ANCHOR_CAPACITY; slot++)
+					{
+						uint anchor = semanticConstofAnchorAtSlot(slot);
+						if (!anchors.contains(anchor)) continue;
+						if (anchor != SEMANTIC_CONSTOF_THIS_ANCHOR && anchor <= counts.length && counts[anchor - 1] != 0)
+							remaining.include(starts[anchor - 1]);
+						else if (!captured.known(anchor) || captured.isConst(anchor)) absorbed = true;
+					}
+					if (!absorbed) result = semanticConstofAddRequirement(types, result, remaining);
+					if (result == uint.MAX) return result;
+				}
+				declared = from.relatedType;
+				actual = semanticUnqualifiedType(types, actual);
+				continue;
+			}
+			SemanticTypeDescriptor to = types.getType(semanticUnqualifiedType(types, actual));
+			if (from.kind == to.kind && (from.kind == SemanticTypeKind.POINTER
+				|| from.kind == SemanticTypeKind.ARRAY || from.kind == SemanticTypeKind.FIXED_ARRAY
+				|| from.kind == SemanticTypeKind.OPTIONAL))
+			{
+				declared = from.relatedType;
+				actual = to.relatedType;
+				continue;
+			}
+			if (semanticConstofIsText(types, actual) && from.kind == SemanticTypeKind.ARRAY)
+			{
+				declared = from.relatedType;
+				continue;
+			}
+			break;
+		}
+	}
+	return result;
+}
+
+// Only saved contributors to the output take part in the context's OR fact. An
+// independently saved input anchor must not make a writable output readonly.
+bool postponeOutputReceiverMutable(SemanticTypeSystem* types, SemanticTypeId result,
+	uint[] counts, SemanticConstofFacts* captured)
+{
+	bool found = false;
+	while (!result.isNone())
+	{
+		SemanticTypeDescriptor descriptor = types.getType(result);
+		if (!semanticConstofLinearKind(descriptor.kind)) break;
+		if (descriptor.kind == SemanticTypeKind.QUALIFIED && descriptor.elementCount != 0)
+		{
+			SemanticConstofAnchorSet anchors = types.constofAnchors(descriptor.elementCount);
+			for (uint slot = 1; slot < SEMANTIC_CONSTOF_ANCHOR_CAPACITY; slot++)
+			{
+				uint anchor = semanticConstofAnchorAtSlot(slot);
+				if (!anchors.contains(anchor) || anchor != SEMANTIC_CONSTOF_THIS_ANCHOR
+					&& (anchor > counts.length || counts[anchor - 1] != 0)) continue;
+				found = true;
+				if (!captured.known(anchor) || captured.isConst(anchor)) return false;
+			}
+		}
+		result = descriptor.relatedType;
+	}
+	return found;
+}
+
+/// Forms the postponed contract from the saved arguments' pre-conversion caller views.
+internal SemanticTypeId semanticPostponeValueType(SemanticTypeSystem* types,
+	SemanticSignatureSet* signatures, SymbolIndex* symbols, SyntaxTree* tree,
+	SyntaxNodeDescriptor call, SemanticSignatureId calledId, SemanticLocalRecord[] locals,
+	SemanticSignatureDescriptor* body, SemanticConstantSet* constants, out bool receiverMutable)
+{
+	receiverMutable = false;
+	if (calledId.isNone()) return (SemanticTypeId)0;
+	SemanticSignatureDescriptor calledCopy = signatures.getSignature(calledId);
+	SemanticSignatureDescriptor* called = &calledCopy;
+	SemanticConstofFacts captured = default;
+	uint written = semanticPostponedArgumentCount(tree, call);
+	if (!semanticSignatureUsesConstof(types, signatures, called))
+		return semanticPostponeCallable(types, signatures, calledId, written, &captured, default, out receiverMutable);
+	SemanticTypeId[] savedViews = stackalloc SemanticTypeId[called.getParameterCount()] {};
+	uint slot = 0;
+	SyntaxNodeDescriptor receiver = bodyFirstDirectNode(tree, call);
+	SemanticTypeId receiverType = (SemanticTypeId)0;
+	if (bodyDirectNode(tree, call, SyntaxNodeKind.MEMBER_POSTFIX, 0).id != (SyntaxId)0)
+		receiverType = describeSemanticExpression(types, signatures, symbols, tree, receiver, locals, body, constants).type;
+	if (called.getKind() == SemanticCallableKind.METHOD
+		&& ((uint)called.getFlags() & (uint)SemanticCallableFlags.STATIC) == 0 && !receiverType.isNone())
+		semanticConstofRecordReceiverFact(types, &captured, called, default, SEMANTIC_CONSTOF_THIS_ANCHOR, receiverType);
+	for (uint index = 0; index < called.getParameterCount(); index++)
+	{
+		SemanticParameterDescriptor parameter = signatures.getParameter(calledId, index);
+		if (parameter.getKind() == SemanticParameterKind.THIS)
+		{
+			savedViews[index] = receiverType;
+			if (!receiverType.isNone()) semanticConstofRecordReceiverFact(types, &captured,
+				called, parameter, index + 1, receiverType);
+			continue;
+		}
+		if (parameter.getKind() != SemanticParameterKind.VALUE || slot >= written) continue;
+		SyntaxNodeDescriptor value = bodyFirstExpressionDescendant(tree, semanticPostponedArgument(tree, call, slot++));
+		SemanticTypeId actual = describeSemanticExpression(types, signatures, symbols, tree, value, locals, body, constants).type;
+		savedViews[index] = actual;
+		semanticConstofRecordCallArgument(types, &captured, called, parameter, index + 1, actual, tree, value);
+	}
+	SemanticTypeId result = semanticPostponeCallable(types, signatures, calledId, written, &captured, savedViews, out receiverMutable);
+	if (body != null && types.typeRef(result).getSavedInputRequirements() != 0)
+		types.recordSavedInputRequirementLocation({ body.document, call.span });
+	return result;
 }
 
 /// Names the [ordinal]th hidden slot of a postponed call.
@@ -182,8 +343,10 @@ void bindSemanticPostpone(SemanticBodyBindState* state, SyntaxNodeDescriptor sit
 		state.signature, state.constants);
 	if (described.selectedSignature.isNone())
 		return;
-	SemanticTypeId callable = semanticPostponeCallable(state.types, state.signatures,
-		described.selectedSignature, written);
+	bool receiverMutable = false;
+	SemanticTypeId callable = semanticPostponeValueType(state.types, state.signatures, state.symbols,
+		state.tree, call, described.selectedSignature, state.locals.range(0, state.locals.count),
+		state.signature, state.constants, out receiverMutable);
 	bool hasThis = semanticExecutableSignatureHasThis(state.signatures, described.selectedSignature, state.symbols);
 	SyntaxNodeDescriptor receiver = bodyFirstDirectNode(state.tree, call);
 	bool explicitReceiver = hasThis

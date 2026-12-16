@@ -18,23 +18,36 @@ internal bool validateSemanticSlotReceiverArgument(SemanticBodyBindState* state,
 internal bool validateSemanticCallableSourceArguments(SemanticBodyBindState* state,
 	SyntaxNodeDescriptor call, SyntaxNodeDescriptor primary, SemanticTypeId declared,
 	SemanticTypeDescriptor* callable, SyntaxNodeDescriptor list, bool raw = false,
-	SymbolId sourceSymbol = (SymbolId)0, SemanticTypeId slotReceiverType = (SemanticTypeId)0)
+	SymbolId sourceSymbol = (SymbolId)0, SemanticTypeId slotReceiverType = (SemanticTypeId)0,
+	bool constraintsOnly = false)
 {
-	if (callable.kind == SemanticTypeKind.ASYNC
+	bool constofCall = false;
+	uint savedRequirements = callable.getSavedInputRequirements();
+	for (uint ordinal = 0; ordinal < callable.componentCount && !constofCall; ordinal++)
+		constofCall = semanticTypeHasConstof(state.types,
+			state.types.getComponent(callable.componentStart + ordinal));
+	if (constraintsOnly && !constofCall && savedRequirements == 0) return false;
+	if (!constraintsOnly && (callable.kind == SemanticTypeKind.ASYNC
 			&& !bodyCallHasNamedArgument(state.tree, state.tree.getParent(list.id))
 		|| callable.prepSlot != 0
-		|| slotReceiverType.isNone() && callable.getWithinOrdinal() == uint.MAX && semanticCallableCapabilityCount(state.types, callable) == 0
-			&& !bodyCallHasNamedArgument(state.tree, state.tree.getParent(list.id)))
+		|| !constofCall && savedRequirements == 0 && slotReceiverType.isNone()
+			&& callable.getWithinOrdinal() == uint.MAX && semanticCallableCapabilityCount(state.types, callable) == 0
+			&& !bodyCallHasNamedArgument(state.tree, state.tree.getParent(list.id))))
 		return false;
 	SemanticArgumentNames names = raw ? semanticCallableArgumentNames(state.types, callable)
 		: semanticBodyCallableArgumentNames(state, primary, declared, callable, sourceSymbol);
 	names.includeCompilerSlots = true;
 	SyntaxNodeDescriptor[] arguments = stackalloc SyntaxNodeDescriptor[semanticArgumentStorageCount(state.tree, list)];
-	uint count = semanticCollectArguments(state.tree, list, default, arguments[..]);
+	// An async error delivered by completion has no physical thrown input for a catch target to fill.
+	SemanticArgumentMask skip = constraintsOnly && callable.kind == SemanticTypeKind.ASYNC
+		&& callable.getThrownOrdinal() == uint.MAX ? semanticAsyncCatchMask(state.tree, list) : default;
+	uint count = semanticCollectArguments(state.tree, list, skip, arguments[..]);
 	SemanticArgumentBinding binding = default;
 	finally { binding.release(); }
 	semanticBindArguments(state.tree, arguments[..], count, &names, SEMANTIC_ARGUMENT_BINDING_CAPACITY, &binding);
 	if (binding.resourceFailed) { state.resourceFailed = true; return true; }
+	// Specialized prep/async validation owns arity and ordinary conversion errors.
+	if (constraintsOnly && binding.failed) return false;
 	for (uint index = 0; index < binding.count; index++)
 		if (binding.getSlot(index) < SEMANTIC_ARGUMENT_BINDING_CAPACITY
 			&& binding.getSlot(index) >= callable.componentCount)
@@ -59,14 +72,49 @@ internal bool validateSemanticCallableSourceArguments(SemanticBodyBindState* sta
 			}
 		return true;
 	}
+	// Read every anchor before ordinary conversion can widen a writable argument to const.
+	SemanticConstofFacts facts = default;
+	if (callable.kind != SemanticTypeKind.FUNCTION)
+		facts.set(SEMANTIC_CONSTOF_THIS_ANCHOR, !semanticCallableReceiverKnownMutable(state.types,
+			state.signatures, state.symbols, state.tree, primary, state.locals.range(0, state.locals.count), state.signature, state.constants));
+	if (constofCall || savedRequirements != 0)
+		for (uint ordinal = 0; ordinal < callable.componentCount; ordinal++)
+		{
+			uint written = binding.getWritten(ordinal);
+			if (callable.isOutParameter(ordinal)
+				|| callable.isThrownParameter(ordinal) || callable.isWithinParameter(ordinal)
+				|| semanticCallableSlotIsCapability(state.types, callable, ordinal)) continue;
+			SemanticTypeId type = state.types.getComponent(callable.componentStart + ordinal);
+			if (state.types.typeRef(type).hasEnclosingConstof()) continue;
+			if (written == uint.MAX)
+			{
+				if (!raw) semanticConstofCallableDefaultFact(state.types, state.signatures, state.symbols,
+					state.constants, state.tree, state.signature, &names, declared, ordinal, type, &facts);
+				continue;
+			}
+			SyntaxNodeDescriptor expression = bodyFirstExpressionDescendant(state.tree, arguments[written]);
+			SemanticTypeId actual = describeSemanticExpression(state.types, state.signatures, state.symbols,
+				state.tree, expression, state.locals.range(0, state.locals.count), state.signature, state.constants).type;
+			semanticConstofRecordExpressionFact(state.types, &facts, ordinal + 1, type,
+				actual, state.tree, expression);
+		}
+	uint violated = savedRequirements == 0 ? 0
+		: semanticConstofViolatedRequirement(state.types, savedRequirements, &facts);
+	if (violated != 0)
+	{
+		reportCallableSavedInputRequirement(state, call.span, callable.id, violated - 1);
+		return true;
+	}
 	for (uint ordinal = 0; ordinal < callable.componentCount; ordinal++)
 	{
 		if (callable.isThrownParameter(ordinal)) continue;
 		SemanticTypeId type = state.types.getComponent(callable.componentStart + ordinal);
 		SemanticTypeDescriptor* slot = state.types.typeRef(type);
+		bool capabilitySlot = slot.isCapabilitySlot();
 		uint written = binding.getWritten(ordinal);
 		if (written == uint.MAX)
 		{
+			if (constraintsOnly) continue;
 			if (callable.isWithinParameter(ordinal))
 			{
 				if (bodyRequiresExplicitWithin(state) && !bodyHasWithinContext(state, call))
@@ -102,6 +150,38 @@ internal bool validateSemanticCallableSourceArguments(SemanticBodyBindState* sta
 			&& !validateSemanticSlotReceiverArgument(state,
 				bodyFirstExpressionDescendant(state.tree, arguments[written]), slotReceiverType))
 			continue;
+		bool enclosingCompletion = state.types.typeRef(type).hasEnclosingConstof();
+		bool dependent = constofCall && semanticTypeHasConstof(state.types, type);
+		if (dependent)
+		{
+			SyntaxNodeDescriptor expression = bodyFirstExpressionDescendant(state.tree, arguments[written]);
+			bool output = callable.isOutParameter(ordinal)
+				|| state.tree.nodeContainsWord(arguments[written].id, SyntaxWord.OUT);
+			uint anchors = 0;
+			bool requiresConst = false;
+			if (!output && !enclosingCompletion && semanticConstofArgumentMismatch(state.types, type,
+				describeSemanticExpression(state.types, state.signatures, state.symbols, state.tree,
+					expression, state.locals.range(0, state.locals.count), state.signature, state.constants).type,
+				&facts, out anchors, out requiresConst))
+			{
+				reportCallableConstofArgumentMismatch(state, expression.span, &names, ordinal,
+					type, anchors, requiresConst);
+				continue;
+			}
+			type = semanticConstofCallParameterType(state.types, type, &facts);
+			if (output)
+			{
+				validateSemanticOutArgument(state, expression, type, true);
+				continue;
+			}
+		}
+		if (constraintsOnly)
+		{
+			if (enclosingCompletion)
+				validateSemanticInitializerValue(state, bodyFirstExpressionDescendant(state.tree, arguments[written]),
+					type, default, true);
+			continue;
+		}
 		if (slot.isCapabilitySlot())
 			validateSemanticCallableCapabilityArgument(state, type, arguments[written]);
 		else if (!callable.isOutParameter(ordinal)
@@ -111,4 +191,64 @@ internal bool validateSemanticCallableSourceArguments(SemanticBodyBindState* sta
 				type, default, true);
 	}
 	return true;
+}
+
+void reportCallableSavedInputRequirement(SemanticBodyBindState* state, TextSpan span,
+	SemanticTypeId callable, uint clause)
+{
+	for (uint index = 0; index < state.analysis.getDiagnosticCount(); index++)
+	{
+		SemanticBodyDiagnostic prior = state.analysis.getDiagnostic(index);
+		if (prior.code == SemanticBodyDiagnosticCode.CONSTOF_SAVED_INPUT_REQUIREMENT
+			&& prior.body == state.signature.id && prior.location.span.start == span.start
+			&& prior.location.span.length == span.length) { state.failed = true; return; }
+	}
+	SemanticBodyDiagnostic diagnostic = default;
+	diagnostic.code = SemanticBodyDiagnosticCode.CONSTOF_SAVED_INPUT_REQUIREMENT;
+	diagnostic.body = state.signature.id;
+	diagnostic.location = { state.signature.document, span };
+	diagnostic.destinationType = callable;
+	diagnostic.detail = clause;
+	if (!state.analysis.appendDiagnostic(diagnostic)) state.resourceFailed = true;
+	state.failed = true;
+}
+
+/// Keeps source spelling only on a failed equality check; structural callable types stay nameless.
+void reportCallableConstofArgumentMismatch(SemanticBodyBindState* state, TextSpan span,
+	SemanticArgumentNames* names, uint ordinal, SemanticTypeId type, uint anchors, bool requiresConst)
+{
+	for (uint index = 0; index < state.analysis.getDiagnosticCount(); index++)
+	{
+		SemanticBodyDiagnostic prior = state.analysis.getDiagnostic(index);
+		if (prior.code == SemanticBodyDiagnosticCode.CONSTOF_ARGUMENT_MISMATCH
+			&& prior.body == state.signature.id && prior.location.span.start == span.start
+			&& prior.location.span.length == span.length) { state.failed = true; return; }
+	}
+	SemanticBodyDiagnostic diagnostic = default;
+	diagnostic.code = SemanticBodyDiagnosticCode.CONSTOF_ARGUMENT_MISMATCH;
+	diagnostic.body = state.signature.id;
+	diagnostic.location = { state.signature.document, span };
+	diagnostic.destinationType = names.callable.id;
+	diagnostic.detail = ordinal * 2 + (requiresConst ? 1u : 0u);
+	while (!type.isNone())
+	{
+		SemanticTypeDescriptor level = state.types.getType(type);
+		if (level.kind == SemanticTypeKind.QUALIFIED && level.elementCount == anchors)
+		{
+			diagnostic.sourceType = type;
+			break;
+		}
+		type = level.relatedType;
+	}
+	if (names.tree != null)
+	{
+		SyntaxNodeDescriptor parameter = semanticNewtypeParameter(names.tree, names.written, ordinal);
+		DocumentId document = state.signature.document;
+		for (uint index = 0; names.tree != state.tree && index < state.inputs.length; index++)
+			if (state.inputs[index].tree == names.tree) { document = state.inputs[index].document; break; }
+		diagnostic.related = semanticConstofWrittenArgumentList(state, names.tree, document,
+			parameter.span, anchors);
+	}
+	if (!state.analysis.appendDiagnostic(diagnostic)) state.resourceFailed = true;
+	state.failed = true;
 }

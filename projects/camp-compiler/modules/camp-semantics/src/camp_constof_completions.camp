@@ -1,0 +1,158 @@
+namespace Camp;
+
+/// Finds an enclosing dependency while leaving ordinary nested callable scopes alone.
+/// Anchor zero asks for any dependency. Only generated completions cross this boundary.
+internal bool semanticTypeHasConstofAnchor(SemanticTypeSystem* types, SemanticTypeId type, uint anchor)
+{
+	while (!type.isNone())
+	{
+		SemanticTypeDescriptor* descriptor = types.typeRef(type);
+		if (descriptor.kind == SemanticTypeKind.QUALIFIED && descriptor.elementCount != 0
+			&& (anchor == 0 || types.constofAnchors(descriptor.elementCount).contains(anchor))) return true;
+		if (descriptor.hasEnclosingConstof())
+		{
+			for (uint index = 0; index < descriptor.componentCount; index++)
+				if (semanticTypeHasConstofAnchor(types, types.getComponent(descriptor.componentStart + index), anchor)) return true;
+			return false;
+		}
+		if (!semanticConstofLinearKind(descriptor.kind)) return false;
+		type = descriptor.relatedType;
+	}
+	return false;
+}
+
+/// Constructs a generated completion whose payload anchors belong to its enclosing call.
+internal SemanticTypeCreateResult semanticAsyncCompletionType(SemanticTypeSystem* types, SemanticTypeId[] payloads)
+{
+	SemanticCallableParameterFlags flags = default;
+	for (uint index = 0; index < payloads.length; index++)
+		flags.enclosingConstof = flags.enclosingConstof || semanticTypeHasConstof(types, payloads[index]);
+	return types.callableWithParameterFlags(SemanticTypeKind.ONCE, types.getVoid(), payloads, flags);
+}
+
+// A consumed mark yields an ordinary callback type: its parameters now describe fixed
+// values delivered by this call. A partial receiver view retains remaining outer anchors.
+SemanticTypeId constofRebuildCompletion(SemanticTypeSystem* types, SemanticTypeDescriptor completion,
+	SemanticTypeId[] payloads)
+{
+	SemanticCallableParameterFlags flags = completion.getParameterFlags();
+	flags.enclosingConstof = false;
+	for (uint index = 0; index < payloads.length; index++)
+		flags.enclosingConstof = flags.enclosingConstof || semanticTypeHasConstof(types, payloads[index]);
+	SemanticTypeCreateResult result = types.callableWithParameterFlags(completion.kind, completion.relatedType,
+		payloads, flags, completion.typeSpec(), completion.getCallSpecName(), completion.prepSlot,
+		types.getCallableLifetimes(completion.id));
+	return result.succeeded() ? result.type : (SemanticTypeId)0;
+}
+
+/// Substitutes only a generated completion's enclosing dependency, not a user's nested scope.
+internal SemanticTypeId semanticConstofCompletionSubstitute(SemanticTypeSystem* types,
+	SemanticTypeId type, SemanticConstofFacts* facts)
+{
+	SemanticTypeDescriptor completion = types.getType(type);
+	SemanticTypeId[] payloads = stackalloc SemanticTypeId[completion.componentCount] {};
+	for (uint index = 0; index < completion.componentCount; index++)
+	{
+		payloads[index] = semanticConstofSubstitute(types, types.getComponent(completion.componentStart + index), facts);
+		if (payloads[index].isNone()) return (SemanticTypeId)0;
+	}
+	return constofRebuildCompletion(types, completion, payloads);
+}
+
+/// Remaps enclosing anchors when a context or physical source slot is inserted or removed.
+internal SemanticTypeId semanticConstofCompletionRemap(SemanticTypeSystem* types,
+	SemanticTypeId type, uint[] starts, uint[] counts, uint receiver)
+{
+	SemanticTypeDescriptor completion = types.getType(type);
+	SemanticTypeId[] payloads = stackalloc SemanticTypeId[completion.componentCount] {};
+	for (uint index = 0; index < completion.componentCount; index++)
+	{
+		payloads[index] = semanticConstofRemap(types, types.getComponent(completion.componentStart + index), starts, counts, receiver);
+		if (payloads[index].isNone()) return (SemanticTypeId)0;
+	}
+	return constofRebuildCompletion(types, completion, payloads);
+}
+
+/// A call fixes every generated payload view. Unproved contributors produce readonly values.
+internal SemanticTypeId semanticConstofCallParameterType(SemanticTypeSystem* types,
+	SemanticTypeId type, SemanticConstofFacts* facts)
+{
+	if (!types.typeRef(type).hasEnclosingConstof()) return semanticConstofSubstitute(types, type, facts);
+	SemanticConstofFacts complete = *facts;
+	for (uint slot = 1; slot < SEMANTIC_CONSTOF_ANCHOR_CAPACITY; slot++)
+	{
+		uint anchor = semanticConstofAnchorAtSlot(slot);
+		if (!complete.known(anchor)) complete.set(anchor, true);
+	}
+	return semanticConstofCompletionSubstitute(types, type, &complete);
+}
+
+/// Collects ordinary caller views without asking the completion lambda for its own target type.
+internal SemanticConstofFacts semanticBodyCallableConstofFacts(SemanticBodyBindState* state,
+	SyntaxNodeDescriptor primary, SyntaxNodeDescriptor list,
+	SemanticTypeId declared, SemanticTypeDescriptor callable, bool raw = false, SymbolId sourceSymbol = (SymbolId)0)
+{
+	bool resourceFailed = false;
+	SemanticConstofFacts facts = semanticExpressionCallableConstofFacts(state.types, state.signatures,
+		state.symbols, state.tree, primary, list, state.locals.range(0, state.locals.count), state.signature,
+		state.constants, declared, callable, out resourceFailed, raw, sourceSymbol);
+	if (resourceFailed) state.resourceFailed = true;
+	return facts;
+}
+
+internal SemanticConstofFacts semanticExpressionCallableConstofFacts(SemanticTypeSystem* types,
+	SemanticSignatureSet* signatures, SymbolIndex* symbols, SyntaxTree* tree,
+	SyntaxNodeDescriptor primary, SyntaxNodeDescriptor list, SemanticLocalRecord[] locals,
+	SemanticSignatureDescriptor* body, SemanticConstantSet* constants, SemanticTypeId declared,
+	SemanticTypeDescriptor callable, out bool resourceFailed, bool raw = false, SymbolId sourceSymbol = (SymbolId)0)
+{
+	SyntaxNodeDescriptor[] arguments = stackalloc SyntaxNodeDescriptor[semanticArgumentStorageCount(tree, list)];
+	uint count = semanticCollectArguments(tree, list, default, arguments[..]);
+	SemanticTypeId[] sources = stackalloc SemanticTypeId[count] {};
+	for (uint index = 0; index < count; index++)
+	{
+		if (bodyArgumentIsCatch(tree, arguments[index])) continue;
+		SyntaxNodeDescriptor value = expressionStripParentheses(tree,
+			bodyFirstExpressionDescendant(tree, arguments[index]));
+		if (value.kind != SyntaxNodeKind.LAMBDA_EXPRESSION)
+			sources[index] = describeSemanticExpression(types, signatures, symbols,
+				tree, value, locals, body, constants).type;
+	}
+	return semanticConstofCallableFacts(types, signatures, symbols, tree, primary, list, locals, body,
+		constants, declared, callable, sourceSymbol, sources, out resourceFailed, raw);
+}
+
+/// Keeps the caller-view collection frame off the ordinary unary-expression path.
+internal SemanticTypeId semanticConstofAwaitedValueType(SemanticTypeSystem* types,
+	SemanticSignatureSet* signatures, SymbolIndex* symbols, SyntaxTree* tree,
+	SyntaxNodeDescriptor operand, SemanticLocalRecord[] locals, SemanticSignatureDescriptor* body,
+	SemanticConstantSet* constants, SemanticTypeId calleeType, SemanticTypeId valueType, out bool resourceFailed)
+{
+	SyntaxNodeDescriptor call = expressionStripParentheses(tree, operand);
+	SyntaxNodeDescriptor arguments = bodyDirectNode(tree,
+		bodyDirectNode(tree, call, SyntaxNodeKind.CALL_POSTFIX, 0), SyntaxNodeKind.ARGUMENT_LIST, 0);
+	SemanticTypeDescriptor callable = types.getType(semanticCallableCarrier(types, semanticUnqualifiedType(types, calleeType)));
+	SemanticConstofFacts facts = semanticExpressionCallableConstofFacts(types, signatures, symbols,
+		tree, bodyFirstDirectNode(tree, call), arguments, locals, body, constants, calleeType,
+		callable, out resourceFailed, callable.kind == SemanticTypeKind.FUNCTION);
+	return semanticConstofSubstitute(types, valueType, &facts);
+}
+
+internal SemanticAwaitableShape semanticBodyDeclaredAsyncCompletion(SemanticBodyBindState* state,
+	SemanticSignatureDescriptor* selected, SyntaxNodeDescriptor call, SyntaxNodeDescriptor arguments,
+	SemanticAwaitableShape shape, bool flattened = false)
+{
+	if (!state.types.typeRef(shape.callbackType).hasEnclosingConstof()) return shape;
+	SemanticSignatureDescriptor owner = *selected;
+	SemanticArgumentMask skip = semanticWrittenCapabilityMask(state.tree, state.signatures, &owner, arguments);
+	skip.merge(semanticAsyncCatchMask(state.tree, arguments));
+	SemanticArgumentBinding binding = default;
+	finally { binding.release(); }
+	semanticBindSignatureArguments(state.signatures, owner.id, state.tree, arguments, skip, &binding, flattened);
+	if (binding.resourceFailed) { state.resourceFailed = true; return shape; }
+	SemanticConstofFacts facts = bodyConstofArgumentFacts(state, &owner, arguments, skip, &binding, flattened, call);
+	shape.valueType = semanticConstofSubstitute(state.types, shape.valueType, &facts);
+	shape.thrownType = semanticConstofSubstitute(state.types, shape.thrownType, &facts);
+	shape.callbackType = semanticConstofCallParameterType(state.types, shape.callbackType, &facts);
+	return shape;
+}

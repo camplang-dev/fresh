@@ -13,6 +13,14 @@ public escaped class SemanticTypeSystem
 	SemanticTypeDescriptor noType;
 	Table<SemanticTypeId> components;
 	Table<SemanticLifetimeAnnotation> callableLifetimes;
+	// Only multi-anchor constof sets occupy these tables; qualified descriptors
+	// keep their existing size and singleton representation.
+	Table<SemanticConstofAnchorSet> constofSets;
+	Table<uint> constofSetSlots;
+	Table<SemanticConstofRequirementNode> savedInputRequirements;
+	Table<uint> savedInputRequirementSlots;
+	SourceLocation savedInputRequirementLocation;
+	SourceLocation multipleConstofLocation;
 	Table<SemanticFieldDescriptor> fields;
 	Table<SemanticAliasChoice> aliasChoices;
 	Table<SemanticDeferredCallSpec> deferredCallSpecs;
@@ -43,6 +51,10 @@ public escaped class SemanticTypeSystem
 	fixed SemanticNarrowRegion[SEMANTIC_NARROW_REGION_LIMIT] narrowRegions;
 	uint narrowRegionCount;
 	nuint narrowTree;
+	// Borrowed only while binding/lowering a body. Callers restore the previous view before
+	// their input slice can expire, just as narrowTree names the active body's syntax.
+	nuint sourceInputData;
+	nuint sourceInputCount;
 	// The source offset of the expression most recently described, which a conversion of its value reads its guards at.
 	uint narrowPosition;
 	Table<SemanticTypeRelation> interfaceRelations;
@@ -156,6 +168,10 @@ public escaped class SemanticTypeSystem
 			this.fields.release();
 			this.components.release();
 			this.callableLifetimes.release();
+			this.constofSets.release();
+			this.constofSetSlots.release();
+			this.savedInputRequirements.release();
+			this.savedInputRequirementSlots.release();
 			for (uint index = 0; index < this.typePages.count; index++)
 				within (this.ownerAllocator) delete this.typePages.at(index).items;
 			this.typePages.release();
@@ -588,6 +604,9 @@ public escaped class SemanticTypeSystem
 			|| first.thrownParameters != second.thrownParameters
 			|| first.withinParameters != second.withinParameters
 			|| first.asyncCompletionError != second.asyncCompletionError
+			|| first.hasConstReceiver() != second.hasConstReceiver()
+			|| first.hasEnclosingConstof() != second.hasEnclosingConstof()
+			|| first.getSavedInputRequirements() != second.getSavedInputRequirements()
 			|| !semanticCallableCompatibilityLifetimesEqual(this, left, right)
 			|| !semanticTextEquals(first.storedAuxiliary, second.storedAuxiliary)
 			|| first.typeSpec().compareTo(second.typeSpec()) != 0
@@ -1005,6 +1024,9 @@ public escaped class SemanticTypeSystem
 		if (prepSlot > parameters.length)
 			return semanticTypeFailure(SemanticDiagnosticCode.INVALID_FUNCTION_PARAMETER,
 				result, prepSlot - 1);
+		if (flags.savedInputRequirements > this.savedInputRequirements.count
+			|| flags.savedInputRequirements > 0x3fffffffu)
+			return semanticTypeFailure(SemanticDiagnosticCode.INVALID_TYPE, result);
 		if (lifetimes.length != 0 && lifetimes.length != parameters.length + 1)
 			return semanticTypeFailure(SemanticDiagnosticCode.INVALID_TYPE, result);
 		if (typeSpec.length != 0)
@@ -1033,6 +1055,12 @@ public escaped class SemanticTypeSystem
 		candidate.relatedType = result;
 		candidate.deferredCallSpec = deferredCallSpec;
 		candidate.prepSlot = prepSlot;
+		// Callable kinds reuse the count word: bit zero is const-this, and bit one
+		// marks a generated completion's enclosing constof scope. Upper bits hold the
+		// saved-input requirement list. No descriptor grows.
+		candidate.elementCount = kind != SemanticTypeKind.FUNCTION && flags.constReceiver ? 1 : 0;
+		if (kind == SemanticTypeKind.ONCE && flags.enclosingConstof) candidate.elementCount |= 2;
+		candidate.elementCount |= flags.savedInputRequirements << 2;
 		candidate.inParameters = flags.input.words[0];
 		candidate.outParameters = flags.output.words[0];
 		candidate.thrownParameters = flags.thrownSlots.words[0];
@@ -1741,6 +1769,183 @@ public escaped class SemanticTypeSystem
 		return type;
 	}
 
+	/// Reports whether emitting all semantic types requires the future qualifier-contract table.
+	public bool hasMultipleConstofInputs()
+	{
+		for (uint index = 0; index < this.typeCount; index++)
+			if (this.typeSlot(index).kind == SemanticTypeKind.QUALIFIED
+				&& semanticConstofMultiple(this.typeSlot(index).elementCount)) return true;
+		return false;
+	}
+
+	/// Returns the first source annotation that introduced a multiple-input qualifier, when retained.
+	public SourceLocation getMultipleConstofLocation() => this.multipleConstofLocation;
+
+	internal void recordMultipleConstofLocation(SourceLocation location)
+	{
+		if ((uint)this.multipleConstofLocation.document == 0) this.multipleConstofLocation = location;
+	}
+
+	/// Returns the indexed input of a qualified type's constof set, in positional order.
+	/// Inputs are one-based, uint.MAX names the receiver, and zero ends the set.
+	public uint getConstofInputAt(SemanticTypeId type, uint index)
+	{
+		SemanticTypeDescriptor level = this.getType(type);
+		if (level.kind != SemanticTypeKind.QUALIFIED || level.elementCount == 0) return 0;
+		SemanticConstofAnchorSet anchors = this.constofAnchors(level.elementCount);
+		for (uint slot = 1; slot < SEMANTIC_CONSTOF_ANCHOR_CAPACITY; slot++)
+		{
+			uint input = semanticConstofAnchorAtSlot(slot);
+			if (anchors.contains(input) && index-- == 0) return input;
+		}
+		return 0;
+	}
+
+	/// Decodes a dependent qualifier's canonical positional set within this type system.
+	internal SemanticConstofAnchorSet constofAnchors(const this, uint anchor)
+	{
+		SemanticConstofAnchorSet result = default;
+		if (semanticConstofMultiple(anchor))
+		{
+			uint index = anchor & ~SEMANTIC_CONSTOF_SET_TAG;
+			if (index != 0 && index <= this.constofSets.count) result = *this.constofSets.at(index - 1);
+		}
+		else result.include(anchor);
+		return result;
+	}
+
+	/// Interns a set by all four words. Zero means empty, or resource failure for a nonempty set.
+	internal uint internConstofAnchors(SemanticConstofAnchorSet anchors)
+	{
+		uint singleton = 0;
+		uint count = anchors.count(out singleton);
+		if (count < 2) return count == 0 ? 0 : singleton;
+		uint hash = anchors.hash();
+		if (this.constofSetSlots.count != 0)
+		{
+			uint lookup = hash % this.constofSetSlots.count;
+			while (*this.constofSetSlots.at(lookup) != 0)
+			{
+				uint stored = *this.constofSetSlots.at(lookup);
+				if (this.constofSets.at(stored - 1).equals(anchors)) return SEMANTIC_CONSTOF_SET_TAG | stored;
+				lookup = (lookup + 1) % this.constofSetSlots.count;
+			}
+		}
+		if (this.constofSets.count >= SEMANTIC_TABLE_CEILING
+			|| this.constofSets.count >= 0x7ffffffeu) return 0;
+		bool grown = true;
+		if (this.constofSetSlots.count == 0 || (this.constofSets.count + 1) * 2 > this.constofSetSlots.count)
+		{
+			Table<uint> slots = default;
+			uint capacity = this.constofSetSlots.count == 0 ? 16 : this.constofSetSlots.count * 2;
+			within (this.ownerAllocator) grown = slots.extend(capacity, 0);
+			if (!grown)
+			{
+				within (this.ownerAllocator) slots.release();
+				return 0;
+			}
+			for (uint index = 0; index < this.constofSets.count; index++)
+			{
+				uint slot = this.constofSets.at(index).hash() % capacity;
+				while (*slots.at(slot) != 0) slot = (slot + 1) % capacity;
+				*slots.at(slot) = index + 1;
+			}
+			within (this.ownerAllocator) this.constofSetSlots.release();
+			this.constofSetSlots = slots;
+		}
+		within (this.ownerAllocator) grown = this.constofSets.append(anchors);
+		if (!grown) return 0;
+		uint slot = hash % this.constofSetSlots.count;
+		while (*this.constofSetSlots.at(slot) != 0) slot = (slot + 1) % this.constofSetSlots.count;
+		*this.constofSetSlots.at(slot) = this.constofSets.count;
+		return SEMANTIC_CONSTOF_SET_TAG | this.constofSets.count;
+	}
+
+	/// Reports whether this snapshot contains a callable contract that needs Stage4 predicate storage.
+	public bool hasSavedInputRequirements()
+	{
+		for (uint index = 0; index < this.typeCount; index++)
+			if (this.typeSlot(index).getSavedInputRequirements() != 0) return true;
+		return false;
+	}
+
+	/// Returns the first postponed call that introduced a saved-input requirement, when retained.
+	public SourceLocation getSavedInputRequirementLocation() => this.savedInputRequirementLocation;
+
+	/// Returns a one-based anchor of a saved-input condition; zero ends or misses the condition.
+	public uint getSavedInputAnchorAt(SemanticTypeId type, uint clause, uint index)
+	{
+		uint head = this.getType(type).getSavedInputRequirements();
+		while (head != 0 && clause != 0) { head = this.savedInputRequirement(head).next; clause--; }
+		if (head == 0) return 0;
+		SemanticConstofAnchorSet anchors = this.constofAnchors(this.savedInputRequirement(head).anchors);
+		for (uint slot = 1; slot < SEMANTIC_CONSTOF_ANCHOR_CAPACITY; slot++)
+		{
+			uint input = semanticConstofAnchorAtSlot(slot);
+			if (anchors.contains(input) && index-- == 0) return input;
+		}
+		return 0;
+	}
+
+	internal void recordSavedInputRequirementLocation(SourceLocation location)
+	{
+		if ((uint)this.savedInputRequirementLocation.document == 0) this.savedInputRequirementLocation = location;
+	}
+
+	internal SemanticConstofRequirementNode savedInputRequirement(const this, uint id) =>
+		id == 0 || id > this.savedInputRequirements.count ? default : *this.savedInputRequirements.at(id - 1);
+
+	uint savedInputRequirementHash(uint anchors, uint next) =>
+		((2166136261u ^ anchors) * 16777619u ^ next) * 16777619u;
+
+	/// Interns an immutable list cell; tails precede their users and no recursion is needed.
+	internal uint internSavedInputRequirement(uint anchors, uint next)
+	{
+		if (anchors == 0 || next > this.savedInputRequirements.count) return 0;
+		uint hash = this.savedInputRequirementHash(anchors, next);
+		if (this.savedInputRequirementSlots.count != 0)
+		{
+			uint slot = hash % this.savedInputRequirementSlots.count;
+			while (*this.savedInputRequirementSlots.at(slot) != 0)
+			{
+				uint id = *this.savedInputRequirementSlots.at(slot);
+				SemanticConstofRequirementNode node = *this.savedInputRequirements.at(id - 1);
+				if (node.anchors == anchors && node.next == next) return id;
+				slot = (slot + 1) % this.savedInputRequirementSlots.count;
+			}
+		}
+		if (this.savedInputRequirements.count >= SEMANTIC_TABLE_CEILING
+			|| this.savedInputRequirements.count >= 0x3fffffffu) return 0;
+		bool grown = true;
+		if (this.savedInputRequirementSlots.count == 0
+			|| (this.savedInputRequirements.count + 1) * 2 > this.savedInputRequirementSlots.count)
+		{
+			Table<uint> slots = default;
+			uint capacity = this.savedInputRequirementSlots.count == 0 ? 16 : this.savedInputRequirementSlots.count * 2;
+			within (this.ownerAllocator) grown = slots.extend(capacity, 0);
+			if (!grown)
+			{
+				within (this.ownerAllocator) slots.release();
+				return 0;
+			}
+			for (uint index = 0; index < this.savedInputRequirements.count; index++)
+			{
+				SemanticConstofRequirementNode node = *this.savedInputRequirements.at(index);
+				uint slot = this.savedInputRequirementHash(node.anchors, node.next) % capacity;
+				while (*slots.at(slot) != 0) slot = (slot + 1) % capacity;
+				*slots.at(slot) = index + 1;
+			}
+			within (this.ownerAllocator) this.savedInputRequirementSlots.release();
+			this.savedInputRequirementSlots = slots;
+		}
+		within (this.ownerAllocator) grown = this.savedInputRequirements.append({ anchors, next });
+		if (!grown) return 0;
+		uint slot = hash % this.savedInputRequirementSlots.count;
+		while (*this.savedInputRequirementSlots.at(slot) != 0) slot = (slot + 1) % this.savedInputRequirementSlots.count;
+		*this.savedInputRequirementSlots.at(slot) = this.savedInputRequirements.count;
+		return this.savedInputRequirements.count;
+	}
+
 	/// Interns a qualified view of a non-void type. A `constof` view is const and names its
 	/// [anchor].
 	internal SemanticTypeCreateResult qualify(
@@ -1755,6 +1960,8 @@ public escaped class SemanticTypeSystem
 			|| (source.kind == SemanticTypeKind.VOID && !opaqueElement)
 			|| source.kind == SemanticTypeKind.ERROR || !validSemanticQualifiers(qualifiers)
 			|| qualifiers == SemanticTypeQualifier.NONE
+			|| (semanticConstofMultiple(anchor) && ((anchor & ~SEMANTIC_CONSTOF_SET_TAG) == 0
+				|| (anchor & ~SEMANTIC_CONSTOF_SET_TAG) > this.constofSets.count))
 			|| (anchor != 0 && !semanticHasQualifier(qualifiers, SemanticTypeQualifier.CONST)))
 			return semanticTypeFailure(SemanticDiagnosticCode.INVALID_QUALIFIER, type);
 		SemanticTypeDescriptor candidate = default;
@@ -2422,6 +2629,30 @@ public escaped class SemanticTypeSystem
 				return true;
 		}
 		return false;
+	}
+
+	/// Borrows the source inputs of the active binding/lowering scope; no syntax is owned here.
+	internal scoped(this) SymbolIndexInput[] sourceInputs()
+	{
+		SymbolIndexInput[] inputs = default;
+		inputs.elements = (SymbolIndexInput*)this.sourceInputData;
+		inputs.length = this.sourceInputCount;
+		return inputs;
+	}
+
+	/// Installs a non-owning source view for one analysis/emission scope; restore it in finally.
+	internal scoped(this) SymbolIndexInput[] pushSourceInputs(SymbolIndexInput[] inputs)
+	{
+		SymbolIndexInput[] previous = this.sourceInputs();
+		this.restoreSourceInputs(inputs);
+		return previous;
+	}
+
+	/// Restores the source view of an enclosing scope, or clears it when the outer view is empty.
+	internal void restoreSourceInputs(SymbolIndexInput[] inputs)
+	{
+		this.sourceInputData = (nuint)inputs.elements;
+		this.sourceInputCount = inputs.length;
 	}
 
 	/// Starts a narrowing context for the body of [tree]; [addNarrowRegion] adds its guards.
@@ -3435,7 +3666,7 @@ public escaped class SemanticTypeSystem
 		|| kind == SemanticTypeKind.GENERIC_PARAMETER || kind == SemanticTypeKind.ALIAS
 		|| kind == SemanticTypeKind.NEWTYPE;
 
-	static uint structuralHash(SemanticTypeDescriptor value, SemanticTypeId[] valueComponents,
+	uint structuralHash(SemanticTypeDescriptor value, SemanticTypeId[] valueComponents,
 		SemanticLifetimeAnnotation[] lifetimes)
 	{
 		uint hash = 2166136261;
@@ -3443,7 +3674,8 @@ public escaped class SemanticTypeSystem
 		hash = (hash ^ (uint)value.relatedType) * 16777619;
 		hash = (hash ^ (uint)value.primitive) * 16777619;
 		hash = (hash ^ (uint)value.qualifiers) * 16777619;
-		hash = (hash ^ value.elementCount) * 16777619;
+		hash = (hash ^ (value.kind == SemanticTypeKind.QUALIFIED && semanticConstofMultiple(value.elementCount)
+			? this.constofAnchors(value.elementCount).hash() : value.elementCount)) * 16777619;
 		const char[] auxiliary = value.storedAuxiliary;
 		for (nuint index = 0; index < auxiliary.length; index++)
 			hash = (hash ^ (byte)auxiliary[index]) * 16777619;
@@ -3516,7 +3748,7 @@ public escaped class SemanticTypeSystem
 	void placeStructural(Table<uint>* table, uint index)
 	{
 		uint slotCount = table.count;
-		uint slot = SemanticTypeSystem.structuralHash(*this.typeSlot(index), this.storedComponents(*this.typeSlot(index)),
+		uint slot = this.structuralHash(*this.typeSlot(index), this.storedComponents(*this.typeSlot(index)),
 			this.storedCallableLifetimes(*this.typeSlot(index)))
 			% slotCount;
 		while (*table.at(slot) != 0)
@@ -3554,7 +3786,7 @@ public escaped class SemanticTypeSystem
 		if (this.structuralSlots.count == 0)
 			return (SemanticTypeId)0;
 		if (lifetimes.length == 0) lifetimes = this.storedCallableLifetimes(candidate);
-		uint slot = SemanticTypeSystem.structuralHash(candidate, candidateComponents, lifetimes) % this.structuralSlots.count;
+		uint slot = this.structuralHash(candidate, candidateComponents, lifetimes) % this.structuralSlots.count;
 		while (*this.structuralSlots.at(slot) != 0)
 		{
 			SemanticTypeDescriptor* existing = this.typeSlot((*this.structuralSlots.at(slot)) - 1);
@@ -3800,9 +4032,12 @@ public escaped class SemanticTypeSystem
 				|| !this.appendDisplay(value.relatedType, destination, offset, depth + 1)
 				|| !appendSemanticDisplayText(destination, offset, "("))
 				return false;
+			if (value.hasConstReceiver()
+				&& !appendSemanticDisplayText(destination, offset, "const this")) return false;
 			for (uint index = 0; index < value.componentCount; index++)
 			{
-				if (index != 0 && !appendSemanticDisplayText(destination, offset, ", "))
+				if ((index != 0 || value.hasConstReceiver())
+					&& !appendSemanticDisplayText(destination, offset, ", "))
 					return false;
 				if (index + 1 == value.prepSlot
 					&& !appendSemanticDisplayText(destination, offset, "prep "))
@@ -3919,10 +4154,27 @@ public escaped class SemanticTypeSystem
 				// A dependent view follows its anchor, named here by position.
 				if (!appendSemanticDisplayText(destination, offset, "constof("))
 					return false;
-				if (value.elementCount == SEMANTIC_CONSTOF_THIS_ANCHOR
-					? !appendSemanticDisplayText(destination, offset, "this")
-					: !appendSemanticDisplayUInt(destination, offset, value.elementCount))
-					return false;
+				if (!semanticConstofMultiple(value.elementCount))
+				{
+					if (value.elementCount == SEMANTIC_CONSTOF_THIS_ANCHOR
+						? !appendSemanticDisplayText(destination, offset, "this")
+						: !appendSemanticDisplayUInt(destination, offset, value.elementCount)) return false;
+				}
+				else
+				{
+					SemanticConstofAnchorSet anchors = this.constofAnchors(value.elementCount);
+					bool first = true;
+					for (uint slot = 1; slot < SEMANTIC_CONSTOF_ANCHOR_CAPACITY; slot++)
+					{
+						uint anchor = semanticConstofAnchorAtSlot(slot);
+						if (!anchors.contains(anchor)) continue;
+						if (!first && !appendSemanticDisplayText(destination, offset, ", ")) return false;
+						if (anchor == SEMANTIC_CONSTOF_THIS_ANCHOR
+							? !appendSemanticDisplayText(destination, offset, "this")
+							: !appendSemanticDisplayUInt(destination, offset, anchor)) return false;
+						first = false;
+					}
+				}
 				if (!appendSemanticDisplayText(destination, offset, ") "))
 					return false;
 			}

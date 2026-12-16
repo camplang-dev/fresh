@@ -48,7 +48,7 @@ Each group keeps its own checklist beside its goldens, with every ID and its his
 - [08. Prepared results](goldens/08-prep/CHECKLIST.md) — 31 entries, 27 checked
 - [09. Interpolated text](goldens/09-interpolation/CHECKLIST.md) — 27 entries, 25 checked
 - [10. Conversion categories and raw fences](goldens/10-conversions/CHECKLIST.md) — 54 entries, 54 checked; stored scoped base accessors (hq#791) and generic receiver to interface pointer refusals (hq#945) covered
-- [11. Dependent constness and signature compatibility](goldens/11-constness/CHECKLIST.md) — 22 entries, 21 checked; bound typed delegates preserve their scoped context result (hq#954)
+- [11. Dependent constness and signature compatibility](goldens/11-constness/CHECKLIST.md) — 22 entries, 21 checked; bound typed delegates preserve their scoped context result (hq#954); source slots and null/default facts across documents, prep/async and await with catch, shifted source `.call` contracts and argument-map word boundaries (hq#948)
 - [12. Lifetimes and retained state](goldens/12-lifetimes/CHECKLIST.md) — 39 entries, 39 checked; callable lifetime contracts (hq#892), Fresh-only result/out conversion guards (hq#954), escaped struct conformance rejected (hq#790), escaped results reject borrowed input data (hq#1042), independent bare results and receiver/lambda/callable contracts in 12-1-04/05/06/32/39 (owner hq#902)
 - [13. Generics, capabilities, and materialized results](goldens/13-generics/CHECKLIST.md) — 65 entries, 64 checked
 - [14. Callable values and explicit ascription](goldens/14-callables/CHECKLIST.md) — 40 entries, 39 checked; escaped callable receiver compatibility verified (hq#41); anonymous callable defaults rejected (hq#926)
