@@ -28,6 +28,11 @@ remains the later stage; these fixtures retain explicit dependent spellings.
 and validate ordinary const slots behind 17/33 pointer levels. Both compilers
 check the shifted source `.call` contracts and the one-way input rule.
 
+02 rejects a scoped result whose contributing input has no single constness
+view. 07 and 10 cover inferred scoped results through property and method
+syntax, callable signatures, pointers to pointers, and arrays of pointers.
+10 also checks a generic pointee and mutable-only inputs.
+
 ### 11-1. Core contracts
 
 - [x] **11-1-01-constOfAnchorBinding** (O, PASSING) — Parameter and receiver anchors resolve to the intended signature slots. A parameter anchor and a `this` anchor give a mutable result for a mutable argument, the named anchor alone decides the result with two parameters, and a const anchor gives a const result over the same storage.

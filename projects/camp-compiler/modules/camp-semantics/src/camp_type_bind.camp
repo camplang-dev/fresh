@@ -141,7 +141,9 @@ public SemanticTypeBindResult bindSemanticTypes(
 	}
 	// A callable newtype's underlying signature may name the newtype's own generic parameters and any alias,
 	// so it binds once every alias has its targets.
-	SemanticTypeBindResult carriers = semanticBindNewtypeCarriers(types, symbols, inputs);
+	Table<SymbolId> scopedCallables = default;
+	finally { within (types.ownerAllocator) scopedCallables.release(); }
+	SemanticTypeBindResult carriers = semanticBindNewtypeCarriers(types, symbols, inputs, &scopedCallables);
 	if (!carriers.succeeded() && semanticRecordFailure(types, carriers))
 		return semanticFirstFailure(types);
 	// An enum whose underlying type is an alias has the type the alias settles to.
@@ -230,6 +232,14 @@ public SemanticTypeBindResult bindSemanticTypes(
 			continue;
 		SemanticTypeBindResult memberResult = semanticBindField(types, symbols, tree, symbol);
 		if (!memberResult.succeeded() && semanticRecordFailure(types, memberResult))
+			return semanticFirstFailure(types);
+	}
+	// A scoped callable can borrow through a record parameter. Check its
+	// constness view once the record's fields are known.
+	if (scopedCallables.count != 0)
+	{
+		SemanticTypeBindResult scopedCarriers = semanticBindNewtypeCarriers(types, symbols, inputs, &scopedCallables, true);
+		if (!scopedCarriers.succeeded() && semanticRecordFailure(types, scopedCarriers))
 			return semanticFirstFailure(types);
 	}
 	for (uint relationIndex = 0; relationIndex < symbols.getSymbolCount(); relationIndex++)
@@ -1775,12 +1785,55 @@ internal SemanticTypeCreateResult semanticBindCallableType(
 		resultNode, resultType, list, document, callableKind, parameters[..count], flags, lifetimes);
 	if (!relations.succeeded())
 		return relations;
+	if (semanticScopedResultNeedsQualifier(types, resultType, lifetimes[0]))
+	{
+		uint anchor = 0;
+		bool multiple = false;
+		if (flags.constReceiver && semanticScopedResultIncludes(lifetimes[0], SEMANTIC_CONSTOF_THIS_ANCHOR))
+			anchor = SEMANTIC_CONSTOF_THIS_ANCHOR;
+		for (uint ordinal = 0; ordinal < count; ordinal++)
+		{
+			if (flags.output.contains(ordinal) || flags.thrownSlots.contains(ordinal) || flags.withinContext.contains(ordinal)
+				|| !semanticScopedResultIncludes(lifetimes[0], ordinal + 1)
+				|| !semanticLifetimePointerBearing(types, parameters[ordinal])) continue;
+			SemanticScopedResultInputRelation relation = semanticScopedResultInputRelation(types, parameters[ordinal]);
+			if (relation == SemanticScopedResultInputRelation.AMBIGUOUS)
+				return semanticLocatedTypeFailure(SemanticDiagnosticCode.SCOPED_RESULT_CONSTNESS_AMBIGUOUS,
+					parameters[ordinal], document, semanticScopedCallableParameterSpan(tree, list, ordinal));
+			if (relation == SemanticScopedResultInputRelation.MUTABLE_ONLY) continue;
+			multiple = multiple || anchor != 0;
+			anchor = ordinal + 1;
+		}
+		if (anchor != 0 && !multiple)
+		{
+			SemanticTypeCreateResult inferred = semanticQualifyScopedResult(types, resultType, anchor);
+			if (!inferred.succeeded()) return inferred;
+			resultType = inferred.type;
+		}
+	}
 	if (callableKind == SemanticTypeKind.ASYNC)
 		return semanticExpandAsyncCallable(types, resultType, parameters[..count],
 			typeSpec[..typeSpecLength], callSpec[..callSpecLength], flags, lifetimes, deferredCallSpec);
 	return types.callableWithParameterFlags(callableKind, resultType, parameters[..count], flags,
 		typeSpec[..typeSpecLength], callSpec[..callSpecLength], prepSlot, lifetimes, deferredCallSpec);
 
+}
+
+TextSpan semanticScopedCallableParameterSpan(SyntaxTree* tree, SyntaxNodeDescriptor list, uint ordinal)
+{
+	uint seen = 0;
+	for (uint index = 0; index < list.childCount; index++)
+	{
+		SyntaxChildDescriptor child = default;
+		if (!tree.getChild(list.id, index, out child) || child.kind != SyntaxChildKind.NODE
+			|| !signatureIsParameterKind(child.node.kind)
+			|| child.node.kind == SyntaxNodeKind.THIS_PARAMETER
+			|| child.node.kind == SyntaxNodeKind.EXPLICIT_THIS_PARAMETER) continue;
+		if (seen++ != ordinal) continue;
+		TextSpan name = signatureParameterNameSpan(tree, child.node, semanticFirstTypeNode(tree, child.node));
+		return name.length != 0 ? name : child.node.span;
+	}
+	return list.span;
 }
 
 /// Binds relations in the callable's own parameter scope, independently of the declaration
@@ -2525,11 +2578,15 @@ SemanticTypeId semanticEnumUnderlying(
 SemanticTypeBindResult semanticBindNewtypeCarriers(
 	SemanticTypeSystem* types,
 	SymbolIndex* symbols,
-	SymbolIndexInput[] inputs)
+	SymbolIndexInput[] inputs,
+	Table<SymbolId>* scopedCallables,
+	bool scopedOnly = false)
 {
-	for (uint index = 0; index < symbols.getSymbolCount(); index++)
+	uint count = scopedOnly ? scopedCallables.count : symbols.getSymbolCount();
+	for (uint index = 0; index < count; index++)
 	{
-		SymbolDescriptor symbol = symbols.getSymbol(index);
+		SymbolDescriptor symbol = scopedOnly
+			? semanticSymbolById(symbols, *scopedCallables.at(index)) : symbols.getSymbol(index);
 		if (symbol.kind != SymbolKind.NEWTYPE)
 			continue;
 		SyntaxTree* tree = semanticSourceTree(inputs, symbol.document);
@@ -2552,6 +2609,13 @@ SemanticTypeBindResult semanticBindNewtypeCarriers(
 				continue;
 			}
 			types.setNewtypeUnderlying(types.findBySymbol(symbol.id), callable.type);
+			if (!scopedOnly && candidate.kind == SyntaxNodeKind.CALLABLE_TYPE
+				&& semanticReadWrittenLifetime(tree, semanticFirstTypeNode(tree, candidate)).kind == SemanticLifetimeKind.SCOPED)
+			{
+				bool kept = false;
+				within (types.ownerAllocator) kept = scopedCallables.append(symbol.id);
+				if (!kept) return semanticSourceFailure({ SemanticDiagnosticCode.RESOURCE_LIMIT }, symbol.document, candidate.span);
+			}
 			continue;
 		}
 		if (pointers == 0 || array)
@@ -3106,6 +3170,7 @@ internal bool semanticDiagnosticIsLocated(SemanticDiagnosticCode code) =>
 	code == SemanticDiagnosticCode.UNRESOLVED_LIFETIME_ANCHOR
 		|| code == SemanticDiagnosticCode.CONSTOF_EMPTY
 		|| code == SemanticDiagnosticCode.CONSTOF_DUPLICATE
+		|| code == SemanticDiagnosticCode.SCOPED_RESULT_CONSTNESS_AMBIGUOUS
 		|| code == SemanticDiagnosticCode.UNRESOLVED_CONSTOF_ANCHOR
 		|| code == SemanticDiagnosticCode.INVALID_CONSTOF_ANCHOR
 		|| code == SemanticDiagnosticCode.INVALID_LIFETIME_ANCHOR

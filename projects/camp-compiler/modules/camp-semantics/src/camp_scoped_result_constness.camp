@@ -1,0 +1,144 @@
+namespace Camp;
+
+internal enum SemanticScopedResultInputRelation
+{
+	MUTABLE_ONLY,
+	CONST_SOURCE,
+	AMBIGUOUS,
+}
+
+internal bool semanticScopedResultIncludes(SemanticLifetimeAnnotation lifetime, uint anchor)
+{
+	if (lifetime.getAnchorCount() == 0) return true;
+	for (uint index = 0; index < lifetime.getAnchorCount(); index++)
+		if (lifetime.getAnchor(index) == anchor) return true;
+	return false;
+}
+
+internal bool semanticScopedResultNeedsQualifier(SemanticTypeSystem* types,
+	SemanticTypeId result, SemanticLifetimeAnnotation lifetime)
+{
+	if (lifetime.getKind() != SemanticLifetimeKind.SCOPED) return false;
+	SemanticTypeCreateResult canonical = types.canonicalType(result);
+	if (!canonical.succeeded()) return false;
+	SemanticTypeDescriptor carrier = types.getType(semanticUnqualifiedType(types, canonical.type));
+	return (carrier.kind == SemanticTypeKind.POINTER || carrier.kind == SemanticTypeKind.ARRAY)
+		&& !semanticTypeIsConstQualified(types, carrier.relatedType);
+}
+
+internal SemanticTypeCreateResult semanticQualifyScopedResult(SemanticTypeSystem* types,
+	SemanticTypeId result, uint anchor)
+{
+	SemanticTypeDescriptor carrier = types.getType(result);
+	if (carrier.kind == SemanticTypeKind.ALIAS)
+	{
+		SemanticTypeCreateResult canonical = types.canonicalType(result);
+		if (!canonical.succeeded()) return canonical;
+		return semanticQualifyScopedResult(types, canonical.type, anchor);
+	}
+	if (carrier.kind == SemanticTypeKind.QUALIFIED)
+	{
+		SemanticTypeCreateResult inner = semanticQualifyScopedResult(types, carrier.relatedType, anchor);
+		if (!inner.succeeded()) return inner;
+		return types.qualify(inner.type, carrier.qualifiers, carrier.elementCount);
+	}
+	SemanticTypeDescriptor element = types.getType(carrier.relatedType);
+	SemanticTypeQualifier qualifiers = SemanticTypeQualifier.CONST;
+	SemanticTypeId unqualified = carrier.relatedType;
+	if (element.kind == SemanticTypeKind.QUALIFIED)
+	{
+		qualifiers |= element.qualifiers;
+		unqualified = element.relatedType;
+	}
+	SemanticTypeCreateResult qualified = types.qualify(unqualified, qualifiers, anchor,
+		true);
+	if (!qualified.succeeded()) return qualified;
+	return carrier.kind == SemanticTypeKind.POINTER
+		? types.pointer(qualified.type, carrier.qualifiers, carrier.typeSpec()) : types.array(qualified.type);
+}
+
+internal SemanticScopedResultInputRelation semanticScopedResultInputRelation(SemanticTypeSystem* types, SemanticTypeId input)
+{
+	SemanticTypeCreateResult canonical = types.canonicalType(input);
+	if (!canonical.succeeded() || semanticTypeHasConstof(types, canonical.type))
+		return SemanticScopedResultInputRelation.AMBIGUOUS;
+	if (semanticConstofIsText(types, canonical.type)) return SemanticScopedResultInputRelation.CONST_SOURCE;
+	SemanticTypeDescriptor carrier = types.getType(semanticUnqualifiedType(types, canonical.type));
+	if (carrier.kind != SemanticTypeKind.POINTER && carrier.kind != SemanticTypeKind.ARRAY)
+		return SemanticScopedResultInputRelation.AMBIGUOUS;
+	// A by-value pointer's own const qualifier does not protect its pointee.
+	uint slots = semanticConstofSlotCount(types, carrier.relatedType);
+	if (slots == 0) return SemanticScopedResultInputRelation.MUTABLE_ONLY;
+	if (slots == 1 && !semanticTypeIsConstQualified(types, canonical.type))
+		return SemanticScopedResultInputRelation.CONST_SOURCE;
+	return SemanticScopedResultInputRelation.AMBIGUOUS;
+}
+
+internal SemanticSignatureBindResult signatureInferScopedResultConstness(SemanticTypeSystem* types,
+	SemanticSignatureSet* signatures, SyntaxTree* tree, SyntaxNodeDescriptor member,
+	SemanticSignatureDescriptor* signature)
+{
+	if (!semanticScopedResultNeedsQualifier(types, signature.resultType, signature.resultLifetime)
+		|| ((uint)signature.flags & ((uint)SemanticCallableFlags.ITERATOR | (uint)SemanticCallableFlags.PREP_RESULT)) != 0)
+		return { OperationStatus.OK };
+	uint anchor = 0;
+	bool multiple = false;
+	bool writtenReceiver = false;
+	for (uint ordinal = 0; ordinal < signature.parameterCount; ordinal++)
+	{
+		SemanticParameterDescriptor parameter = signatures.getParameter(signature.id, ordinal);
+		uint flags = (uint)parameter.getFlags();
+		uint position = ordinal + 1;
+		SemanticScopedResultInputRelation relation = SemanticScopedResultInputRelation.MUTABLE_ONLY;
+		if (parameter.getKind() == SemanticParameterKind.THIS)
+		{
+			writtenReceiver = true;
+			position = SEMANTIC_CONSTOF_THIS_ANCHOR;
+			if ((flags & (uint)SemanticParameterFlags.CONST_RECEIVER) != 0)
+				relation = SemanticScopedResultInputRelation.CONST_SOURCE;
+			else if (signature.declarationForm == SemanticCallableDeclarationForm.TOP_LEVEL_RECEIVER)
+				relation = semanticScopedResultInputRelation(types, parameter.getType());
+		}
+		else if (parameter.getKind() == SemanticParameterKind.VALUE
+			&& (flags & ((uint)SemanticParameterFlags.OUT | (uint)SemanticParameterFlags.THROWN
+				| (uint)SemanticParameterFlags.GENERATED_COMPLETION | (uint)SemanticParameterFlags.UPON)) == 0
+			&& semanticLifetimePointerBearing(types, parameter.getType()))
+			relation = semanticScopedResultInputRelation(types, parameter.getType());
+		if (!semanticScopedResultIncludes(signature.resultLifetime, position)) continue;
+		if (relation == SemanticScopedResultInputRelation.AMBIGUOUS)
+			return signatureSourceFailure(SemanticSignatureDiagnosticCode.SCOPED_RESULT_CONSTNESS_AMBIGUOUS,
+				signature.document, parameter.nameSpan.length != 0 ? parameter.nameSpan : parameter.span, ordinal);
+		if (relation == SemanticScopedResultInputRelation.MUTABLE_ONLY) continue;
+		multiple = multiple || anchor != 0;
+		anchor = position;
+	}
+	if (!writtenReceiver && semanticConstofOwnerIsMethod(tree, member)
+		&& (signature.propertyKind == SemanticPropertyKind.GETTER
+			|| signature.propertyKind == SemanticPropertyKind.INDEXER_GETTER)
+		&& semanticScopedResultIncludes(signature.resultLifetime, SEMANTIC_CONSTOF_THIS_ANCHOR))
+	{
+		if (anchor != 0) return { OperationStatus.OK };
+		anchor = SEMANTIC_CONSTOF_THIS_ANCHOR;
+	}
+	if (multiple || anchor == 0) return { OperationStatus.OK };
+	SemanticTypeCreateResult inferred = semanticQualifyScopedResult(types, signature.resultType, anchor);
+	if (!inferred.succeeded())
+		return signatureTypeBindFailure(inferred.diagnostic.code, SemanticSignatureDiagnosticCode.INVALID_SIGNATURE,
+			signature.document, signature.resultSpan, signature.resultSpan, 0, inferred.diagnostic.detail,
+			inferred.diagnostic.location);
+	signature.resultType = inferred.type;
+	for (uint ordinal = 0; ordinal < signature.parameterCount; ordinal++)
+	{
+		SemanticParameterDescriptor completion = signatures.getParameter(signature.id, ordinal);
+		if (((uint)completion.getFlags() & (uint)SemanticParameterFlags.GENERATED_COMPLETION) == 0) continue;
+		fixed SemanticTypeId[1] components = { inferred.type };
+		SemanticTypeCreateResult callback = semanticAsyncCompletionType(types, components[..]);
+		if (!callback.succeeded())
+			return signatureDescriptorFailure(SemanticSignatureDiagnosticCode.INVALID_SIGNATURE, signature, signature.resultSpan);
+		completion.type = callback.type;
+		if (!signatures.updateParameter(completion))
+			return signatureDescriptorFailure(SemanticSignatureDiagnosticCode.RESOURCE_LIMIT, signature, signature.resultSpan);
+		break;
+	}
+	return { OperationStatus.OK };
+}
