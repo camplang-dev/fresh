@@ -744,6 +744,161 @@ public escaped class SemanticTypeSystem
 		return this.declareSymbol(symbol, false, escapedStorage);
 	}
 
+	/// Gives an ABI projection its source type's representation and independent declaration name.
+	/// @remarks Field and relationship owners are materialized separately after every projected type exists.
+	public SemanticTypeCreateResult declareExportProjectionType(SymbolDescriptor symbol, SemanticTypeId source)
+	{
+		if (source.isNone() || (uint)source > this.typeCount)
+			return semanticTypeFailure(SemanticDiagnosticCode.INVALID_TYPE, source);
+		SemanticTypeDescriptor original = this.getType(source);
+		SemanticTypeCreateResult created = this.declareSymbol(symbol);
+		if (!created.succeeded()) return created;
+		SemanticTypeDescriptor* projected = this.typeRef(created.type);
+		const char[] name = projected.storedName;
+		*projected = original;
+		projected.id = created.type;
+		projected.symbol = symbol.id;
+		// Both names are retained by this type system's unchanged name store.
+		projected.storedName = (escaped const char[])name;
+		return created;
+	}
+
+	/// Declares a binder under its external owner, retaining its source ordinal and representation.
+	public SemanticTypeCreateResult declareExportProjectionGenericParameter(SymbolDescriptor symbol,
+		SemanticTypeId source)
+	{
+		SemanticTypeDescriptor original = this.getType(source);
+		if (original.kind != SemanticTypeKind.GENERIC_PARAMETER)
+			return semanticTypeFailure(SemanticDiagnosticCode.INVALID_GENERIC_ARGUMENT, source);
+		if ((uint)original.symbol == 0)
+		{
+			SemanticTypeId owner = this.findBySymbol(symbol.owner);
+			if (owner.isNone()) return semanticTypeFailure(SemanticDiagnosticCode.INVALID_GENERIC_ARGUMENT, source);
+			// Nominal binders are identified by their owning type and ordinal, not by a callable symbol.
+			original.id = default;
+			original.relatedType = owner;
+			return this.appendType(original);
+		}
+		SemanticTypeCreateResult created = this.addCallableGenericParameter(symbol, original.elementCount,
+			(SemanticGenericConstraint)original.componentStart, original.primitive);
+		if (created.succeeded()) this.typeRef(created.type).relatedType = this.findBySymbol(symbol.owner);
+		return created;
+	}
+
+	/// Replaces nominal references in an external signature or layout with their resolved export facades.
+	public SemanticTypeCreateResult exportProjectionType(SemanticTypeId source,
+		SemanticSignatureSet* signatures, uint depth = 0)
+	{
+		if (source.isNone()) return { OperationStatus.OK, source };
+		if (depth == 64) return semanticTypeFailure(SemanticDiagnosticCode.INVALID_TYPE, source);
+		SemanticTypeId retained = signatures.findExportProjectionType(source);
+		if (!retained.isNone()) return { OperationStatus.OK, retained };
+		SemanticTypeDescriptor original = this.getType(source);
+		if ((uint)original.symbol != 0)
+		{
+			SymbolId facade = signatures.findExportProjectionFacade(original.symbol);
+			return { OperationStatus.OK, (uint)facade == 0 ? source : this.findBySymbol(facade) };
+		}
+		// Bound-alias component counts index arms rather than the component type table.
+		if (original.kind == SemanticTypeKind.BOUND_INTEGER || original.kind == SemanticTypeKind.BOUND_TYPE
+			|| original.kind == SemanticTypeKind.GENERIC_PARAMETER)
+			return { OperationStatus.OK, source };
+		SemanticTypeDescriptor projected = original;
+		if (!original.relatedType.isNone())
+		{
+			SemanticTypeCreateResult related = this.exportProjectionType(original.relatedType, signatures, depth + 1);
+			if (!related.succeeded()) return related;
+			projected.relatedType = related.type;
+		}
+		within (this.ownerAllocator)
+		{
+			SemanticTypeId[] mapped = new SemanticTypeId[original.componentCount] finally delete;
+			if (original.componentCount != 0 && mapped.elements == null)
+				return semanticTypeFailure(SemanticDiagnosticCode.RESOURCE_LIMIT, source);
+			bool changed = projected.relatedType != original.relatedType;
+			for (uint index = 0; index < original.componentCount; index++)
+			{
+				SemanticTypeId component = this.getComponent(original.componentStart + index);
+				SemanticTypeCreateResult result = this.exportProjectionType(component, signatures, depth + 1);
+				if (!result.succeeded()) return result;
+				mapped[index] = result.type;
+				changed = changed || result.type != component;
+			}
+			if (!changed) return { OperationStatus.OK, source };
+			if (!this.components.reserve(original.componentCount))
+				return semanticTypeFailure(SemanticDiagnosticCode.RESOURCE_LIMIT, source);
+			projected.componentStart = this.components.count;
+			for (uint index = 0; index < original.componentCount; index++) this.components.append(mapped[index]);
+		}
+		projected.id = default;
+		SemanticTypeCreateResult created = this.appendType(projected);
+		if (created.succeeded() && !signatures.recordExportProjectionType(source, created.type))
+			return semanticTypeFailure(SemanticDiagnosticCode.RESOURCE_LIMIT, source);
+		return created;
+	}
+
+	/// Retains a projected nominal type's backing type and ordered alias alternatives after facades exist.
+	public OperationStatus completeExportProjectionType(SemanticTypeId source, SemanticTypeId target,
+		SemanticSignatureSet* signatures, SymbolIndex* symbols, SymbolId projection)
+	{
+		SemanticTypeDescriptor original = this.getType(source);
+		if (!original.relatedType.isNone())
+		{
+			SemanticTypeCreateResult related = this.exportProjectionType(original.relatedType, signatures);
+			if (!related.succeeded()) return related.status;
+			this.typeRef(target).relatedType = related.type;
+		}
+		uint count = this.aliasChoices.count;
+		for (uint index = 0; index < count; index++)
+		{
+			SemanticAliasChoice choice = *this.aliasChoices.at(index);
+			if (choice.aliasType != source) continue;
+			SemanticTypeCreateResult projected = { OperationStatus.OK, default };
+			if (!choice.target.isNone())
+			{
+				projected = this.exportProjectionType(choice.target, signatures);
+				if (!projected.succeeded()) return projected.status;
+			}
+			choice.aliasType = target;
+			choice.target = projected.type;
+			if (!(within (this.ownerAllocator) this.aliasChoices.append(choice))) return OperationStatus.RESOURCE_LIMIT;
+		}
+		if (original.kind == SemanticTypeKind.CLASS)
+		{
+			SemanticTypeId baseType = this.getBaseClass(source);
+			SemanticTypeDescriptor baseDeclaration = this.getType(baseType);
+			if (baseDeclaration.kind == SemanticTypeKind.GENERIC_INSTANCE)
+				baseDeclaration = this.getType(baseDeclaration.relatedType);
+			if ((uint)baseDeclaration.symbol != 0
+				&& (symbols.getSymbol((uint)baseDeclaration.symbol - 1).visibility == SymbolVisibility.EXPORT
+					|| (uint)signatures.findExportProjectionFacade(baseDeclaration.symbol) != 0))
+			{
+				SemanticTypeCreateResult projected = this.exportProjectionType(baseType, signatures);
+				if (!projected.succeeded()) return projected.status;
+				OperationStatus added = this.addClassBase(target, projected.type);
+				if (added != OperationStatus.OK) return added;
+			}
+			for (uint index = 0; index < signatures.getExportProjectionCount(); index++)
+			{
+				SemanticExportProjectionDescriptor selection = signatures.getExportProjection(index);
+				if (selection.projection != projection || selection.kind != SemanticExportProjectionKind.INTERFACE) continue;
+				SemanticTypeCreateResult projected = this.exportProjectionType(this.findBySymbol(selection.source), signatures);
+				if (!projected.succeeded()) return projected.status;
+				OperationStatus added = this.addInterfaceImplementation(target, projected.type);
+				if (added != OperationStatus.OK) return added;
+			}
+		}
+		return OperationStatus.OK;
+	}
+
+	/// Copies one field into a projected ABI type, retaining its storage and availability policy.
+	public OperationStatus appendExportProjectionField(SemanticTypeId owner, SymbolId symbol,
+		SemanticFieldDescriptor source, const char[] name, SemanticTypeId type)
+	{
+		return this.addFieldCore(owner, symbol, name, type, source.requirement(),
+			source.staticMember, source.constant, source.escapedStorage, source.interfaceSlot, source.externStorage);
+	}
+
 	/// Makes the compiler-created nominal type [owner], the state of a generic generator, generic
 	/// over [parameters], the generic parameters of that generator in declaration order.
 	/// @remarks The state shares the generator's parameter types instead of declaring its own, so
