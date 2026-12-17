@@ -400,11 +400,13 @@ directory; build-file paths are relative to that build file and conditional
 directives use its final configuration. Selected raw-file contents join native
 build fingerprints. The option requires a native target.
 
-Repeat `--runtime-path DIRECTORY` on the command line, in a build file, or in a `#build` directive to add loader
-search directories to native executables and shared libraries on Linux and macOS. Paths starting with `$ORIGIN`,
+Repeat `--runtime-path DIRECTORY` on the command line, in a build file, or in a `#build` directive to search for
+WIR modules in that order. The same option adds loader search directories to native executables and shared
+libraries on Linux and macOS. Paths starting with `$ORIGIN`,
 `@loader_path`, or `@executable_path` pass through to the linker. Other relative paths are resolved from the working
 directory, build file, or source file that supplies the option. The generated C99 Makefile carries the same explicit
-paths for Linux and macOS. Loader-relative forms apply to their corresponding platform. Windows ignores this option.
+paths for Linux and macOS. Loader-relative forms apply to their corresponding platform. Windows uses these
+directories for WIR modules only.
 A native build warns once for each external shared-library path it cannot reach through the output's loader search.
 On macOS this check uses the library's install name. If no inspection tool is available, use verbose output to see
 that the check was skipped.
@@ -522,7 +524,10 @@ source values report both locations, and repeatable options accumulate.
   binds the interface a compiled `.wir` records. Calls become module imports;
   the file is never rebuilt. Missing, corrupt, incompatible or nameless images,
   a project passed to `-r`, and duplicate module names are errors naming the
-  input and the fix. Content hashes join build fingerprints. `run` and `test`
+  input and the fix. Its module dependencies resolve from explicit `--reference` files,
+  then beside the importing image, then in each `--runtime-path` directory. The image
+  records module names and interface versions. Project references and restored packages
+  supply their own paths. Content hashes join build fingerprints. `run` and `test`
   load implementation references beside the program; API-only references supply
   declarations and are excluded from executable loading.
 - `--use NAME[@VERSION][:static|:shared|:api]` binds a locked installed package. The CLI
@@ -793,9 +798,9 @@ controlled OS arguments and captured streams without a host script.
 
 `campc run FILE.wir [-- ARG ...]` uses the entry recorded by the compiler in the image. Rebuild
 images that lack the entry record with the current compiler. A saved program accepts the same
-arguments as a project run. It loads the modules the image imports from, as a run of the project does: the `-r` files named on
-the command line, and `std.wir` when the image imports `std`, found by the lookup above (`CAMP_HOME`, `campc.ini`, the
-installation beside `bin`). It reads the `camp.imports` lines of the image and of every module it loads, and accepts
+arguments as a project run. Each imported module resolves from the files named with `--reference`, beside the image
+that imports it, or in the `--runtime-path` directories in order. An import of `std` can also use the installation lookup
+above (`CAMP_HOME`, `campc.ini`, the installation beside `bin`). It reads the `camp.imports` lines of the image and of every module it loads, and accepts
 `--import` for the consumer's providers; see *Native providers of an image*. A run that ends in a trap prints the trap's
 sentence after the status line, as `run PROJECT` does.
 
