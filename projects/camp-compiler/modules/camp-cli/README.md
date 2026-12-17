@@ -222,6 +222,11 @@ straight from the package's `.wir`, builds no library and creates no folder. The
 associations and naming plan from that image. Portable C preparation retains conditional API declarations rather
 than selecting the current host.
 
+Use `--reference FILE.wir` with a saved declaration-only interface and
+`--link PATH` with its existing native library when the producer sources are
+unavailable. Keep bindings used by one project in its ordinary source, or
+publish reusable declarations from an `--api-only` module.
+
 Native builds of everything the build's own projects do not make go side by side in one flat folder of the root
 consumer's target folder: `build/deps/<module>[_<version>]_<static|shared>/`. An installed package adds its version, a path-named `.wir` or the bundled library adds none. Nothing nests, so a
 shared package's private dependencies sit beside it rather than inside it. A folder is the artifact directory itself:
