@@ -25,6 +25,10 @@ public struct LoweringAbiConstant
 	long bits;
 	uint firstStep;
 	uint stepCount;
+	/// A text constant has no scalar: its UTF-8 bytes are [textLength] bytes of the surface's text from [textStart].
+	bool text;
+	uint textStart;
+	uint textLength;
 }
 
 /// Owns the layouts and signatures needed to write one module's public C header.
@@ -35,6 +39,7 @@ public escaped class LoweringAbiSurface
 	Table<LoweringAbiCallable> callables;
 	Table<LoweringAbiParameter> parameters;
 	Table<LoweringAbiConstant> constants;
+	Table<byte> text;
 
 	internal LoweringAbiSurface(within this.allocator)
 	{
@@ -49,6 +54,7 @@ public escaped class LoweringAbiSurface
 			this.callables.release();
 			this.parameters.release();
 			this.constants.release();
+			this.text.release();
 		}
 	}
 
@@ -59,6 +65,9 @@ public escaped class LoweringAbiSurface
 	public LoweringAbiParameter getParameter(uint index) => *this.parameters.at(index);
 	public uint getConstantCount() => this.constants.count;
 	public LoweringAbiConstant getConstant(uint index) => *this.constants.at(index);
+	/// Borrows the UTF-8 bytes of a text constant.
+	public const byte[] getConstantText(LoweringAbiConstant constant) => constant.textLength == 0 ? default
+		: { .elements = this.text.at(constant.textStart), .length = constant.textLength };
 }
 
 /// Collects ABI types from already-bound declarations, including declarations bound from a package.
@@ -106,7 +115,13 @@ bool collectScalarAbiSurface(ScalarLoweringState* state, ModuleId module, Loweri
 	for (uint index = 0; index < state.signatures.getSignatureCount(); index++)
 	{
 		SemanticSignatureDescriptor signature = state.signatures.getSignatureAt(index);
-		if (((uint)signature.getFlags() & (uint)SemanticCallableFlags.EXTERN) == 0
+		// The native function of an extern class constructor or destructor is the generated `create` or `destroy`
+		// that calls make, not the written declaration, so only the helper is part of the interface.
+		bool lifecycle = scalarIsExternClassLifecycle(state, signature);
+		bool written = ((uint)signature.getFlags() & (uint)SemanticCallableFlags.EXTERN) != 0
+			&& signature.getKind() != SemanticCallableKind.CONSTRUCTOR
+			&& signature.getKind() != SemanticCallableKind.DESTRUCTOR;
+		if ((!written && !lifecycle)
 			|| ((uint)signature.getFlags() & (uint)SemanticCallableFlags.ABSTRACT) != 0
 			|| state.symbols.getDocumentModule(signature.getDocument()) != module
 			|| !semanticSymbolIsLinkable(state.symbols, signature.getSymbol()))
@@ -115,6 +130,23 @@ bool collectScalarAbiSurface(ScalarLoweringState* state, ModuleId module, Loweri
 			return false;
 	}
 	return true;
+}
+
+/// Reports whether [signature] is the generated `create` or `destroy` of an `extern class` constructor or destructor.
+bool scalarIsExternClassLifecycle(ScalarLoweringState* state, SemanticSignatureDescriptor signature)
+{
+	if (scalarIsExternClassDestroy(state, signature.getSymbol()))
+		return true;
+	if (((uint)signature.getFlags() & (uint)SemanticCallableFlags.GENERATED) == 0
+		|| ((uint)signature.getFlags() & (uint)SemanticCallableFlags.STATIC) == 0)
+		return false;
+	SymbolDescriptor symbol = scalarFindSymbol(state, signature.getSymbol());
+	if (symbol.getContract().getOrigin() != SymbolOriginKind.DECLARATION_EXPANSION
+		|| symbol.getName().compareTo("create") != 0)
+		return false;
+	SemanticSignatureId source = state.signatures.findBySymbol(symbol.getContract().getSourceOrigin());
+	return !source.isNone() && state.signatures.getSignature(source).getKind() == SemanticCallableKind.CONSTRUCTOR
+		&& ((uint)state.signatures.getSignature(source).getFlags() & (uint)SemanticCallableFlags.EXTERN) != 0;
 }
 
 bool collectScalarAbiCallable(ScalarLoweringState* state, SemanticSignatureDescriptor signature,
@@ -137,7 +169,8 @@ bool collectScalarAbiCallable(ScalarLoweringState* state, SemanticSignatureDescr
 			shapes[first++] = { receiver.getType(), scalar };
 		}
 	}
-	if (first == 0 && scalarSignatureHasImplicitReceiver(state, signature))
+	if (first == 0 && (scalarSignatureHasImplicitReceiver(state, signature)
+		|| scalarIsExternClassDestroy(state, signature.getSymbol())))
 	{
 		SemanticTypeId receiver = state.types.findBySymbol(signature.getOwner());
 		LoweringScalarType scalar;
@@ -158,6 +191,28 @@ bool collectScalarAbiCallable(ScalarLoweringState* state, SemanticSignatureDescr
 	return surface.callables.append({ signature.getId(), resultType, result, offset, count });
 }
 
+/// Decodes the text constant [constant] into [surface] as the bytes of the string it holds.
+bool scalarAppendAbiText(ScalarLoweringState* state, SemanticConstantDescriptor constant, LoweringAbiSurface* surface,
+	LoweringAbiConstant* projected, within Allocator* allocator)
+{
+	const char[] literal = state.constants.getConstantText(constant);
+	// A character of a literal never decodes to more bytes than it takes in the source text.
+	byte[] decoded = new byte[literal.length];
+	finally { delete decoded; }
+	if (literal.length != 0 && decoded.elements == null)
+		return false;
+	uint length = semanticDecodeStringLiteralUtf8(literal, decoded);
+	if (length == uint.MAX)
+		return false;
+	projected.text = true;
+	projected.textStart = surface.text.count;
+	projected.textLength = length;
+	for (uint index = 0; index < length; index++)
+		if (!surface.text.append(decoded[index]))
+			return false;
+	return true;
+}
+
 bool collectScalarAbiConstants(ScalarLoweringState* state, ModuleId module, LoweringAbiSurface* surface,
 	within Allocator* allocator)
 {
@@ -172,7 +227,11 @@ bool collectScalarAbiConstants(ScalarLoweringState* state, ModuleId module, Lowe
 			continue;
 		LoweringAbiConstant projected = { .symbol = constant.symbol };
 		if (constant.kind == SemanticConstantKind.TEXT)
+		{
+			if (!scalarAppendAbiText(state, constant, surface, &projected) || !surface.constants.append(projected))
+				return false;
 			continue;
+		}
 		if (!scalarClassifyType(state, constant.type, out projected.scalar))
 			return false;
 		if (constant.residual && !constant.programInvalid && constant.programLength != 0)
