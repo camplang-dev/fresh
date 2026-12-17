@@ -195,6 +195,9 @@ internal escaped class TestsuiteCrossModulePlan
 	fixed string[TESTSUITE_CROSS_MAX_FILES] names;
 	/// The build paths a project references, directly or not, one per line.
 	fixed string[TESTSUITE_CROSS_MAX_FILES] dependencies;
+	/// Direct shared edges from each helper. The root's list is stored separately.
+	fixed string[TESTSUITE_CROSS_MAX_FILES] sharedDependencies;
+	string rootSharedDependencies;
 
 	TestsuiteCrossModulePlan(within this.allocator)
 	{
@@ -209,8 +212,25 @@ internal escaped class TestsuiteCrossModulePlan
 				delete this.paths[index];
 				delete this.names[index];
 				delete this.dependencies[index];
+				delete this.sharedDependencies[index];
 			}
+		within (this.ownerAllocator) delete this.rootSharedDependencies;
 	}
+}
+
+// The original graph selects the same interface in both the project and prebuilt-image runs.
+escaped string collectTestsuiteSharedDependencies(BuildGraph* graph, uint module, within Allocator* allocator)
+{
+	List<char>* paths = new List<char>() finally delete;
+	if (paths == null) return null;
+	for (uint reference = 0; reference < graph.getReferenceCount(module); reference++)
+	{
+		if (graph.getReferenceMode(module, reference) != DependencyLinkMode.SHARED) continue;
+		paths.addRange(graph.getReference(module, reference));
+		paths.add('\n');
+	}
+	char[] flat = paths.copyArray() finally delete;
+	return copyTestsuiteProjectText(flat);
 }
 
 /// Plans the build of every project below the golden root, dependencies first, from the unmodified files.
@@ -254,8 +274,15 @@ void planTestsuiteCrossModule(
 		for (uint module = 0; module < count; module++)
 		{
 			BuildModuleDescriptor descriptor = graph.getModule(module);
-			if (done[module] || descriptor.buildPath.compareTo(rootPath) == 0)
+			if (done[module]) continue;
+			if (descriptor.buildPath.compareTo(rootPath) == 0)
+			{
+				done[module] = true;
+				plan.rootSharedDependencies = within (plan.ownerAllocator) collectTestsuiteSharedDependencies(graph, module);
+				if (plan.rootSharedDependencies == null)
+					fail("golden infrastructure failure: unable to retain the root's shared dependencies");
 				continue;
+			}
 			bool ready = true;
 			for (uint target = 0; target < count; target++)
 				if (module != target && reach[module * TESTSUITE_CROSS_MAX_FILES + target] && !done[target]
@@ -285,11 +312,13 @@ void planTestsuiteCrossModule(
 			string keptName = within (plan.ownerAllocator) copyTestsuiteProjectText(name);
 			char[] flatNeeded = needed.copyArray() finally delete;
 			string keptDependencies = within (plan.ownerAllocator) copyTestsuiteProjectText(flatNeeded);
-			if (keptPath == null || keptName == null || keptDependencies == null)
+			string shared = within (plan.ownerAllocator) collectTestsuiteSharedDependencies(graph, module);
+			if (keptPath == null || keptName == null || keptDependencies == null || shared == null)
 				fail("golden infrastructure failure: unable to allocate the build plan");
 			plan.paths[plan.count] = keptPath;
 			plan.names[plan.count] = keptName;
 			plan.dependencies[plan.count] = keptDependencies;
+			plan.sharedDependencies[plan.count] = shared;
 			plan.count++;
 			planned++;
 		}
@@ -334,6 +363,48 @@ void deleteTestsuiteKindTexts(TestsuiteCrossModuleFiles* files, string[] kindTex
 	for (uint index = 0; index < files.count; index++)
 		if (wir && files.builds[index])
 			delete (escaped string)kindTexts[index];
+}
+
+void releaseTestsuiteSharedViews(string[] text)
+{
+	for (uint index = 0; index < text.length; index++) delete text[index];
+}
+
+void selectTestsuiteSharedViews(CompilationCompiledModule[] modules, const char[] sharedPaths,
+	string[] text, within Allocator* allocator, thrown Assertion*)
+{
+	uint start = 0;
+	for (uint end = 0; end < sharedPaths.length; end++)
+	{
+		if (sharedPaths[end] != '\n') continue;
+		const char[] path = sharedPaths[start..end];
+		start = end + 1;
+		for (uint index = 0; index < modules.length; index++)
+		{
+			if (modules[index].buildPath.compareTo(path) != 0) continue;
+			CompilerMetadataOpenResult opened = CompilerService.openMetadata(modules[index].image);
+			CompilerMetadataArtifact* artifact = opened.getArtifact() finally delete;
+			if (!opened.succeeded())
+				fail("golden infrastructure failure: unable to open a shared module's metadata");
+			escaped byte[] bytes = default;
+			CompilerMetadataSourceResult projected = artifact.createCampSource(out bytes,
+				{ .exportedOnly = true, .forBinding = true, .settleFlags = true });
+			finally { delete bytes; }
+			if (!projected.succeeded())
+				fail("golden infrastructure failure: unable to print a shared module's exported interface");
+			char[] characters = new char[bytes.length] finally delete;
+			if (bytes.length != 0 && characters.elements == null)
+				fail("golden infrastructure failure: unable to allocate a shared module's interface");
+			for (uint at = 0; at < bytes.length; at++) characters[at] = (char)bytes[at];
+			text[index] = copyTestsuiteProjectText(characters);
+			if (text[index] == null)
+				fail("golden infrastructure failure: unable to retain a shared module's interface");
+			modules[index].projection = (escaped const char[])text[index];
+			modules[index].referenceView = CompilationReferenceView.EXPORTED;
+			modules[index].settledConfiguration = true;
+			break;
+		}
+	}
 }
 
 /// Runs one cross-module golden once, with its projects referenced as [source] projects or as built `.wir` files.
@@ -403,9 +474,14 @@ escaped char[] captureTestsuiteCrossModuleOnce(
 		if (flagged == null)
 			fail("golden infrastructure failure: a project of the plan has no build file");
 		finally { delete flagged; }
+		CompilationCompiledModule[] helperModules = references.select(plan.dependencies[helper]);
+		fixed string[TESTSUITE_CROSS_MAX_FILES] sharedText = default;
+		finally { releaseTestsuiteSharedViews(sharedText[..]); }
+		selectTestsuiteSharedViews(helperModules, plan.sharedDependencies[helper], sharedText[..]);
 		CompilerDiagnosticSet* failed = null;
 		OperationStatus status = references.build(service, { .inputs = inputs[..seen], .betaRoot = "beta",
-			.rootBuildPath = plan.paths[helper] }, plan.names[helper], plan.dependencies[helper], out failed);
+			.rootBuildPath = plan.paths[helper], .compiledModules = helperModules },
+			plan.names[helper], plan.dependencies[helper], out failed);
 		if (status != OK)
 		{
 			List<char>* report = new List<char>() finally delete;
@@ -430,8 +506,12 @@ escaped char[] captureTestsuiteCrossModuleOnce(
 	if (flaggedRoot == null)
 		fail("golden infrastructure failure: the golden folder has no root build file");
 	finally { delete flaggedRoot; }
+	CompilationCompiledModule[] rootModules = references.list();
+	fixed string[TESTSUITE_CROSS_MAX_FILES] rootSharedText = default;
+	finally { releaseTestsuiteSharedViews(rootSharedText[..]); }
+	selectTestsuiteSharedViews(rootModules, plan.rootSharedDependencies, rootSharedText[..]);
 	CompilationResult compiled = service.compileRequest({ .inputs = inputs[..files.count], .betaRoot = "beta",
-		.rootBuildPath = rootPath, .compiledModules = references.list(), .verifyOutput = true });
+		.rootBuildPath = rootPath, .compiledModules = rootModules, .verifyOutput = true });
 	return captureTestsuiteProjectResult(compiled, inputs[..files.count], mode, virtualDirectory);
 }
 
