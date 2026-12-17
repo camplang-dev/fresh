@@ -1,0 +1,281 @@
+namespace Camp;
+
+struct SemanticProjectionMemberNames
+{
+	fixed char[SEMANTIC_SIGNATURE_TEXT_CAPACITY] source;
+	fixed char[SEMANTIC_SIGNATURE_TEXT_CAPACITY] external;
+	uint sourceLength;
+	uint externalLength;
+}
+
+// All consumers retain these identities rather than interpreting the export syntax independently.
+internal SemanticSignatureBindResult bindSemanticExportProjections(SymbolIndexInput[] inputs,
+	SymbolIndex* symbols, SemanticTypeSystem* types, SemanticSignatureSet* signatures)
+{
+	for (uint index = 0; index < symbols.getSymbolCount(); index++)
+	{
+		SymbolDescriptor projection = symbols.getSymbol(index);
+		if (projection.kind != SymbolKind.EXPORT_PROJECTION) continue;
+		SyntaxTree* tree = signatureSourceTree(inputs, projection.document);
+		const char[] targetPath = symbols.getProjectionTarget(projection.id);
+		SymbolLookupResult target = semanticLookupProjectionTarget(symbols, tree, projection, targetPath);
+		SyntaxNodeDescriptor declaration = signatureSourceNode(tree, projection.span,
+			SyntaxNodeKind.EXPORT_PROJECTION_DECLARATION);
+		if ((uint)declaration.id == 0)
+			declaration = signatureSourceNode(tree, projection.span, SyntaxNodeKind.EXPORT_DECLARATION);
+		if (!target.succeeded() || (uint)declaration.id == 0
+			|| !semanticProjectionTargetIsPublic(symbols, projection, target.symbol)
+			|| !semanticProjectionTargetHasContract(inputs, signatures, target.symbol)
+			|| target.symbol.kind == SymbolKind.NAMESPACE || target.symbol.kind == SymbolKind.IMPORT
+			|| target.symbol.kind == SymbolKind.EXPORT_PROJECTION)
+			return semanticProjectionFailure(signatures, projection);
+		for (uint previous = 0; previous < signatures.getExportProjectionCount(); previous++)
+		{
+			SemanticExportProjectionDescriptor earlier = signatures.getExportProjection(previous);
+			if (earlier.kind != SemanticExportProjectionKind.DECLARATION || earlier.source != target.symbol.id)
+				continue;
+			SymbolDescriptor statement = symbols.getSymbol((uint)earlier.projection - 1);
+			if (symbols.getDocumentModule(statement.document) == symbols.getDocumentModule(projection.document))
+				return semanticProjectionFailure(signatures, projection);
+		}
+		SyntaxNodeDescriptor members = default;
+		SyntaxNodeDescriptor interfaces = default;
+		for (uint childIndex = 0; childIndex < declaration.childCount; childIndex++)
+		{
+			SyntaxChildDescriptor child = default;
+			if (!tree.getChild(declaration.id, childIndex, out child) || child.kind != SyntaxChildKind.NODE)
+				continue;
+			if (child.node.kind == SyntaxNodeKind.EXPORT_PROJECTION_MEMBER_BLOCK) members = child.node;
+			else if (child.node.kind == SyntaxNodeKind.TYPE_LIST) interfaces = child.node;
+		}
+		bool explicitMembers = (uint)members.id != 0;
+		uint availability = symbols.conjoinAvailability(projection.contract.getAvailability(),
+			target.symbol.contract.getAvailability());
+		if (availability == uint.MAX) return semanticProjectionFailure(signatures, projection, true);
+		if (!signatures.appendExportProjection({ projection.id, target.symbol.id, projection.owner,
+			SemanticExportProjectionKind.DECLARATION, explicitMembers, availability }, projection.name,
+			targetPath))
+			return semanticProjectionFailure(signatures, projection, true);
+		bool type = semanticProjectionIsType(target.symbol.kind);
+		if ((!type && (explicitMembers || (uint)interfaces.id != 0))
+			|| (explicitMembers && !semanticBindProjectionMembers(inputs, tree, members, projection,
+				target.symbol, symbols, signatures, availability))
+			|| (!explicitMembers && type && !semanticBindBareProjectionMembers(inputs, projection,
+				target.symbol, symbols, signatures, availability))
+			|| ((uint)interfaces.id != 0 && !semanticBindProjectionInterfaces(tree, interfaces,
+				projection, target.symbol, symbols, types, signatures, availability)))
+			return semanticProjectionFailure(signatures, projection);
+	}
+	return { OperationStatus.OK };
+}
+
+scoped(symbols, path) SymbolLookupResult semanticLookupProjectionTarget(SymbolIndex* symbols,
+	SyntaxTree* tree, SymbolDescriptor projection, const char[] path)
+{
+	if (tree == null || path.length == 0) return { OperationStatus.NOT_FOUND };
+	SemanticNameScope scope = default;
+	semanticBeginNameScope(&scope, projection.owner, projection.document);
+	SemanticNameReference name = default;
+	if (path.length >= 8 && semanticTextEquals(path[..8], "global::"))
+	{
+		name.rooted = true;
+		path = path[8..];
+	}
+	uint ownerLength = (uint)path.length;
+	for (uint index = 0; index < path.length; index++)
+	{
+		if (path[index] == '.')
+		{
+			ownerLength = index;
+			break;
+		}
+		if (path[index] == ':' && index + 1 < path.length && path[index + 1] == ':')
+		{
+			name.nameStart = index + 2;
+			index++;
+		}
+	}
+	name.text = (escaped const char[])path[..ownerLength];
+	semanticResolveQualifier(symbols, tree, &scope, &name);
+	SymbolLookupResult found = semanticLookupVisibleName(symbols, tree, &scope, name.getName());
+	if (!found.succeeded() || ownerLength == path.length)
+		return found;
+	SymbolLookupResult member = symbols.lookup(found.symbol.id, path[ownerLength + 1..], projection.document);
+	return member.succeeded() && member.symbol.getDeclarationForm() == SymbolDeclarationForm.OUT_OF_SCOPE_STATIC_MEMBER
+		? member : { OperationStatus.NOT_FOUND };
+}
+
+bool semanticProjectionTargetIsPublic(SymbolIndex* symbols, SymbolDescriptor projection, SymbolDescriptor target)
+{
+	return target.visibility == SymbolVisibility.PUBLIC
+		|| target.visibility == SymbolVisibility.EXPORT
+			&& symbols.getDocumentModule(target.document) != symbols.getDocumentModule(projection.document);
+}
+
+bool semanticProjectionTargetHasContract(SymbolIndexInput[] inputs, SemanticSignatureSet* signatures, SymbolDescriptor target)
+{
+	if (semanticProjectionIsType(target.kind) || target.kind == SymbolKind.ALIAS || target.kind == SymbolKind.ENUM_VALUE
+		|| !signatures.findBySymbol(target.id).isNone())
+		return true;
+	SyntaxTree* tree = signatureSourceTree(inputs, target.document);
+	if (tree == null) return false;
+	SyntaxNodeDescriptor declaration = signatureSourceNode(tree, target.span, SyntaxNodeKind.MEMBER_DECLARATION);
+	return (uint)declaration.id != 0 && tree.nodeContainsWord(declaration.id, SyntaxWord.INLINE);
+}
+
+SemanticSignatureBindResult semanticProjectionFailure(SemanticSignatureSet* signatures,
+	SymbolDescriptor projection, bool resource = false)
+{
+	SemanticSignatureBindResult failure = signatureSourceFailure(resource
+		? SemanticSignatureDiagnosticCode.RESOURCE_LIMIT : SemanticSignatureDiagnosticCode.INVALID_EXPORT_SURFACE,
+		projection.document, projection.span);
+	signatureRecordFailure(signatures, failure);
+	return failure;
+}
+
+bool semanticProjectionIsType(SymbolKind kind) => kind == SymbolKind.STRUCT || kind == SymbolKind.CLASS
+	|| kind == SymbolKind.INTERFACE || kind == SymbolKind.ENUM || kind == SymbolKind.NEWTYPE
+	|| kind == SymbolKind.PARAMS_TYPE;
+
+bool semanticProjectionMemberIsVisible(SymbolDescriptor member, SymbolDescriptor owner) =>
+	member.visibility == SymbolVisibility.PUBLIC || member.visibility == SymbolVisibility.EXPORT
+	|| owner.kind == SymbolKind.INTERFACE || member.kind == SymbolKind.ENUM_VALUE;
+
+bool semanticBindBareProjectionMembers(SymbolIndexInput[] inputs, SymbolDescriptor projection, SymbolDescriptor owner,
+	SymbolIndex* symbols, SemanticSignatureSet* signatures, uint ownerAvailability)
+{
+	for (uint index = 0; index < symbols.getSymbolCount(); index++)
+	{
+		SymbolDescriptor member = symbols.getSymbol(index);
+		if (member.owner != owner.id || !member.contract.isCampAddressable()
+			|| member.kind == SymbolKind.GENERIC_PARAMETER || !semanticProjectionMemberIsVisible(member, owner)
+			|| member.getDeclarationForm() == SymbolDeclarationForm.OUT_OF_SCOPE_STATIC_MEMBER
+			|| !semanticProjectionTargetHasContract(inputs, signatures, member))
+			continue;
+		SemanticSignatureId callable = signatures.findBySymbol(member.id);
+		bool destructor = !callable.isNone()
+			&& signatures.getSignature(callable).getKind() == SemanticCallableKind.DESTRUCTOR;
+		fixed char[SEMANTIC_SIGNATURE_TEXT_CAPACITY] source = default;
+		uint length = 0;
+		if (destructor) source[length++] = '~';
+		if (member.getName().length > source.length - length) return false;
+		foreach (char character in member.getName()) source[length++] = character;
+		uint availability = symbols.conjoinAvailability(ownerAvailability, member.contract.getAvailability());
+		if (availability == uint.MAX || !signatures.appendExportProjection({ projection.id, member.id, owner.id,
+			SemanticExportProjectionKind.MEMBER, false, availability }, source[..length], source[..length])) return false;
+	}
+	return true;
+}
+
+bool semanticBindProjectionMembers(SymbolIndexInput[] inputs, SyntaxTree* tree, SyntaxNodeDescriptor block,
+	SymbolDescriptor projection, SymbolDescriptor owner, SymbolIndex* symbols, SemanticSignatureSet* signatures,
+	uint ownerAvailability)
+{
+	for (uint index = 0; index < block.childCount; index++)
+	{
+		SyntaxChildDescriptor child = default;
+		if (!tree.getChild(block.id, index, out child) || child.kind != SyntaxChildKind.NODE
+			|| child.node.kind != SyntaxNodeKind.EXPORT_PROJECTION_MEMBER)
+			continue;
+		SemanticProjectionMemberNames names = default;
+		if (!semanticProjectionReadMemberNames(tree, child.node, &names)) return false;
+		SymbolDescriptor found = default;
+		for (uint memberIndex = 0; memberIndex < symbols.getSymbolCount(); memberIndex++)
+		{
+			SymbolDescriptor member = symbols.getSymbol(memberIndex);
+			if (member.owner != owner.id || !semanticProjectionMemberIsVisible(member, owner)
+				|| !member.contract.isCampAddressable() || member.getDeclarationForm() == SymbolDeclarationForm.OUT_OF_SCOPE_STATIC_MEMBER
+				|| !semanticProjectionTargetHasContract(inputs, signatures, member)) continue;
+			SemanticSignatureId callable = signatures.findBySymbol(member.id);
+			const char[] name = member.name;
+			if (!callable.isNone() && member.kind == SymbolKind.OVERLOAD)
+				name = signatures.getSignature(callable).getCallableName();
+			bool destructor = !callable.isNone()
+				&& signatures.getSignature(callable).getKind() == SemanticCallableKind.DESTRUCTOR;
+			if (destructor ? names.sourceLength == 0 || names.source[0] != '~'
+				|| name.compareTo(names.source[1..names.sourceLength]) != 0
+				: name.compareTo(names.source[..names.sourceLength]) != 0) continue;
+			if ((uint)found.id != 0) return false;
+			found = member;
+		}
+		if ((uint)found.id == 0) return false;
+		for (uint previous = 0; previous < signatures.getExportProjectionCount(); previous++)
+		{
+			SemanticExportProjectionDescriptor earlier = signatures.getExportProjection(previous);
+			if (earlier.projection == projection.id && earlier.kind == SemanticExportProjectionKind.MEMBER
+				&& (earlier.source == found.id || earlier.name.compareTo(names.external[..names.externalLength]) == 0))
+				return false;
+		}
+		uint availability = symbols.conjoinAvailability(ownerAvailability, found.contract.getAvailability());
+		if (availability == uint.MAX || !signatures.appendExportProjection({ projection.id, found.id, owner.id,
+			SemanticExportProjectionKind.MEMBER, false, availability }, names.external[..names.externalLength], names.source[..names.sourceLength]))
+			return false;
+	}
+	return true;
+}
+
+bool semanticProjectionReadMemberNames(SyntaxTree* tree, SyntaxNodeDescriptor member,
+	SemanticProjectionMemberNames* names)
+{
+	LexedDocument* lexical = tree.getLexedDocumentAt(member.span.start);
+	uint end = bodyTokenIndexAtOrAfter(lexical, member.span.start + member.span.length);
+	bool external = false;
+	for (uint index = bodyTokenIndexAtOrAfter(lexical, member.span.start); index < end; index++)
+	{
+		SyntaxToken token = default;
+		lexical.getToken(index, out token);
+		if (signatureTokenEquals(tree, token, "as"))
+		{
+			external = true;
+			continue;
+		}
+		char[] destination = external ? names.external[..] : names.source[..];
+		uint length = external ? names.externalLength : names.sourceLength;
+		uint copied = 0;
+		if (token.span.length > destination.length - length
+			|| tree.copySource(token.span, destination[length..], out copied) != OperationStatus.OK)
+			return false;
+		if (external) names.externalLength += token.span.length;
+		else names.sourceLength += token.span.length;
+	}
+	if (!external)
+	{
+		names.externalLength = names.sourceLength;
+		for (uint index = 0; index < names.sourceLength; index++) names.external[index] = names.source[index];
+	}
+	return names.sourceLength != 0 && names.externalLength != 0;
+}
+
+bool semanticBindProjectionInterfaces(SyntaxTree* tree, SyntaxNodeDescriptor list,
+	SymbolDescriptor projection, SymbolDescriptor owner, SymbolIndex* symbols, SemanticTypeSystem* types,
+	SemanticSignatureSet* signatures, uint ownerAvailability)
+{
+	if (owner.kind != SymbolKind.CLASS && owner.kind != SymbolKind.STRUCT) return false;
+	for (uint index = 0; index < list.childCount; index++)
+	{
+		SyntaxChildDescriptor child = default;
+		if (!tree.getChild(list.id, index, out child) || child.kind != SyntaxChildKind.NODE) continue;
+		fixed char[SEMANTIC_SIGNATURE_TEXT_CAPACITY] text = default;
+		uint length = 0;
+		LexedDocument* lexical = tree.getLexedDocumentAt(child.node.span.start);
+		uint end = bodyTokenIndexAtOrAfter(lexical, child.node.span.start + child.node.span.length);
+		for (uint tokenIndex = bodyTokenIndexAtOrAfter(lexical, child.node.span.start); tokenIndex < end; tokenIndex++)
+		{
+			SyntaxToken token = default;
+			lexical.getToken(tokenIndex, out token);
+			uint copied = 0;
+			if (token.span.length > text.length - length
+				|| tree.copySource(token.span, text[length..], out copied) != OperationStatus.OK) return false;
+			length += token.span.length;
+		}
+		SymbolLookupResult target = semanticLookupProjectionTarget(symbols, tree, projection, text[..length]);
+		if (!target.succeeded() || target.symbol.kind != SymbolKind.INTERFACE
+			|| !types.implementsInterface(types.findBySymbol(owner.id), types.findBySymbol(target.symbol.id)))
+			return false;
+		uint availability = symbols.conjoinAvailability(ownerAvailability, target.symbol.contract.getAvailability());
+		if (availability == uint.MAX || !signatures.appendExportProjection({ projection.id, target.symbol.id, owner.id,
+			SemanticExportProjectionKind.INTERFACE, false, availability }, text[..length], text[..length]))
+			return false;
+	}
+	return true;
+}
