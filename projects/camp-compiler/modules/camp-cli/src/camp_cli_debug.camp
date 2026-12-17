@@ -15,9 +15,13 @@ public escaped class CampCliDebugProgram
 	escaped CompilerService* service;
 	escaped Workspace* workspace;
 	escaped Compilation* compilation;
+	escaped CompilerWirFileExecution* scopedExecution;
 	// The builds of the referenced projects, with the module name each was loaded under, dependencies first.
 	fixed escaped Compilation*[CAMP_CLI_DEBUG_MAX_REFERENCES] referenceCompilations;
 	fixed escaped string[CAMP_CLI_DEBUG_MAX_REFERENCES] referenceNames;
+	fixed escaped string[CAMP_CLI_DEBUG_MAX_REFERENCES] referenceImages;
+	fixed escaped string[CAMP_CLI_DEBUG_MAX_REFERENCES] referenceScopes;
+	fixed uint[CAMP_CLI_DEBUG_MAX_REFERENCES] referenceInputs;
 	uint referenceCount;
 	fixed escaped string[CAMP_CLI_DEBUG_MAX_PATHS] logicalPaths;
 	fixed escaped string[CAMP_CLI_DEBUG_MAX_PATHS] physicalPaths;
@@ -40,7 +44,10 @@ public escaped class CampCliDebugProgram
 			{
 				releaseCompilation(this.referenceCompilations[index]);
 				delete this.referenceNames[index];
+				delete this.referenceImages[index];
+				delete this.referenceScopes[index];
 			}
+			releaseCompilerWirFileExecution(this.scopedExecution);
 			releaseCompilation(this.compilation);
 			releaseWorkspace(this.workspace);
 			releaseCompilerService(this.service);
@@ -66,14 +73,24 @@ public escaped class CampCliDebugProgram
 	public scoped(this) const char[] getReferenceName(uint index) =>
 		index < this.referenceCount ? this.referenceNames[index] : default;
 
-	/// Hands every referenced project's build to a debug session of the program, so the session can map the frames of those
-	/// modules to source.
-	/// @returns False when the session cannot map one of them.
+	/// Creates a session from the source build and its selected runtime modules.
+	public escaped CompilationDebugSession* createDebugSession(within Allocator* allocator)
+		=> this.scopedExecution == null ? this.compilation.createDebugSession()
+			: this.scopedExecution.createDebugSession(this.compilation);
+
+	/// Adds source maps for the referenced modules loaded in the runtime program.
 	public bool addReferences(CompilationDebugSession* session)
 	{
 		for (uint index = 0; index < this.referenceCount; index++)
-			if (!session.addReference(this.referenceNames[index], this.referenceCompilations[index]))
+		{
+			Compilation* compilation = this.referenceCompilations[index];
+			if (this.scopedExecution == null)
+			{
+				if (!session.addReference(this.referenceNames[index], compilation)) return false;
+			}
+			else if (this.referenceInputs[index] != 0 && !session.addInputReference(this.referenceInputs[index], compilation))
 				return false;
+		}
 		return true;
 	}
 
@@ -132,16 +149,71 @@ public escaped class CampCliDebugProgram
 	}
 
 	// Takes the build of a referenced project and remembers where each source of that build is on disk.
-	internal bool keepReference(escaped Compilation* compilation, const char[] name, CampCliBuildUniverse* universe)
+	internal bool keepReference(escaped Compilation* compilation, const char[] name, CampCliBuildUniverse* universe,
+		CampCliOptions* options)
 	{
 		if (this.referenceCount >= CAMP_CLI_DEBUG_MAX_REFERENCES || !this.keepPaths(universe))
 			return false;
-		string kept = within (this.ownerAllocator) copyCampCliText(name);
-		if (kept == null)
-			return false;
-		this.referenceCompilations[this.referenceCount] = compilation;
-		this.referenceNames[this.referenceCount] = kept;
+		uint index = this.referenceCount;
+		within (this.ownerAllocator)
+		{
+			string kept = copyCampCliText(name);
+			string image = options.scopedWirExecution ? campCliSharedApiAbsolutePath(options.outputPath) : null;
+			string scope = options.scopedWirExecution ? copyCampCliText(options.configurationScope) : null;
+			if (kept == null || (options.scopedWirExecution && (image == null || scope == null)))
+			{
+				delete kept; delete image; delete scope;
+				return false;
+			}
+			this.referenceNames[index] = kept;
+			this.referenceImages[index] = image;
+			this.referenceScopes[index] = scope;
+		}
+		this.referenceCompilations[index] = compilation;
 		this.referenceCount++;
+		return true;
+	}
+
+	internal bool keepScopedExecution(CompilerService* service, Compilation* compilation, CampCliOptions* options,
+		CampCliWriters writers, const char[] moduleName, within Allocator* allocator)
+	{
+		CompilerMetadataEmitResult emitted = compilation.emitModuleWir({ moduleName, "0.0.0", default });
+		if (!emitted.succeeded()) return false;
+		CompilerMetadataArtifact* artifact = emitted.getArtifact() finally releaseCompilerMetadataArtifact(artifact);
+		uint required;
+		artifact.copyWir(default, out required);
+		byte[] bytes = new byte[required] finally delete;
+		if (bytes.elements == null || artifact.copyWir(bytes, out required) != OK) return false;
+		const char[] importer = options.command == CampCliCommand.TEST ? options.input : options.outputPath;
+		CampCliReferences* selected = new CampCliReferences() finally delete;
+		if (selected == null) return false;
+		CampCliWirRuntimePlan* plan = campCliPrepareWirRuntimePlan(writers, options, selected, bytes, importer) finally delete;
+		if (plan == null) return false;
+		fixed CompilerWirFileReference[CAMP_CLI_MAX_COMPILED_REFERENCES] references = default;
+		CampWirProgramScope scope = campCliFillWirFileReferences(selected, references[..], plan);
+		fixed CompilationNativeImportInput[CAMP_CLI_MAX_NATIVE_IMPORTS] imports = default;
+		for (uint index = 0; index < options.nativeImportCount; index++)
+			imports[index] = { options.nativeImportNames[index], options.nativeImportPaths[index] };
+		CompilerWirFileExecution* execution = within (this.ownerAllocator) service.createWirFileExecution(bytes,
+			compilation.getWirEntryFunction(), references[..selected.count], imports[..options.nativeImportCount],
+			null, default, campCliTargetSelection(options), scope);
+		this.scopedExecution = execution;
+		if (execution == null || !execution.succeeded())
+		{
+			if (execution != null) writers.error.writeLine(execution.getFailure());
+			return false;
+		}
+		uint input = 0;
+		for (uint index = 0; index < selected.count; index++)
+		{
+			if (references[index].referenceRole == CompilationReferenceRole.API_ONLY) continue;
+			input++;
+			for (uint source = 0; source < this.referenceCount; source++)
+				if (this.referenceImages[source] != null
+					&& this.referenceImages[source].compareTo(selected.paths[index], configured(OS_WINDOWS)) == 0
+					&& campCliTextEquals(this.referenceScopes[source], selected.getRuntimeScope(index)))
+					this.referenceInputs[source] = input;
+		}
 		return true;
 	}
 

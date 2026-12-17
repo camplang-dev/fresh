@@ -313,6 +313,7 @@ public escaped class CompilationDebugSession
 	Allocator* ownerAllocator;
 	Compilation* compilation;
 	escaped ExecutionSession* session;
+	bool ownsSession;
 	// The source map and compilation of the generation the next read uses; see [selectGeneration].
 	escaped CompilationDebugMap* map;
 	// The generations the session keeps, the first one first; the last is the one later calls run.
@@ -336,11 +337,13 @@ public escaped class CompilationDebugSession
 		Compilation* compilation,
 		escaped ExecutionSession* session,
 		escaped CompilationDebugMap* map,
+		bool ownsSession,
 		within this.allocator)
 	{
 		this.ownerAllocator = this.allocator;
 		this.compilation = compilation;
 		this.session = session;
+		this.ownsSession = ownsSession;
 		this.map = map;
 		this.generations[0] = { 0, compilation, map };
 		this.generationCount = 1;
@@ -354,7 +357,7 @@ public escaped class CompilationDebugSession
 	{
 		within (this.ownerAllocator)
 		{
-			delete this.session;
+			if (this.ownsSession) delete this.session;
 			for (uint index = 0; index < this.generationCount; index++)
 				delete this.generations[index].map;
 			for (uint index = 0; index < this.moduleCount; index++)
@@ -375,10 +378,22 @@ public escaped class CompilationDebugSession
 	/// most modules it can.
 	public bool addReference(const char[] name, Compilation* compilation)
 	{
-		uint index = 0;
-		CampWirExecutionSession* wir = this.session.getWirSession();
-		if (compilation == null || this.opaqueMap == null || this.moduleCount >= DEBUG_MODULE_LIMIT
-			|| !wir.findModuleIndex(name, out index) || index == this.entryModule)
+		uint index;
+		return this.session.getWirSession().findModuleIndex(name, out index)
+			&& this.addModuleMap(index, compilation);
+	}
+
+	/// Maps an input image by identity even if another runtime module was loaded under the same name.
+	public bool addInputReference(uint input, Compilation* compilation)
+	{
+		uint index;
+		return this.session.getWirSession().findInputModuleIndex(input, out index)
+			&& this.addModuleMap(index, compilation);
+	}
+
+	bool addModuleMap(uint index, Compilation* compilation)
+	{
+		if (compilation == null || this.opaqueMap == null || this.moduleCount >= DEBUG_MODULE_LIMIT || index == this.entryModule)
 			return false;
 		for (uint existing = 0; existing < this.moduleCount; existing++)
 			if (this.modules[existing].index == index)
@@ -479,30 +494,45 @@ public escaped class CompilationDebugSession
 	{
 		breakpoint.state = DebugBreakpointState.PENDING;
 		breakpoint.locationCount = 0;
+		breakpoint.truncated = false;
+		breakpoint.insideFunction = false;
 		this.selectLatestGeneration();
-		// The document belongs to the module that has it: the one the session enters first, then the referenced ones.
-		CompilationDebugMap* map = this.map;
-		uint module = this.entryModule;
-		uint tree = map.findDocument(breakpoint.getPath());
-		for (uint index = 0; index < this.moduleCount && tree == uint.MAX; index++)
+		const char[] document = default;
+		bool matched = false;
+		bool hasCode = false;
+		bool active = false;
+		uint line = 0;
+		uint column = 0;
+		for (uint ordinal = 0; ordinal <= this.moduleCount; ordinal++)
 		{
-			map = this.modules[index].map;
-			module = this.modules[index].index;
-			tree = map.findDocument(breakpoint.getPath());
+			CompilationDebugMap* map = ordinal == 0 ? this.map : this.modules[ordinal - 1].map;
+			uint module = ordinal == 0 ? this.entryModule : this.modules[ordinal - 1].index;
+			uint tree = map.findDocument(breakpoint.getPath());
+			if (tree == uint.MAX) continue;
+			const char[] path = map.pathOf(tree);
+			if (matched && !debugPathMatches(document, path) && !debugPathMatches(path, document)) continue;
+			document = path;
+			matched = true;
+			CompilationDebugBinding binding = default;
+			map.bind(tree, breakpoint.requestedLine, &binding);
+			breakpoint.insideFunction = breakpoint.insideFunction || binding.insideFunction;
+			breakpoint.truncated = breakpoint.truncated || binding.truncated;
+			if (binding.count == 0) continue;
+			hasCode = true;
+			if (line == 0 || binding.line == breakpoint.requestedLine)
+			{
+				line = binding.line;
+				column = binding.column;
+			}
+			if (this.bindModuleBreakpoint(module, &binding, breakpoint)) active = true;
 		}
-		if (tree == uint.MAX)
-			return;
-		CompilationDebugBinding binding = default;
-		map.bind(tree, breakpoint.requestedLine, &binding);
-		breakpoint.insideFunction = binding.insideFunction;
-		breakpoint.truncated = binding.truncated;
-		if (binding.count == 0)
+		if (!matched) return;
+		if (!hasCode)
 		{
 			breakpoint.state = DebugBreakpointState.REJECTED;
 			return;
 		}
-		CampWirExecutionSession* wir = this.session.getWirSession();
-		const char[] target = wir.getTargetName();
+		const char[] target = this.session.getWirSession().getTargetName();
 		uint targetCopied = 0;
 		while (targetCopied < DEBUG_TARGET_CAPACITY && targetCopied < target.length)
 		{
@@ -510,37 +540,38 @@ public escaped class CompilationDebugSession
 			targetCopied++;
 		}
 		breakpoint.targetLength = targetCopied;
-		uint active = 0;
+		if (!active || breakpoint.locationCount != 0)
+		{
+			breakpoint.line = line;
+			breakpoint.column = column;
+		}
+		breakpoint.state = !active ? DebugBreakpointState.INACTIVE
+			: breakpoint.locationCount == 0 ? DebugBreakpointState.REJECTED
+			: line == breakpoint.requestedLine ? DebugBreakpointState.VERIFIED : DebugBreakpointState.MOVED;
+	}
+
+	bool bindModuleBreakpoint(uint module, CompilationDebugBinding* binding, DebugBreakpoint* breakpoint)
+	{
+		CampWirExecutionSession* wir = this.session.getWirSession();
+		bool active = false;
 		for (uint index = 0; index < binding.count; index++)
 		{
-			if (!wir.isInstructionActiveInModule(module, binding.functions[index], binding.pcs[index]))
-				continue;
-			active++;
+			if (!wir.isInstructionActiveInModule(module, binding.functions[index], binding.pcs[index])) continue;
+			active = true;
+			if (breakpoint.locationCount == breakpoint.wirIds.length)
+			{
+				breakpoint.truncated = true;
+				break;
+			}
 			CampWirBreakpoint placed = wir.addBreakpointInModule(module, binding.functions[index], binding.pcs[index]);
-			if (placed.status != CampWirBreakpointStatus.BOUND)
-				continue;
-			breakpoint.wirIds[breakpoint.locationCount] = placed.id;
-			breakpoint.functions[breakpoint.locationCount] = placed.function;
-			breakpoint.pcs[breakpoint.locationCount] = placed.pc;
-			breakpoint.modules[breakpoint.locationCount] = placed.module;
-			breakpoint.locationCount++;
+			if (placed.status != CampWirBreakpointStatus.BOUND) continue;
+			uint kept = breakpoint.locationCount++;
+			breakpoint.wirIds[kept] = placed.id;
+			breakpoint.functions[kept] = placed.function;
+			breakpoint.pcs[kept] = placed.pc;
+			breakpoint.modules[kept] = placed.module;
 		}
-		if (active == 0)
-		{
-			breakpoint.line = binding.line;
-			breakpoint.column = binding.column;
-			breakpoint.state = DebugBreakpointState.INACTIVE;
-			return;
-		}
-		if (breakpoint.locationCount == 0)
-		{
-			breakpoint.state = DebugBreakpointState.REJECTED;
-			return;
-		}
-		breakpoint.line = binding.line;
-		breakpoint.column = binding.column;
-		breakpoint.state = binding.line == breakpoint.requestedLine
-			? DebugBreakpointState.VERIFIED : DebugBreakpointState.MOVED;
+		return active;
 	}
 
 	/// Returns the name of the target the program runs on.
