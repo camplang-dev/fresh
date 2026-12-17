@@ -301,6 +301,13 @@ Stable bit sets are: type qualifiers `CONST=1`, `VOLATILE=2`; declaration flags
 | `0x1012` | `layout` | `type REF32 -> type`, `availability REF32? -> condition`, `status U32`, `byte_size U64`, `byte_alignment U32`, `field_count U32`, `flags U32` |
 | `0x1013` | `expansion` | `declaration REF32 -> declaration`, `source_origin REF32 -> declaration`, `origin U32`, `addressability U32`, `view U32`, `serialization U32`, `collision_domains U32`, `availability REF32? -> condition`, `recipe_version U32`, `native_name STRING32` |
 
+The `dependency` table contains both package requirements and shared WIR module
+dependencies. `SHARED_MODULE_DEPENDENCY = 0x80000000` identifies a shared module
+row. Its `identity` is the logical module name, its `version_range` is empty,
+and its `api_fingerprint` is zero. The saved WIR loader uses the flag to load the
+provider in its own shared scope. Package resolvers skip these rows. Rows with
+the bit clear retain the existing package requirement fields and semantics.
+
 `type.component_start` is a zero-based offset into `type_component`; all actual
 metadata row references remain one-based. The selected range must contain rows
 whose `owner` and `ordinal` agree with the enclosing type and range position.
