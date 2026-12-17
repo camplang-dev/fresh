@@ -31,6 +31,68 @@ internal escaped class CampCliNativeInputIdentity
 	internal ~CampCliNativeInputIdentity() { within (this.allocator) delete this.path; }
 }
 
+struct CampCliRuntimeWirProvider
+{
+	string name;
+	string path;
+	string scope;
+}
+
+// The selected paths of one project instance are kept for the current source run.
+internal escaped class CampCliRuntimeWirSelection
+{
+	escaped string image;
+	fixed CampCliRuntimeWirProvider[CAMP_CLI_MAX_COMPILED_REFERENCES] providers;
+	uint count;
+
+	internal CampCliRuntimeWirSelection(const char[] image, within this.allocator)
+	{
+		this.image = campCliSharedApiAbsolutePath(image);
+	}
+
+	internal ~CampCliRuntimeWirSelection()
+	{
+		within (this.allocator)
+		{
+			delete this.image;
+			for (uint index = 0; index < this.count; index++)
+			{
+				delete this.providers[index].name;
+				delete this.providers[index].path;
+				delete this.providers[index].scope;
+			}
+		}
+	}
+
+	internal bool keep(const char[] name, const char[] path, const char[] scope)
+	{
+		if (this.image == null || this.count == this.providers.length) return false;
+		within (this.allocator)
+		{
+			uint index = this.count++;
+			this.providers[index] = {
+				copyCampCliText(name), campCliSharedApiAbsolutePath(path), copyCampCliText(scope) };
+			return this.providers[index].name != null && this.providers[index].path != null
+				&& this.providers[index].scope != null;
+		}
+	}
+
+	internal bool matches(const char[] image) => this.image != null
+		&& this.image.compareTo(image, configured(OS_WINDOWS)) == 0;
+
+	internal scoped(this) const char[] find(const char[] name, out scoped(this) const char[] scope)
+	{
+		scope = default;
+		for (uint index = 0; index < this.count; index++)
+			if (campCliTextEquals(this.providers[index].name, name))
+			{
+				scope = this.providers[index].scope;
+				return this.providers[index].path;
+			}
+		return default;
+	}
+}
+
 /// Remembers which projects a build has already brought up to date, so that a project several others reference
 /// is built once.
 internal escaped class CampCliBuildSession
@@ -39,6 +101,14 @@ internal escaped class CampCliBuildSession
 	fixed string[CAMP_CLI_MAX_COMPILED_REFERENCES + 1] paths;
 	fixed string[CAMP_CLI_MAX_COMPILED_REFERENCES + 1] wirPaths;
 	fixed string[CAMP_CLI_MAX_COMPILED_REFERENCES + 1] wirOutputs;
+	fixed CompilationReferenceView[CAMP_CLI_MAX_COMPILED_REFERENCES + 1] wirViews;
+	fixed string[CAMP_CLI_MAX_COMPILED_REFERENCES + 1] wirScopes;
+	fixed bool[CAMP_CLI_MAX_COMPILED_REFERENCES + 1] wirSharedTypesKnown;
+	fixed escaped CampCliSharedTypeUses*[CAMP_CLI_MAX_COMPILED_REFERENCES + 1] wirSharedTypes;
+	fixed escaped CampCliRuntimeWirSelection*[CAMP_CLI_MAX_COMPILED_REFERENCES + 1] runtimeWirSelections;
+	fixed string[CAMP_CLI_MAX_COMPILED_REFERENCES] runtimePackagePaths;
+	fixed CampCliRetainedImage[CAMP_CLI_MAX_COMPILED_REFERENCES] runtimePackageImages;
+	uint runtimePackageCount;
 	uint wirCount;
 	uint count;
 	fixed escaped CampCliNativeReference*[CAMP_CLI_MAX_COMPILED_REFERENCES + 1] nativeNodes;
@@ -83,6 +153,14 @@ internal escaped class CampCliBuildSession
 			{
 				delete this.wirPaths[index];
 				delete this.wirOutputs[index];
+				delete this.wirScopes[index];
+				delete this.wirSharedTypes[index];
+				delete this.runtimeWirSelections[index];
+			}
+			for (uint index = 0; index < this.runtimePackageCount; index++)
+			{
+				delete this.runtimePackagePaths[index];
+				delete this.runtimePackageImages[index].owned;
 			}
 			for (uint index = 0; index < this.nativeCount; index++)
 				delete this.nativeNodes[index];
@@ -489,7 +567,8 @@ internal escaped class CampCliBuildSession
 		return false;
 	}
 
-	internal bool keepWirOutput(const char[] buildPath, const char[] output)
+	internal bool keepWirOutput(const char[] buildPath, const char[] output, CompilationReferenceView view = CompilationReferenceView.SOURCE,
+		const char[] scope = default)
 	{
 		fixed char[CAMP_CLI_SOURCEFILE_PATH_CAPACITY] current = default;
 		nuint length = Env.getCurrentDirectory(buffer: current[..]);
@@ -498,7 +577,8 @@ internal escaped class CampCliBuildSession
 		if (path == null)
 			return false;
 		for (uint index = 0; index < this.wirCount; index++)
-			if (this.wirPaths[index].compareTo(path, configured(OS_WINDOWS)) == 0)
+			if (this.wirViews[index] == view && campCliTextEquals(this.wirScopes[index], scope)
+				&& this.wirPaths[index].compareTo(path, configured(OS_WINDOWS)) == 0)
 			{
 				within (this.ownerAllocator) delete path;
 				return campCliTextEquals(this.wirOutputs[index], output);
@@ -508,12 +588,144 @@ internal escaped class CampCliBuildSession
 			within (this.ownerAllocator) delete path;
 			return false;
 		}
-		this.wirPaths[this.wirCount] = path;
-		this.wirOutputs[this.wirCount] = within (this.ownerAllocator) copyCampCliText(output);
-		return this.wirOutputs[this.wirCount++] != null;
+		string storedScope = within (this.ownerAllocator) copyCampCliText(scope);
+		string storedOutput = within (this.ownerAllocator) copyCampCliText(output);
+		if (storedScope == null || storedOutput == null)
+		{
+			within (this.ownerAllocator) { delete storedScope; delete storedOutput; delete path; }
+			return false;
+		}
+		uint index = this.wirCount++;
+		this.wirPaths[index] = path;
+		this.wirViews[index] = view;
+		this.wirScopes[index] = storedScope;
+		this.wirOutputs[index] = storedOutput;
+		return true;
 	}
 
-	internal const char[] findWirOutput(const char[] buildPath)
+	internal void keepWirSharedTypes(const char[] image, CampCliReferences* references, CampCliWirSharedTypes decision)
+	{
+		if (!decision.recorded) return;
+		for (uint index = 0; index < this.wirCount; index++)
+		{
+			if (!campCliTextEquals(this.wirOutputs[index], image)) continue;
+			if (this.wirSharedTypesKnown[index]) return;
+			if (decision.providers == 0)
+			{
+				this.wirSharedTypesKnown[index] = true;
+				return;
+			}
+			CampCliSharedTypeUses* uses = within (this.ownerAllocator) new CampCliSharedTypeUses();
+			if (uses == null) return;
+			ulong remaining = decision.providers;
+			for (uint reference = 0; remaining != 0 && reference < references.count; reference++)
+			{
+				if (references.entries[reference].referenceView != CompilationReferenceView.EXPORTED) continue;
+				if ((remaining & 1) != 0) uses.keep(references.names[reference], 0);
+				remaining >>= 1;
+			}
+			if (remaining != 0 || uses.failed)
+			{
+				within (this.ownerAllocator) delete uses;
+				return;
+			}
+			this.wirSharedTypes[index] = uses;
+			this.wirSharedTypesKnown[index] = true;
+			return;
+		}
+	}
+
+	internal bool findWirSharedTypes(const char[] image, out CampCliSharedTypeUses* uses)
+	{
+		uses = null;
+		for (uint index = 0; index < this.wirCount; index++)
+			if (this.wirSharedTypesKnown[index] && campCliTextEquals(this.wirOutputs[index], image))
+			{
+				uses = this.wirSharedTypes[index];
+				return true;
+			}
+		return false;
+	}
+
+	internal bool keepRuntimePackageImage(const char[] path, const byte[] bytes)
+	{
+		string absolute = campCliSharedApiAbsolutePath(path) finally delete;
+		if (absolute == null) return false;
+		if (this.findRuntimePackageImage(absolute).elements != null) return true;
+		if (this.runtimePackageCount == this.runtimePackagePaths.length) return false;
+		within (this.ownerAllocator)
+		{
+			uint index = this.runtimePackageCount++;
+			this.runtimePackagePaths[index] = copyCampCliText(absolute);
+			byte[] owned = new byte[bytes.length];
+			this.runtimePackageImages[index].owned = owned;
+			if (this.runtimePackagePaths[index] == null || owned.elements == null) return false;
+			for (nuint offset = 0; offset < bytes.length; offset++)
+				owned[offset] = bytes[offset];
+			this.runtimePackageImages[index].bytes = owned;
+		}
+		return true;
+	}
+
+	internal scoped(this) const byte[] findRuntimePackageImage(const char[] absolute)
+	{
+		for (uint index = 0; index < this.runtimePackageCount; index++)
+			if (this.runtimePackagePaths[index].compareTo(absolute, configured(OS_WINDOWS)) == 0)
+				return this.runtimePackageImages[index].bytes;
+		return default;
+	}
+
+	internal bool keepRuntimeWirSelection(const char[] output, const char[] scope, CampCliReferences* references)
+	{
+		for (uint index = 0; index < this.wirCount; index++)
+		{
+			if (!campCliTextEquals(this.wirOutputs[index], output) || !campCliTextEquals(this.wirScopes[index], scope))
+				continue;
+			if (this.runtimeWirSelections[index] != null) return true;
+			CampCliRuntimeWirSelection* selected = within (this.ownerAllocator) new CampCliRuntimeWirSelection(output);
+			if (selected == null) return false;
+			this.runtimeWirSelections[index] = selected;
+			for (uint reference = 0; reference < references.count; reference++)
+			{
+				CompilationCompiledModule module = references.entries[reference];
+				if (module.referenceRole == CompilationReferenceRole.API_ONLY) continue;
+				const char[] path = references.getRuntimeWirPath(reference);
+				if (path.length == 0) continue;
+				const char[] providerScope = references.getRuntimeScope(reference);
+				if (providerScope.length == 0) providerScope = scope;
+				if (module.referenceView == CompilationReferenceView.EXPORTED
+					&& references.getRuntimeScope(reference).length == 0)
+					for (uint provider = 0; provider < this.wirCount; provider++)
+						if (this.wirViews[provider] == CompilationReferenceView.EXPORTED
+							&& campCliTextEquals(this.wirOutputs[provider], path))
+						{
+							providerScope = this.wirScopes[provider];
+							break;
+						}
+				if (!selected.keep(module.name, path, providerScope)) return false;
+			}
+			return true;
+		}
+		return false;
+	}
+
+	internal scoped(this) const char[] findRuntimeWirProvider(const char[] importer, const char[] scope,
+		const char[] name, out scoped(this) const char[] providerScope, within allocator)
+	{
+		providerScope = default;
+		string absolute = campCliSharedApiAbsolutePath(importer) finally delete;
+		if (absolute == null) return default;
+		for (uint index = 0; index < this.wirCount; index++)
+		{
+			CampCliRuntimeWirSelection* selection = this.runtimeWirSelections[index];
+			if (selection != null && campCliTextEquals(this.wirScopes[index], scope) && selection.matches(absolute))
+				return selection.find(name, out providerScope);
+		}
+		return default;
+	}
+
+	internal const char[] findWirOutput(const char[] buildPath, CompilationReferenceView view = CompilationReferenceView.SOURCE,
+		const char[] scope = default)
 	{
 		fixed char[CAMP_CLI_SOURCEFILE_PATH_CAPACITY] current = default;
 		nuint length = Env.getCurrentDirectory(buffer: current[..]);
@@ -523,9 +735,32 @@ internal escaped class CampCliBuildSession
 		if (path == null)
 			return default;
 		for (uint index = 0; index < this.wirCount; index++)
-			if (this.wirPaths[index].compareTo(path, configured(OS_WINDOWS)) == 0 && this.wirOutputs[index] != null)
+			if (this.wirViews[index] == view && campCliTextEquals(this.wirScopes[index], scope)
+				&& this.wirPaths[index].compareTo(path, configured(OS_WINDOWS)) == 0 && this.wirOutputs[index] != null)
 				return this.wirOutputs[index];
 		return default;
+	}
+
+	internal scoped(this) const char[] findSharedWirProvider(const char[] name,
+		out scoped(this) const char[] buildPath, out scoped(this) const char[] conflictingPath)
+	{
+		buildPath = default;
+		conflictingPath = default;
+		const char[] image = default;
+		for (uint index = 0; index < this.wirCount; index++)
+		{
+			if (this.wirViews[index] != CompilationReferenceView.EXPORTED) continue;
+			const char[] file = campCliFileName(this.wirOutputs[index]);
+			if (file.length <= 4 || !campCliTextEquals(file[..file.length - 4], name)) continue;
+			if (image.length != 0 && !campCliTextEquals(buildPath, this.wirPaths[index]))
+			{
+				conflictingPath = this.wirPaths[index];
+				return default;
+			}
+			buildPath = this.wirPaths[index];
+			image = this.wirOutputs[index];
+		}
+		return image;
 	}
 
 	internal bool add(const char[] buildPath)
@@ -547,6 +782,52 @@ struct CampCliRetainedImage
 }
 
 /// The interfaces of the projects a build compiled apart, each read from the project's own `.wir`.
+internal escaped class CampCliSharedTypeUses
+{
+	Allocator* owner;
+	fixed string[CAMP_CLI_MAX_COMPILED_REFERENCES] names;
+	fixed ulong[CAMP_CLI_MAX_COMPILED_REFERENCES] identities;
+	uint count;
+	bool failed;
+
+	internal CampCliSharedTypeUses(within this.allocator) { this.owner = this.allocator; }
+
+	internal ~CampCliSharedTypeUses()
+	{
+		within (this.owner)
+			for (uint index = 0; index < this.count; index++) delete this.names[index];
+	}
+
+	internal void keep(const char[] name, ulong moduleIdentity)
+	{
+		for (uint index = 0; index < this.count; index++)
+			if (campCliTextEquals(this.names[index], name))
+			{
+				this.failed = this.failed || this.identities[index] != moduleIdentity;
+				return;
+			}
+		if (this.count == this.names.length)
+		{
+			this.failed = true;
+			return;
+		}
+		string kept = within (this.owner) copyCampCliText(name);
+		if (kept == null)
+		{
+			this.failed = true;
+			return;
+		}
+		this.names[this.count] = kept;
+		this.identities[this.count++] = moduleIdentity;
+	}
+}
+
+internal _campcall void observeCampCliSharedType(void* context, const byte[] provider, ulong moduleIdentity)
+{
+	CampCliSharedTypeUses* uses = (CampCliSharedTypeUses*)context;
+	uses.keep({ .elements = (const char*)provider.elements, .length = provider.length }, moduleIdentity);
+}
+
 internal escaped class CampCliReferences
 {
 	Allocator* ownerAllocator;
@@ -558,6 +839,9 @@ internal escaped class CampCliReferences
 	fixed string[CAMP_CLI_MAX_COMPILED_REFERENCES] declaredNames;
 	fixed string[CAMP_CLI_MAX_COMPILED_REFERENCES] fingerprints;
 	fixed escaped string[CAMP_CLI_MAX_COMPILED_REFERENCES] pendingImages;
+	fixed escaped string[CAMP_CLI_MAX_COMPILED_REFERENCES] runtimeWirPaths;
+	fixed escaped string[CAMP_CLI_MAX_COMPILED_REFERENCES] runtimeScopes;
+	fixed bool[CAMP_CLI_MAX_COMPILED_REFERENCES] packaged;
 	fixed escaped string[CAMP_CLI_MAX_COMPILED_REFERENCES] buildApiKeys;
 	fixed escaped CampCliNativeReference*[CAMP_CLI_MAX_COMPILED_REFERENCES] nativeNodes;
 	fixed escaped CampNativeApi*[CAMP_CLI_MAX_COMPILED_REFERENCES] apis;
@@ -568,6 +852,9 @@ internal escaped class CampCliReferences
 	fixed escaped string[CAMP_CLI_MAX_COMPILED_REFERENCES] nativeDepNames;
 	// Each image has its own stable allocation; appending a reference never recopies the existing closure.
 	fixed CampCliRetainedImage[CAMP_CLI_MAX_COMPILED_REFERENCES] images;
+	fixed escaped CampCliSharedTypeUses*[CAMP_CLI_MAX_COMPILED_REFERENCES] sharedTypeUses;
+	// Bare WIR files carry module names but need this invocation to locate their inputs.
+	fixed bool[CAMP_CLI_MAX_COMPILED_REFERENCES] searchWirImports;
 	uint count;
 	/// The content hashes of the `-r` files, one line each, in the order read.
 	fixed char[CAMP_CLI_MAX_COMPILED_REFERENCES * 65] wirHashText;
@@ -596,6 +883,9 @@ internal escaped class CampCliReferences
 				delete this.nativeDepNames[index];
 				delete this.images[index].owned;
 				delete this.pendingImages[index];
+				delete this.runtimeWirPaths[index];
+				delete this.runtimeScopes[index];
+				delete this.sharedTypeUses[index];
 			}
 	}
 
@@ -620,10 +910,13 @@ internal escaped class CampCliReferences
 	}
 
 	internal bool appendSummary(const char[] buildPath, const char[] name, const char[] image,
-		const CampCliWirBuildSummary* summary, bool producerApiOnly = false)
+		const CampCliWirBuildSummary* summary, CompilationReferenceView view = CompilationReferenceView.SOURCE,
+		bool producerApiOnly = false)
 	{
 		if (!this.append(buildPath, name, "")) return false;
 		uint index = this.count - 1;
+		this.entries[index].referenceView = view;
+		this.entries[index].settledConfiguration = view == CompilationReferenceView.EXPORTED;
 		if (producerApiOnly)
 		{
 			this.entries[index].producerApiOnly = true;
@@ -635,6 +928,17 @@ internal escaped class CampCliReferences
 			this.pendingImages[index] = copyCampCliText(image);
 		}
 		return this.buildApiKeys[index] != null && this.pendingImages[index] != null;
+	}
+
+	internal bool keepSharedTypeUses(CampCliSharedTypeUses* source)
+	{
+		if (source == null) return true;
+		CampCliSharedTypeUses* uses = within (this.ownerAllocator) new CampCliSharedTypeUses();
+		if (uses == null) return false;
+		for (uint index = 0; index < source.count; index++)
+			uses.keep(source.names[index], source.identities[index]);
+		this.sharedTypeUses[this.count - 1] = uses;
+		return !uses.failed;
 	}
 
 	// Reuse decisions need only summaries. A real compilation or execution consumes the immutable images.
@@ -652,7 +956,7 @@ internal escaped class CampCliReferences
 				CampCliNativeReference* native = this.nativeNodes[index];
 				bool opened = native == null
 					? campCliReadReference(null, null, options, writers, this.paths[index],
-						this.names[index], this.pendingImages[index], loaded)
+						this.names[index], this.pendingImages[index], loaded, this.entries[index].referenceView)
 					: campCliKeepNativeReference(options, writers, this.paths[index], native, native.getArtifact(),
 						loaded, false).exitCode == 0;
 				if (!opened)
@@ -666,10 +970,37 @@ internal escaped class CampCliReferences
 				this.projections[index] = loaded.projections[0]; this.declaredNames[index] = loaded.declaredNames[0];
 				this.fingerprints[index] = loaded.fingerprints[0]; this.buildApiKeys[index] = loaded.buildApiKeys[0];
 				this.images[index] = loaded.images[0]; this.entries[index] = loaded.entries[0];
+				delete this.sharedTypeUses[index];
+				this.sharedTypeUses[index] = loaded.sharedTypeUses[0];
+				this.runtimeWirPaths[index] = loaded.runtimeWirPaths[0];
 				loaded.count = 0;
 			}
 		return true;
 	}
+
+	internal bool keepRuntimeWirPath(const char[] path)
+	{
+		uint index = this.count - 1;
+		this.runtimeWirPaths[index] = within (this.ownerAllocator) copyCampCliText(path);
+		return this.runtimeWirPaths[index] != null;
+	}
+
+	internal const char[] getRuntimeWirPath(uint index)
+	{
+		if (this.runtimeWirPaths[index] != null) return this.runtimeWirPaths[index];
+		if (this.pendingImages[index] != null) return this.pendingImages[index];
+		return campCliTextEndsWith(this.paths[index], ".wir") ? this.paths[index] : default;
+	}
+
+	internal bool keepRuntimeScope(uint index, const char[] scope)
+	{
+		if (scope.length == 0) return true;
+		this.runtimeScopes[index] = within (this.ownerAllocator) copyCampCliText(scope);
+		return this.runtimeScopes[index] != null;
+	}
+
+	internal const char[] getRuntimeScope(uint index)
+		=> this.runtimeScopes[index] == null ? default : this.runtimeScopes[index];
 
 	internal void keepNative(escaped CampCliNativeReference* node)
 	{
@@ -1004,7 +1335,8 @@ internal bool campCliReadReference(
 	const char[] buildPath,
 	const char[] name,
 	const char[] path,
-	CampCliReferences* references)
+	CampCliReferences* references,
+	CompilationReferenceView view = CompilationReferenceView.SOURCE)
 {
 	if (campCliTextEndsWith(path, ".campbuild") || campCliTextEndsWith(path, ".camp"))
 		return campCliReadSourceReference(service, workspace, options, writers, buildPath, name, path, references);
@@ -1020,8 +1352,11 @@ internal bool campCliReadReference(
 		writeCampCliAnalysisFailure(writers.error, "referenced module", status, default, path);
 		return false;
 	}
-	return campCliKeepMetadataReference(artifact, writers, buildPath, name, references)
-		&& references.keepMetadataImage(artifact, standalone == null);
+	if (!campCliKeepMetadataReference(artifact, writers, buildPath, name, references, view)
+		|| !references.keepMetadataImage(artifact, standalone == null))
+		return false;
+	references.setSettledConfiguration(references.count - 1, view == CompilationReferenceView.EXPORTED);
+	return options == null || !options.scopedWirExecution || references.keepRuntimeWirPath(path);
 }
 
 bool campCliReadSourceReference(
@@ -1060,10 +1395,11 @@ internal bool campCliKeepReferenceInterface(
 	const char[] buildPath,
 	const char[] name,
 	CampCliReferences* references,
+	CompilationReferenceView view = CompilationReferenceView.SOURCE,
 	within Allocator* allocator)
 {
 	CampCliMetadataReader* reader = stackalloc CampCliMetadataReader(artifact, false);
-	return reader != null && campCliKeepMetadataReference(reader, writers, buildPath, name, references);
+	return reader != null && campCliKeepMetadataReference(reader, writers, buildPath, name, references, view);
 }
 
 internal bool campCliKeepMetadataReference(
@@ -1072,9 +1408,11 @@ internal bool campCliKeepMetadataReference(
 	const char[] buildPath,
 	const char[] name,
 	CampCliReferences* references,
-	within Allocator* allocator)
+	CompilationReferenceView view = CompilationReferenceView.SOURCE,
+	const char[] portableInterface = default, within Allocator* allocator)
 {
-	CompilerMetadataSourceOptions projection = { false, true, 0, 0, true };
+	bool shared = view == CompilationReferenceView.EXPORTED;
+	CompilerMetadataSourceOptions projection = { shared, true, 0, 0, true, shared };
 	uint required = 0;
 	CompilerMetadataSourceResult measured = artifact.copyCampSource(default, out required, projection);
 	if (measured.getStatus() != BUFFER_TOO_SMALL && !(measured.succeeded() && required == 0))
@@ -1085,10 +1423,24 @@ internal bool campCliKeepMetadataReference(
 	byte[] bytes = new byte[required == 0 ? 1u : required] finally delete;
 	if (bytes.elements == null)
 		return false;
+	CampCliSharedTypeUses* sharedUses = null;
+	finally { within (references.ownerAllocator) delete sharedUses; }
+	if (artifact.hasSharedTypeReferences())
+	{
+		sharedUses = within (references.ownerAllocator) new CampCliSharedTypeUses();
+		if (sharedUses == null) return false;
+		projection.observeSharedType = (CampMetadataSharedTypeUse)(fn*)observeCampCliSharedType;
+		projection.sharedTypeContext = sharedUses;
+	}
 	CompilerMetadataSourceResult written = artifact.copyCampSource(bytes, out required, projection);
 	if (!written.succeeded())
 	{
 		writeCampCliFailure(writers.error, "referenced module interface", written.getStatus());
+		return false;
+	}
+	if (sharedUses != null && sharedUses.failed)
+	{
+		writeCampCliFailure(writers.error, "referenced module shared type identity", FAILED);
 		return false;
 	}
 	char[] text = new char[required == 0 ? 1u : required] finally delete;
@@ -1102,17 +1454,17 @@ internal bool campCliKeepMetadataReference(
 	if (artifact.copyModuleName(declared[..], out declaredLength) != OK)
 		declaredLength = 0;
 	fixed char[CAMP_FINGERPRINT_TEXT_LENGTH] fingerprint = default;
-	nuint fingerprintLength = CAMP_FINGERPRINT_TEXT_LENGTH;
-	if (artifact.copyInterfaceFingerprint(fingerprint[..]) != OK)
-		fingerprintLength = 0;
-	if (!references.append(buildPath, name, text[..required], declared[..declaredLength],
-		fingerprint[..fingerprintLength]))
+	const char[] version = artifact.copyInterfaceFingerprint(fingerprint[..]) == OK ? fingerprint[..] : portableInterface;
+	if (!references.append(buildPath, name, text[..required], declared[..declaredLength], version))
 		return false;
+	references.sharedTypeUses[references.count - 1] = (escaped)sharedUses;
+	sharedUses = null;
 	references.keepValidatedFacts(artifact);
+	uint module = references.count - 1;
+	references.entries[module].referenceView = view;
 	bool producerApiOnly = artifact.getApiOnly();
 	if (producerApiOnly)
 	{
-		uint module = references.count - 1;
 		references.entries[module].producerApiOnly = true;
 		references.setReferenceRole(module, CompilationReferenceRole.API_ONLY);
 	}
@@ -1145,19 +1497,21 @@ internal bool campCliReadWirReference(
 	CampCliWriters writers,
 	const char[] path,
 	CampCliReferences* references,
-	bool standardLibrary = false, CampCliOptions* options = null, within Allocator* allocator)
+	bool standardLibrary = false, CampCliOptions* options = null, const char[] expectedName = default,
+	CompilationReferenceView view = CompilationReferenceView.SOURCE, bool allowSameName = false,
+	const byte[] verifiedImage = default, within Allocator* allocator)
 {
 	CampCliMetadataReader* artifact = null;
 	CampCliMetadataReader* standalone = null;
 	finally { delete standalone; }
 	CampCliBinaryReadResult read = default;
 	finally { delete read.bytes; }
-	bool bundled = standardLibrary && options != null && options.metadataCache != null;
+	bool bundled = verifiedImage.elements == null && standardLibrary && options != null && options.metadataCache != null;
 	OperationStatus opened = FAILED;
 	bool unreadable = false;
 	if (bundled)
 		opened = options.metadataCache.openInputFile(path, out artifact, options.verify, &unreadable);
-	else
+	else if (verifiedImage.elements == null)
 	{
 		read = readCampCliBinaryFile(path);
 		unreadable = read.bytes.elements == null;
@@ -1172,7 +1526,8 @@ internal bool campCliReadWirReference(
 		return false;
 	}
 	if (!bundled)
-		opened = openCampCliMetadata(options, path, read.bytes, out artifact, out standalone);
+		opened = openCampCliMetadata(options, path,
+			verifiedImage.elements == null ? (const byte[])read.bytes : verifiedImage, out artifact, out standalone);
 	if (opened != OK)
 	{
 		if (standardLibrary)
@@ -1195,8 +1550,19 @@ internal bool campCliReadWirReference(
 		return false;
 	}
 	const char[] name = nameBuffer[..nameLength];
+	if (expectedName.length != 0 && !campCliTextEquals(name, expectedName))
+	{
+		writers.error.write("campc: error: ");
+		writers.error.write(path);
+		writers.error.write(" declares module ");
+		writers.error.write(name);
+		writers.error.write("; expected ");
+		writers.error.write(expectedName);
+		writers.error.writeLine(". Correct the file or supply the module explicitly with --reference.");
+		return false;
+	}
 	for (uint index = 0; index < references.count; index++)
-		if (campCliTextEquals(references.names[index], name))
+		if (!allowSameName && campCliTextEquals(references.names[index], name))
 		{
 			if (standardLibrary)
 				writeCampCliStandardLibraryMissing(writers.error, path, "names a module that another reference already provides");
@@ -1213,7 +1579,7 @@ internal bool campCliReadWirReference(
 			writeCampCliWirReferenceError(writers, path, "has no content hash: rebuild it with this campc");
 		return false;
 	}
-	if (!campCliKeepMetadataReference(artifact, writers, path, name, references)
+	if (!campCliKeepMetadataReference(artifact, writers, path, name, references, view)
 		|| !references.keepMetadataImage(artifact, standalone == null))
 		return false;
 	if (standardLibrary)
@@ -1221,7 +1587,306 @@ internal bool campCliReadWirReference(
 		string root = campCliStandardLibraryCacheRoot(path) finally delete;
 		return root != null && references.keepNativeLocation(root, "std");
 	}
+	references.searchWirImports[references.count - 1] = true;
 	return references.keepNativeLocation("", name);
+}
+
+// Keeps a separate provider set for the root and for each image loaded from disk.
+internal class CampCliWirRuntimePlan
+{
+	fixed uint[(CAMP_CLI_MAX_COMPILED_REFERENCES + 1) * CAMP_CLI_MAX_COMPILED_REFERENCES] providers;
+	fixed uint[CAMP_CLI_MAX_COMPILED_REFERENCES + 1] counts;
+	uint explicitCount;
+	escaped CampCliBuildSession* session;
+	escaped string rootScope;
+
+	internal CampCliWirRuntimePlan(uint explicitCount, CampCliBuildSession* session,
+		const char[] scope, within this.allocator)
+	{
+		this.explicitCount = explicitCount;
+		this.session = session;
+		this.rootScope = copyCampCliText(scope);
+	}
+
+	internal ~CampCliWirRuntimePlan()
+	{
+		within (this.allocator) delete this.rootScope;
+	}
+
+	internal scoped(this) const uint[] selected(uint importer)
+	{
+		uint start = importer * CAMP_CLI_MAX_COMPILED_REFERENCES;
+		return this.providers[start..start + this.counts[importer]];
+	}
+
+	internal scoped(this) CampWirProgramScope programScope() => { true, this.selected(0) };
+
+	internal bool selectProvider(uint importer, uint reference)
+	{
+		uint input = reference + 1;
+		foreach (uint index in this.selected(importer))
+			if (index == input) return true;
+		if (this.counts[importer] == CAMP_CLI_MAX_COMPILED_REFERENCES) return false;
+		uint start = importer * CAMP_CLI_MAX_COMPILED_REFERENCES;
+		this.providers[start + this.counts[importer]++] = input;
+		return true;
+	}
+
+	internal void remap(const uint[] inputs, uint referenceCount)
+	{
+		for (uint importer = 0; importer <= referenceCount; importer++)
+		{
+			uint start = importer * CAMP_CLI_MAX_COMPILED_REFERENCES;
+			for (uint provider = 0; provider < this.counts[importer]; provider++)
+				this.providers[start + provider] = inputs[this.providers[start + provider] - 1];
+		}
+	}
+}
+
+internal escaped CampCliWirRuntimePlan* campCliPrepareWirRuntimePlan(CampCliWriters writers, CampCliOptions* options,
+	CampCliReferences* selected, const byte[] image, const char[] importer, within Allocator* allocator)
+{
+	for (uint index = 0; index < options.wirReferenceCount; index++)
+		if (!campCliReadWirReference(writers, options.wirReferences[index].path, selected, false, options))
+			return null;
+	CampCliWirRuntimePlan* plan = new CampCliWirRuntimePlan(selected.count, options.session, options.configurationScope);
+	if (plan == null || !campCliResolveWirImports(writers, options, selected, image, plan, importer))
+	{
+		delete plan;
+		return null;
+	}
+	return plan;
+}
+
+// Runtime indices count the root and the implementation images, omitting the API-only entries used by binding.
+internal void campCliFillWirFileReferences(CampCliReferences* references,
+	CompilerWirFileReference[] imported, unscoped(imported) CampCliWirRuntimePlan* plan)
+{
+	if (plan != null)
+	{
+		fixed uint[CAMP_CLI_MAX_COMPILED_REFERENCES] runtimeInputs = default;
+		uint count = 0;
+		for (uint index = 0; index < references.count; index++)
+			if (references.entries[index].referenceRole != CompilationReferenceRole.API_ONLY)
+				runtimeInputs[index] = ++count;
+		plan.remap(runtimeInputs[..], references.count);
+	}
+	for (uint index = 0; index < references.count; index++)
+		imported[index] = { references.names[index], references.imageAt(index), references.declaredNames[index],
+			references.fingerprints[index], references.entries[index].referenceRole,
+			plan == null ? default : plan.selected(index + 1) };
+}
+
+/// Resolves the inputs of explicitly named WIR files after all explicit files have been read.
+/// @remarks A discovered file is added to the same reference list. Project and package inputs are already located.
+internal bool campCliResolveWirImports(CampCliWriters writers, CampCliOptions* options,
+	CampCliReferences* references, const byte[] rootImage = default, CampCliWirRuntimePlan* plan = null, const char[] rootImporter = default,
+	within Allocator* allocator)
+{
+	if (rootImage.elements != null && !campCliResolveWirImageImports(writers, options, references,
+		rootImage, rootImporter.length == 0 ? options.input : rootImporter, plan))
+		return false;
+	for (uint index = 0; index < references.count; index++)
+	{
+		if (!references.searchWirImports[index]) continue;
+		CampCliSharedTypeUses* shared = references.sharedTypeUses[index];
+		for (uint use = 0; plan == null && shared != null && use < shared.count; use++)
+			if (!campCliHasWirReference(references, shared.names[use]) && !campCliFindWirImport(writers, options,
+				references, shared.names[use], references.paths[index], CompilationReferenceView.EXPORTED))
+				return false;
+		if (!campCliResolveWirImageImports(writers, options, references, references.imageAt(index),
+			references.paths[index], plan, index + 1))
+			return false;
+	}
+	return true;
+}
+
+bool campCliHasWirReference(CampCliReferences* references, const char[] name)
+{
+	for (uint index = 0; index < references.count; index++)
+		if (campCliTextEquals(references.names[index], name)) return true;
+	return false;
+}
+
+bool campCliResolveWirImageImports(CampCliWriters writers, CampCliOptions* options,
+	CampCliReferences* references, const byte[] image, const char[] importer, CampCliWirRuntimePlan* plan,
+	uint input = 0, within Allocator* allocator)
+{
+	Wstn::WirReadResult read = Wstn::readWirImage(image);
+	if (!read.succeeded())
+	{
+		writeCampCliWirReferenceError(writers, importer, "cannot read its module imports: rebuild it with this campc");
+		return false;
+	}
+	Wstn::WirSectionView imports;
+	if (!read.image.findSection(Wstn::WirSectionKind.IMPORTS, out imports))
+		return true;
+	Wstn::WirEntitySelector conditions = Wstn::createWirEntitySelector(read.image, default, true);
+	finally conditions.release();
+	if (conditions.allocationFailed())
+		return false;
+	CampMetadataReadResult metadata = default;
+	if (plan != null && plan.session == null) metadata = readCampMetadata(image, false);
+	for (uint ordinal = 0; ordinal < imports.entryCount(); ordinal++)
+	{
+		uint importId;
+		const byte[] provider;
+		if (!Wstn::readWirModuleImportProvider(read.image, imports, ordinal, out importId, out provider))
+			continue;
+		if (conditions.evaluate(Wstn::WirConditionEntityKind.IMPORT, 0, importId)
+			== Wstn::WirPredicateEvaluationStatus.FALSE)
+			continue;
+		const char[] name = { .elements = (const char*)provider.elements, .length = provider.length };
+		if (plan == null)
+		{
+			if (!campCliHasWirReference(references, name) && !campCliFindWirImport(writers, options, references, name, importer))
+				return false;
+		}
+		else if (!campCliFindWirImport(writers, options, references, name, importer,
+			CompilationReferenceView.SOURCE, plan, input, plan.session == null && campCliSavedSharedDependency(&metadata, name)))
+			return false;
+	}
+	return true;
+}
+
+// Missing records keep the legacy static mode, including files emitted before dependency kinds were recorded.
+bool campCliSavedSharedDependency(CampMetadataReadResult* opened, const char[] name)
+{
+	if (!opened.succeeded()) return false;
+	CampMetadataReader metadata = opened.getReader();
+	for (uint row = 1; row <= metadata.getDependencyCount(); row++)
+	{
+		CampMetadataDependencyView dependency;
+		const byte[] identity;
+		if (metadata.dependencyAt(row, out dependency)
+			&& (dependency.getFlags() & CAMP_METADATA_SHARED_MODULE_DEPENDENCY) != 0
+			&& dependency.getIdentity(out identity)
+			&& campCliTextEquals(name, { .elements = (const char*)identity.elements, .length = identity.length }))
+			return true;
+	}
+	return false;
+}
+
+bool campCliFindWirImport(CampCliWriters writers, CampCliOptions* options, CampCliReferences* references,
+	const char[] name, const char[] importer, CompilationReferenceView view = CompilationReferenceView.SOURCE,
+	CampCliWirRuntimePlan* plan = null, uint input = 0, bool shared = false, within Allocator* allocator)
+{
+	if (plan != null)
+	{
+		foreach (uint index in plan.selected(input))
+			if (campCliTextEquals(references.names[index - 1], name)) return true;
+		for (uint index = 0; index < plan.explicitCount; index++)
+			if (campCliTextEquals(references.names[index], name))
+			{
+				if (plan.session != null || (!shared && (input == 0 || references.getRuntimeScope(input - 1).length == 0)))
+					return campCliSelectWirRuntimeProvider(writers, references, plan, importer, input, index);
+				return campCliKeepSavedWirProvider(writers, options, references, references.paths[index], name, view,
+					false, plan, importer, input, shared);
+			}
+		if (plan.session != null)
+		{
+			const char[] scope = input == 0 ? (const char[])plan.rootScope : references.getRuntimeScope(input - 1);
+			const char[] providerScope;
+			const char[] recorded = plan.session.findRuntimeWirProvider(importer, scope, name, out providerScope);
+			if (recorded.length != 0)
+				return campCliKeepDiscoveredWirImport(writers, options, references, recorded, name, view, false,
+					plan, importer, input, providerScope);
+		}
+	}
+	// Module names name files within a search directory.
+	for (uint index = 0; index < name.length; index++)
+		if (campCliPathSeparator(name[index]) || name[index] == ':' || name[index] == (char)0)
+		{
+			writeCampCliWirReferenceError(writers, importer, "records a module name that is not a file name");
+			return false;
+		}
+	string directory = campCliParentPath(importer) finally delete;
+	string file = new $"{name}.wir" finally delete;
+	if (directory == null || file == null)
+		return false;
+	for (uint index = 0; index <= options.runtimePathCount; index++)
+	{
+		const char[] folder = index == 0 ? directory : options.runtimePaths[index - 1].path;
+		string path = campCliJoinPath(folder, file) finally delete;
+		if (path == null)
+			return false;
+		if (FileSystem.exists(path))
+			return campCliKeepSavedWirProvider(writers, options, references, path, name, view, false, plan, importer, input, shared);
+	}
+	if (campCliTextEquals(name, "std"))
+	{
+		bool invalidIni = false;
+		string standardImage = campCliStandardLibraryImage(writers.error, out invalidIni) finally delete;
+		if (invalidIni)
+			return false;
+		if (standardImage != null && FileSystem.exists(standardImage))
+			return campCliKeepSavedWirProvider(writers, options, references, standardImage, name, view, true, plan, importer, input, shared);
+	}
+	writers.error.write("campc: error: module ");
+	writers.error.write(name);
+	writers.error.write(" is required by ");
+	writers.error.write(importer);
+	writers.error.write(". Searched ");
+	writers.error.write(directory);
+	for (uint index = 0; index < options.runtimePathCount; index++)
+	{
+		writers.error.write(", ");
+		writers.error.write(options.runtimePaths[index].path);
+	}
+	writers.error.writeLine(". Supply the file with --reference or add its folder with --runtime-path.");
+	return false;
+}
+
+// A shared edge opens one scope per provider file. A static edge keeps its importer's scope.
+bool campCliKeepSavedWirProvider(CampCliWriters writers, CampCliOptions* options, CampCliReferences* references,
+	const char[] path, const char[] name, CompilationReferenceView view, bool standardLibrary,
+	CampCliWirRuntimePlan* plan, const char[] importer, uint input, bool shared, within Allocator* allocator)
+{
+	string sharedScope = shared ? campCliSharedApiAbsolutePath(path) : null;
+	finally delete sharedScope;
+	if (shared && sharedScope == null) return false;
+	const char[] scope = shared ? (const char[])sharedScope
+		: plan == null || plan.session != null || input == 0 ? default : references.getRuntimeScope(input - 1);
+	return campCliKeepDiscoveredWirImport(writers, options, references, path, name, view, standardLibrary,
+		plan, importer, input, scope);
+}
+
+bool campCliKeepDiscoveredWirImport(CampCliWriters writers, CampCliOptions* options, CampCliReferences* references,
+	const char[] path, const char[] name, CompilationReferenceView view, bool standardLibrary,
+	CampCliWirRuntimePlan* plan, const char[] importer, uint input,
+	const char[] providerScope = default, within Allocator* allocator)
+{
+	if (plan == null)
+		return campCliReadWirReference(writers, path, references, standardLibrary, options, name, view);
+	string absolute = campCliSharedApiAbsolutePath(path) finally delete;
+	if (absolute == null) return false;
+	for (uint index = 0; index < references.count; index++)
+		if (campCliTextEquals(references.names[index], name)
+			&& campCliTextEquals(references.getRuntimeScope(index), providerScope)
+			&& absolute.compareTo(references.paths[index], configured(OS_WINDOWS)) == 0)
+			return campCliSelectWirRuntimeProvider(writers, references, plan, importer, input, index);
+	uint added = references.count;
+	const byte[] verified = plan.session == null ? default : plan.session.findRuntimePackageImage(absolute);
+	if (!campCliReadWirReference(writers, absolute, references, standardLibrary, options, name, view, true, verified)
+		|| !references.keepRuntimeScope(added, providerScope))
+		return false;
+	references.searchWirImports[added] = true;
+	return campCliSelectWirRuntimeProvider(writers, references, plan, importer, input, added);
+}
+
+bool campCliSelectWirRuntimeProvider(CampCliWriters writers, CampCliReferences* references,
+	CampCliWirRuntimePlan* plan, const char[] importer, uint input, uint provider)
+{
+	if (references.entries[provider].referenceRole == CompilationReferenceRole.API_ONLY)
+	{
+		writers.error.write("campc: error: ");
+		writers.error.write(importer);
+		writers.error.write(" requires an implementation of ");
+		writers.error.write(references.names[provider]);
+		writers.error.writeLine(", but the selected file supplies declarations only.");
+		return false;
+	}
+	return plan.selectProvider(input, provider);
 }
 
 /// Reports a `--use` that cannot be satisfied, with the one action that fixes it.
@@ -1291,10 +1956,15 @@ internal bool campCliReadPackageReference(
 	}
 	if (mode == DependencyLinkMode.API)
 		apiOnly = true;
-	if (mode == DependencyLinkMode.SHARED && (sourceDelivery || (!nativeBuild && !apiOnly)))
+	if (mode == DependencyLinkMode.SHARED && options != null && !sourceDelivery
+		&& options.outputTarget == CampCliOutputTarget.WIR
+		&& (options.command == CampCliCommand.RUN || options.command == CampCliCommand.TEST))
+		options.scopedWirExecution = true;
+	bool portableShared = mode == DependencyLinkMode.SHARED && options != null && campCliBindsPortableSharedViews(options);
+	if (mode == DependencyLinkMode.SHARED && (sourceDelivery || (!nativeBuild && !apiOnly && !portableShared)))
 	{
 		writeCampCliPackageError(writers, reference, sourceDelivery
-			? "selects a shared reference; portable C source delivery of shared scopes requires hq#801"
+			? "selects a shared reference; portable C source delivery of shared scopes requires hq#1111"
 			: "selects a shared package, which requires a native target; use --target host or :static");
 		return false;
 	}
@@ -1373,7 +2043,7 @@ internal bool campCliReadPackageReference(
 	if (mode == DependencyLinkMode.SHARED)
 	{
 		CampCliSharedPackageRequest shared = { writers, directory, imagePath, artifact, bytes, actualHash[..], uses,
-			depName, references, depth, sourceDelivery, nativeBuild, apiOnly };
+			depName, references, depth, sourceDelivery, nativeBuild, apiOnly, portableShared, options };
 		return campCliQueueSharedPackage(&shared);
 	}
 	// A separate implementation reference upgrades an earlier API-only use, including its dependency closure.
@@ -1418,7 +2088,7 @@ internal bool campCliReadPackageReference(
 internal bool campCliKeepPackageImage(CampCliWriters writers, const char[] imagePath,
 	CampCliMetadataReader* metadata, const byte[] verifiedImage, const char[] hash,
 	const char[] depName, CampCliReferences* references, CompilationReferenceRole role,
-	within Allocator* allocator)
+	CompilationReferenceView view = CompilationReferenceView.SOURCE, within Allocator* allocator)
 {
 	if (references.count == CAMP_CLI_MAX_COMPILED_REFERENCES)
 	{
@@ -1440,9 +2110,10 @@ internal bool campCliKeepPackageImage(CampCliWriters writers, const char[] image
 		}
 	// Retain exactly the bytes verified against the lock, without reopening a potentially changed package payload.
 	if (!references.appendWirHash(hash)
-		|| !campCliKeepMetadataReference(metadata, writers, imagePath, name[..length], references)
+		|| !campCliKeepMetadataReference(metadata, writers, imagePath, name[..length], references, view)
 		|| !references.keepImage(verifiedImage) || !references.keepNativeLocation("", depName))
 		return false;
+	references.packaged[references.count - 1] = true;
 	references.setReferenceRole(references.count - 1, role);
 	return true;
 }
@@ -1509,7 +2180,8 @@ internal bool campCliReadWirReferences(
 		}
 		break;
 	}
-	return true;
+	return campCliReadStandardLibraryReference(writers, graph, universe, references, options)
+		&& campCliResolveWirImports(writers, options, references);
 }
 
 /// Reports whether the build of [graph] needs the implicit standard library: some project of the build (the root,
@@ -1657,6 +2329,10 @@ internal bool collectCampCliStandardLibraryFlags(
 	return true;
 }
 
+internal bool campCliBindsPortableSharedViews(CampCliOptions* options)
+	=> (options.command == CampCliCommand.BUILD || options.scopedWirExecution)
+		&& options.outputTarget == CampCliOutputTarget.WIR && !options.sourceDelivery;
+
 // A retained mode must have an execution path; never reinterpret a selected shared edge as static.
 bool campCliCheckProjectReferenceModes(BuildGraph* graph, CampCliWriters writers, CampCliSelection* selection,
 	bool sourceDelivery)
@@ -1685,12 +2361,156 @@ bool campCliCheckProjectReferenceModes(BuildGraph* graph, CampCliWriters writers
 			writers.error.write("campc: error: --project-reference ");
 			writers.error.write(directive.value);
 			writers.error.write(sourceDelivery
-				? " selects a shared reference; portable C source delivery of shared scopes requires hq#801"
+				? " selects a shared reference; portable C source delivery of shared scopes requires hq#1111"
 				: " selects shared project linkage, which is not supported yet; use :static for this build");
 			writers.error.newLine();
 			return false;
 		}
 	return true;
+}
+
+internal bool campCliHasSelectedSharedProjects(BuildGraph* graph, CampCliSelection* selection)
+{
+	for (uint module = 0; module < graph.getModuleCount(); module++)
+		for (uint index = 0; index < graph.getReferenceCount(module); index++)
+		{
+			bool selected = false;
+			if (selectCampCliSharedEdge(graph, module, index, selection, out selected) && selected)
+				return true;
+		}
+	return false;
+}
+
+// Prepare shared interfaces from independent portable producers. Their implementation is separate from
+// this WIR build's static scope, including when the same project is reached through a static edge.
+CampCliResult campCliBuildPortableSharedReferences(CompilerService* service, Workspace* workspace,
+	CampCliOptions* options, CampCliWriters writers, BuildGraph* graph, CampCliBuildUniverse* universe,
+	CampCliBuildSession* session, CampCliReferences* references, CancellationToken* cancellation,
+	CampCliSelection* selection, bool planManaged, within Allocator* allocator)
+{
+	CompilationReferenceView view = CompilationReferenceView.EXPORTED;
+	for (uint module = 0; module < graph.getModuleCount(); module++)
+		for (uint index = 0; index < graph.getReferenceCount(module); index++)
+		{
+			bool selected = false;
+			if (!selectCampCliSharedEdge(graph, module, index, selection, out selected))
+				return { 1, FAILED };
+			if (!selected)
+				continue;
+
+			const char[] logical = graph.getReference(module, index);
+			bool kept = false;
+			for (uint entry = 0; entry < references.count; entry++)
+				if (references.entries[entry].referenceView == view
+					&& campCliTextEquals(references.entries[entry].buildPath, logical))
+					kept = true;
+			if (kept)
+				continue;
+
+			string physical = campCliSharedProviderPath(graph, universe, module, logical) finally delete;
+			if (physical == null)
+				return { 1, RESOURCE_LIMIT };
+			const char[] image = session.findWirOutput(physical, view, physical);
+			if (image.length == 0)
+			{
+				CampCliOptions project = *options;
+				project.command = CampCliCommand.BUILD;
+				project.input = physical;
+				project.inputBuildText = default;
+				project.outputPath = default;
+				project.outputAnchor = default;
+				project.referencedBuild = true;
+				project.wirView = view;
+				project.withinPolicy = 0;
+				project.requirePolicy = 0;
+				project.definitionCount = 0;
+				project.wirReferenceCount = 0;
+				project.nativeImportCount = 0;
+				project.nativeLinkCount = 0;
+				project.runtimePathCount = 0;
+				project.configurationScope = physical;
+				project.session = session;
+				if (project.nativeScopeDepth == CAMP_CLI_MAX_COMPILED_REFERENCES)
+					return { 1, RESOURCE_LIMIT };
+				project.nativeScopeDepth++;
+				CampCliResult built = runCampCliCompilationCommand(service, workspace, &project, writers, cancellation);
+				if (built.exitCode != 0)
+					return built;
+				image = session.findWirOutput(physical, view, physical);
+			}
+			const char[] file = campCliFileName(image);
+			if (file.length <= 4)
+				return { 1, FAILED };
+			const char[] name = file[..file.length - 4];
+
+			CampCliSharedTypeUses* uses;
+			CampCliWirBuildSummary summary = default;
+			if (planManaged && session.findWirSharedTypes(image, out uses)
+				&& campCliReadWirBuildSummary(image, &summary) && summary.sharedTypes.recorded)
+			{
+				if (!references.appendSummary(logical, name, image, &summary, view)
+					|| !references.keepSharedTypeUses(uses))
+					return { 1, RESOURCE_LIMIT };
+				continue;
+			}
+			if (!campCliReadReference(service, workspace, options, writers, logical, name, image, references, view))
+				return { 1, FAILED };
+		}
+	return campCliKeepRequiredProjectViews(service, workspace, options, writers, session, references, planManaged);
+}
+
+CampCliResult campCliKeepRequiredProjectViews(CompilerService* service, Workspace* workspace,
+	CampCliOptions* options, CampCliWriters writers, CampCliBuildSession* session, CampCliReferences* references,
+	bool planManaged, within Allocator* allocator)
+{
+	for (uint index = 0; index < references.count; index++)
+	{
+		CampCliSharedTypeUses* uses = references.sharedTypeUses[index];
+		for (uint use = 0; uses != null && use < uses.count; use++)
+		{
+			const char[] name = uses.names[use];
+			bool kept = false;
+			for (uint entry = 0; entry < references.count && !kept; entry++)
+				kept = references.entries[entry].referenceView == CompilationReferenceView.EXPORTED
+					&& campCliTextEquals(references.names[entry], name);
+			const char[] buildPath;
+			const char[] conflict;
+			const char[] image = session.findSharedWirProvider(name, out buildPath, out conflict);
+			if (kept && conflict.length == 0) continue;
+			if (image.length == 0)
+			{
+				writers.error.write("campc: error: ");
+				writers.error.write(references.paths[index]);
+				writers.error.write(" exposes a type from shared module ");
+				writers.error.write(name);
+				if (conflict.length == 0)
+					writers.error.writeLine(" but has no selected provider. Check its shared reference.");
+				else
+				{
+					writers.error.write(" with providers at ");
+					writers.error.write(buildPath);
+					writers.error.write(" and ");
+					writers.error.write(conflict);
+					writers.error.writeLine(". Select one provider.");
+				}
+				return { 1, FAILED };
+			}
+			CampCliSharedTypeUses* required;
+			CampCliWirBuildSummary summary = default;
+			if (planManaged && session.findWirSharedTypes(image, out required)
+				&& campCliReadWirBuildSummary(image, &summary) && summary.sharedTypes.recorded)
+			{
+				if (!references.appendSummary(buildPath, name, image, &summary, CompilationReferenceView.EXPORTED)
+					|| !references.keepSharedTypeUses(required))
+					return { 1, RESOURCE_LIMIT };
+				continue;
+			}
+			if (!campCliReadReference(service, workspace, options, writers, buildPath, name, image, references,
+				CompilationReferenceView.EXPORTED))
+				return { 1, FAILED };
+		}
+	}
+	return { 0, OK };
 }
 
 /// Builds every referenced project into its own `.wir`, reusing it when its fingerprint matches,
@@ -1726,7 +2546,14 @@ internal CampCliResult campCliBuildReferences(
 	if (options.outputTarget == CampCliOutputTarget.NATIVE)
 		return campCliBuildNativeReferences(service, workspace, options, writers, graph, universe, session,
 			references, cancellation, selection);
-	if (!campCliCheckProjectReferenceModes(graph, writers, selection, options.sourceDelivery))
+	if (campCliBindsPortableSharedViews(options))
+	{
+		CampCliResult sharedProjects = campCliBuildPortableSharedReferences(service, workspace, options, writers,
+			graph, universe, session, references, cancellation, selection, planManaged);
+		if (sharedProjects.exitCode != 0)
+			return sharedProjects;
+	}
+	else if (!campCliCheckProjectReferenceModes(graph, writers, selection, options.sourceDelivery))
 		return { 1, FAILED };
 	const char[] anchor = options.referenceRoot.length != 0 ? options.referenceRoot : campCliOutputAnchor(options);
 	string outputRoot = options.referenceCacheRoot.length == 0
@@ -1754,7 +2581,7 @@ internal CampCliResult campCliBuildReferences(
 		string physical = universe.findPhysicalPath(module.buildPath);
 		if (physical == null)
 			return { 1, FAILED };
-		if (session.findWirOutput(physical).length == 0)
+		if (session.findWirOutput(physical, scope: options.configurationScope).length == 0)
 		{
 			if (!session.contains(module.buildPath) && !session.add(module.buildPath))
 				return { 1, RESOURCE_LIMIT };
@@ -1762,6 +2589,7 @@ internal CampCliResult campCliBuildReferences(
 			project.withinPolicy = 0;
 			project.command = CampCliCommand.BUILD;
 			project.outputTarget = CampCliOutputTarget.WIR;
+			project.wirView = CompilationReferenceView.SOURCE;
 			project.input = physical;
 			// The referenced project is a real build file; the command line's text is the root's alone.
 			project.inputBuildText = default;
@@ -1780,7 +2608,7 @@ internal CampCliResult campCliBuildReferences(
 			if (built.exitCode != 0)
 				return built;
 		}
-		const char[] artifactPath = session.findWirOutput(physical);
+		const char[] artifactPath = session.findWirOutput(physical, scope: options.configurationScope);
 		if (artifactPath.length == 0)
 			return { 1, FAILED };
 		if (planManaged)
@@ -1788,7 +2616,7 @@ internal CampCliResult campCliBuildReferences(
 			CampCliWirBuildSummary summary = default;
 			if (campCliReadWirBuildSummary(artifactPath, &summary))
 			{
-				if (!references.appendSummary(module.buildPath, moduleName, artifactPath, &summary, module.apiOnly))
+				if (!references.appendSummary(module.buildPath, moduleName, artifactPath, &summary, CompilationReferenceView.SOURCE, module.apiOnly))
 					return { 1, RESOURCE_LIMIT };
 				continue;
 			}

@@ -42,6 +42,8 @@ internal struct CampCliSharedPackageRequest
 	bool sourceDelivery;
 	bool nativeBuild;
 	bool apiOnly;
+	bool portableView;
+	CampCliOptions* options;
 }
 
 internal bool campCliQueueSharedPackage(const CampCliSharedPackageRequest* request, within Allocator* allocator)
@@ -49,6 +51,11 @@ internal bool campCliQueueSharedPackage(const CampCliSharedPackageRequest* reque
 	CampCliPackageScope* kept = request.references.findPackageScope(request.imagePath);
 	if (kept != null && (!kept.isApiOnly() || request.apiOnly))
 		return true;
+	if (request.portableView)
+		foreach (CompilationCompiledModule view in request.references.list())
+			if (view.referenceView == CompilationReferenceView.EXPORTED
+				&& campCliTextEquals(view.buildPath, request.imagePath))
+				return true;
 	CampCliPackageScope* scope = new CampCliPackageScope(request.apiOnly);
 	bool adopted = false;
 	finally
@@ -61,14 +68,31 @@ internal bool campCliQueueSharedPackage(const CampCliSharedPackageRequest* reque
 	CompilationReferenceRole role = request.apiOnly ? CompilationReferenceRole.API_ONLY : CompilationReferenceRole.IMPLEMENTATION;
 	if (!campCliKeepPackageImage(request.writers, request.imagePath, request.metadata, request.bytes, request.hash, request.depName, scope.getReferences(), role))
 		return false;
+	bool interpreted = request.portableView && request.options.scopedWirExecution;
 	nuint position = 0;
 	while (position < request.uses.length)
 	{
 		const char[] token;
 		position = nextPackageUse(request.uses, position, out token);
 		if (token.length != 0 && !campCliReadPackageReference(request.writers, request.directory, token, scope.getReferences(),
-			request.depth + 1, request.sourceDelivery, request.apiOnly, request.nativeBuild))
+			request.depth + 1, request.sourceDelivery, request.apiOnly || (request.portableView && !interpreted), request.nativeBuild,
+			request.portableView ? request.options : null))
 			return false;
+	}
+	if (request.portableView)
+	{
+		if (!campCliKeepPackageImage(request.writers, request.imagePath, request.metadata, request.bytes, request.hash,
+			request.depName, request.references, role, CompilationReferenceView.EXPORTED))
+			return false;
+		uint root = request.references.count - 1;
+		request.references.setSettledConfiguration(root, true);
+		if (!campCliKeepPortablePackageTypeProviders(request, scope.getReferences(), root)) return false;
+		if (!interpreted) return true;
+		for (uint index = root; index < request.references.count; index++)
+		{
+			string provider = campCliSharedApiAbsolutePath(request.references.paths[index]) finally delete;
+			if (provider == null || !request.references.keepRuntimeScope(index, provider)) return false;
+		}
 	}
 	if (!request.references.keepPackageScope(scope))
 		return false;
@@ -76,9 +100,86 @@ internal bool campCliQueueSharedPackage(const CampCliSharedPackageRequest* reque
 	return true;
 }
 
+bool campCliKeepPortablePackageTypeProviders(const CampCliSharedPackageRequest* request,
+	CampCliReferences* privateReferences, uint root, within Allocator* allocator)
+{
+	CampCliReferences* outer = request.references;
+	for (uint index = root; index < outer.count; index++)
+	{
+		CampCliSharedTypeUses* uses = outer.sharedTypeUses[index];
+		for (uint use = 0; uses != null && use < uses.count; use++)
+		{
+			const char[] name = uses.names[use];
+			uint provider = 0;
+			while (provider < privateReferences.count
+				&& (privateReferences.entries[provider].referenceView != CompilationReferenceView.EXPORTED
+					|| !campCliTextEquals(privateReferences.names[provider], name)))
+				provider++;
+			if (provider == privateReferences.count)
+			{
+				request.writers.error.write("campc: error: ");
+				request.writers.error.write(outer.paths[index]);
+				request.writers.error.write(" exposes a type from shared package ");
+				request.writers.error.write(name);
+				request.writers.error.writeLine(" but the package lock supplies no matching shared reference.");
+				return false;
+			}
+			const char[] path = privateReferences.paths[provider];
+			bool kept = false;
+			for (uint entry = 0; entry < outer.count && !kept; entry++)
+				kept = outer.entries[entry].referenceView == CompilationReferenceView.EXPORTED
+					&& campCliTextEquals(outer.paths[entry], path);
+			if (kept) continue;
+			const byte[] bytes = privateReferences.imageAt(provider);
+			CampCliMetadataReader* metadata = null;
+			CampCliMetadataReader* standalone = null;
+			OperationStatus opened = openCampCliMetadata(request.options, path, bytes, out metadata, out standalone);
+			finally delete standalone;
+			fixed char[CAMP_FINGERPRINT_TEXT_LENGTH] hash = default;
+			if (opened != OK || metadata.copyContentHashText(hash[..]) != OK
+				|| !campCliKeepPackageImage(request.writers, path, metadata, bytes, hash[..],
+					privateReferences.getNativeDepName(provider), outer,
+					privateReferences.entries[provider].referenceRole, CompilationReferenceView.EXPORTED))
+				return false;
+			outer.setSettledConfiguration(outer.count - 1, true);
+		}
+	}
+	return true;
+}
+
+// A locked package's verified bytes follow it into the runtime closure, including static copies in separate scopes.
+bool campCliPrepareScopedPackages(CampCliBuildSession* session, CampCliReferences* references,
+	const char[] scope, within Allocator* allocator)
+{
+	for (uint index = 0; index < references.getPackageScopeCount(); index++)
+	{
+		CampCliPackageScope* provider = references.getPackageScope(index);
+		if (provider.isApiOnly()) continue;
+		string privateScope = campCliSharedApiAbsolutePath(provider.getSourcePath()) finally delete;
+		if (privateScope == null || !campCliPrepareScopedPackages(session, provider.getReferences(), privateScope))
+			return false;
+	}
+	for (uint index = 0; index < references.count; index++)
+	{
+		CompilationCompiledModule module = references.entries[index];
+		if (!references.packaged[index] || module.referenceRole == CompilationReferenceRole.API_ONLY
+			|| references.getRuntimeScope(index).length != 0)
+			continue;
+		const char[] path = module.buildPath;
+		if (!session.keepRuntimePackageImage(path, references.imageAt(index))
+			|| !session.keepWirOutput(path, path, CompilationReferenceView.SOURCE, scope)
+			|| !session.keepRuntimeWirSelection(path, scope, references))
+			return false;
+	}
+	return true;
+}
+
 internal CampCliResult campCliPrepareSharedPackages(CompilerService* service, CampCliOptions* options,
 	CampCliWriters writers, CampCliReferences* references, within Allocator* allocator)
 {
+	if (options.outputTarget == CampCliOutputTarget.WIR && options.scopedWirExecution)
+		return campCliPrepareScopedPackages(options.session, references, options.configurationScope)
+			? (CampCliResult){ 0, OK } : (CampCliResult){ 1, RESOURCE_LIMIT };
 	if (references.getPackageScopeCount() == 0)
 		return { 0, OK };
 	if (options.session == null || options.nativeScopeDepth == CAMP_CLI_MAX_COMPILED_REFERENCES)
@@ -130,7 +231,7 @@ internal CampCliResult campCliPrepareSharedPackages(CompilerService* service, Ca
 			if (!options.session.keepNativeImage(&original, out kept, out snapshot))
 				return { 1, RESOURCE_LIMIT };
 			uint outer = (uint)references.list().length;
-			if (!campCliKeepMetadataReference(metadata, writers, modules[0].buildPath, modules[0].name, references)
+			if (!campCliKeepMetadataReference(metadata, writers, modules[0].buildPath, modules[0].name, references, CompilationReferenceView.EXPORTED)
 				|| !references.keepImage(api.getCompanion()))
 				return { 1, FAILED };
 			references.setReferenceRole(outer, CompilationReferenceRole.API_ONLY);
