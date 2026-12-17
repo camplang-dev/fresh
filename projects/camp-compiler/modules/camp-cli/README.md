@@ -200,6 +200,14 @@ Installed WIR keeps its recorded flag formulas in every scope. Consumer
 sources. Parent-formula inheritance applies to source projects compiled in the
 scope. Locked payloads and package manifests remain inputs to native preparation.
 
+`--api-only` declares that a module supplies declarations and no implementation.
+Use it in the producer's build file or on its build command. A normal build
+writes the module's WIR interface. `campc build --target c99` writes its C header
+instead. Both builds reject implementation declarations, and the compiler
+rejects requests to run the module or produce a native artifact from it.
+A native consumer can use the installed WIR interface to obtain the C header
+for its selected build without rebuilding the producer.
+
 Package references also accept `:api`. Their interfaces take part in ordinary
 type and import checking, with an explicit declaration-only role retained by
 the compiler service. C declarations use the canonical static dependency-header
