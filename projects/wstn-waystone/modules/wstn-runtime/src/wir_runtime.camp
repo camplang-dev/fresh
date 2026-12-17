@@ -149,6 +149,7 @@ struct WirRuntimeCallbackBinding
 	Allocator* allocator;
 	WirRuntimeCallbackBinding* session;
 	nuint failed;
+	WirRuntimeDebugController* debug;
 }
 
 /// Reports interpreter lookup and instruction counters for one module.
@@ -1354,13 +1355,15 @@ long resumeRuntimeExecutionFrames(
 	uint frameLimit,
 	WirRuntimeResult* result,
 	WirRuntimeDebugController* debug,
+	uint callerDepth = 0,
 	within allocator)
 {
 	long finalValue = 0;
 	// Callbacks that native code makes while this run executes enter it through this binding.
 	// Only the outermost run publishes one: a thread that native code started enters through it too, and its
 	// callbacks and the run's own nest in no order that restoring a previous binding could follow.
-	WirRuntimeCallbackBinding binding = { image, module, loaded, host, allocator };
+	WirRuntimeCallbackBinding binding = { .image = image, .module = module, .loaded = loaded,
+		.host = host, .allocator = allocator, .debug = debug };
 	bool published = context.callbackBinding == null;
 	WirRuntimeCallbackBinding[] moduleBindings = default;
 	finally delete moduleBindings;
@@ -1391,7 +1394,7 @@ long resumeRuntimeExecutionFrames(
 			participant.context.callbackBinding = (escaped void*)&moduleBindings[index];
 		}
 	}
-	while (*frameCount > 0 && !result.trapped)
+	while (*frameCount > callerDepth && !result.trapped)
 	{
 		context.activeFrameDepth = *frameCount;
 		if (context.peakFrameDepth < *frameCount)
@@ -1466,7 +1469,7 @@ long resumeRuntimeExecutionFrames(
 		if (transition.kind == LONGJMP)
 		{
 			bool resumed = false;
-			while (*frameCount > 0)
+			while (*frameCount > callerDepth)
 			{
 				WirRuntimeExecutionFrame* candidate = &frames[*frameCount - 1];
 				if (resumeRuntimeLongjmpInFrame(
@@ -1511,7 +1514,7 @@ long resumeRuntimeExecutionFrames(
 		rewindRuntimeStackToFrame(frameContext, frame);
 		popRuntimeFrame(frameLoaded);
 		(*frameCount)--;
-		if (*frameCount == 0)
+		if (*frameCount == callerDepth)
 		{
 			finalValue = returnValue;
 			break;
@@ -2509,6 +2512,9 @@ long executeRuntimeFrame(
 		}
 		else if (opcode == (byte)WirOpcode.CALL_D || opcode == (byte)WirOpcode.CALL_D_W)
 		{
+			// A native call can stop in a callback before this frame returns to the interpreter loop.
+			if (debug != null && debug.nativeWorker != null)
+				frame.pc = pc;
 			// A compact call names its callee and callsite; a wide call keeps both, and its result
 			// register, in the 24-bit callsite descriptor.
 			WirFunctionId targetFunction = (WirFunctionId)(uint)operandB;
@@ -2586,6 +2592,8 @@ long executeRuntimeFrame(
 		}
 		else if (opcode == (byte)WirOpcode.CALL_I || opcode == (byte)WirOpcode.CALL_I_W)
 		{
+			if (debug != null && debug.nativeWorker != null)
+				frame.pc = pc;
 			if (!executeRuntimeIndirectCall(context, tableOwner, image, module, loaded, host, frame, transition,
 				result, debug != null, instructionBits, pc))
 				return 0;
@@ -4273,6 +4281,10 @@ void runRuntimeCallback(WirRuntimeContext* context, TargetCallbackData* data, ul
 		value = within (binding.allocator) callNativeImport(
 			context, binding.image, binding.loaded, binding.module, binding.host, import,
 			incoming.elements, parameterCount, 0, null, &callbackResult, function, 0);
+	else if (binding.session != null && binding.session.debug != null
+		&& atomicCompareExchange(&binding.session.debug.nativeThread, 0, 0) == targetThreadId())
+		value = within (binding.allocator) runRuntimeDebugCallback(binding, function,
+			incoming.elements, parameterCount, &callbackResult);
 	else
 		value = within (binding.allocator) executeFunctionCore(
 			context, binding.image, binding.module, binding.loaded, binding.host, function,
@@ -4293,6 +4305,48 @@ void runRuntimeCallback(WirRuntimeContext* context, TargetCallbackData* data, ul
 	else
 		returned.integer = value;
 	writeTargetCallbackResult(block, &returned);
+}
+
+long runRuntimeDebugCallback(WirRuntimeCallbackBinding* binding, WirFunctionId function,
+	long* incoming, byte argumentCount, WirRuntimeResult* result, within allocator)
+{
+	WirRuntimeCallbackBinding* session = binding.session;
+	WirRuntimeDebugController* debug = session.debug;
+	uint callerDepth = debug.frameCount;
+	if (callerDepth >= debug.frameLimit)
+	{
+		trapRuntime(result, binding.image, RUNTIME_FRAME_LIMIT, function, 0);
+		return 0;
+	}
+	WirRuntimeModule* entry = session.loaded;
+	WirRuntimeModule* target = binding.loaded;
+	WirRuntimeContext* context = &target.context;
+	WirRuntimeExecutionFrame* frame = &debug.frames[callerDepth];
+	if (!initializeRuntimeExecutionFrame(frame, context, binding.image, binding.module, target,
+		function, incoming, argumentCount, 0, null, result))
+		return 0;
+	frame.owner = target == entry ? null : (escaped WirRuntimeModule*)target;
+	debug.frameCount++;
+	long value = 0;
+	while (true)
+	{
+		value = resumeRuntimeExecutionFrames(&entry.context, session.image, session.module, entry,
+			session.host, debug.frames, &debug.frameCount, debug.frameLimit, result, debug, callerDepth);
+		if (readRuntimeDebugState(debug) != WIR_DEBUG_STATE_PAUSED)
+			break;
+		debug.nativeWorker.pauseCallback();
+	}
+	while (debug.frameCount > callerDepth)
+	{
+		WirRuntimeExecutionFrame* unfinished = &debug.frames[--debug.frameCount];
+		WirRuntimeModule* owner = unfinished.owner == null ? entry : unfinished.owner;
+		rewindRuntimeStackToFrame(&owner.context, unfinished);
+		popRuntimeFrame(owner);
+		releaseRuntimeExecutionFrame(unfinished);
+	}
+	entry.context.activeFrameDepth = callerDepth;
+	context.activeFrameDepth = callerDepth;
+	return value;
 }
 
 // A callback can belong to a different module from the native import that invokes it. Its failure must

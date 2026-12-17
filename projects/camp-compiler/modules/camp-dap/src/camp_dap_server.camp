@@ -71,6 +71,7 @@ internal struct DapRequest
 /// It maps protocol ids to the identities of a `CompilationDebugSession` (stops, logical frames, variable paths) and
 /// holds no debugging logic of its own: the program is built by `camp-cli` and run by `camp-service`. A command that
 /// runs the program returns when the program next stops, so a request that arrives meanwhile waits in the input.
+/// The process host checks [needsImmediateExit] after draining the last events when it ends a mixed session.
 public escaped class DapServer
 {
 	DapFrameReader* reader;
@@ -79,6 +80,8 @@ public escaped class DapServer
 	List<char>* output;
 	List<char>* project;
 	List<char>* testFilter;
+	fixed escaped string[CAMP_CLI_DEBUG_MAX_NATIVE_TARGETS] nativeTargets;
+	uint nativeTargetCount;
 	List<char>* failure;
 	DapState state;
 	int exitCode;
@@ -134,7 +137,8 @@ public escaped class DapServer
 
 	public ~DapServer()
 	{
-		this.closeProgram();
+		if (!this.needsImmediateExit())
+			this.closeProgram();
 		within (this.allocator)
 		{
 			delete this.reader;
@@ -143,6 +147,7 @@ public escaped class DapServer
 			delete this.output;
 			delete this.project;
 			delete this.testFilter;
+			this.clearNativeTargets();
 			delete this.failure;
 		}
 	}
@@ -187,6 +192,9 @@ public escaped class DapServer
 
 	/// Returns the process exit code.
 	public int getExitCode() => this.exitCode;
+
+	/// The process must exit without unwinding if the server stops inside a native callback.
+	public bool needsImmediateExit() => this.debug != null && this.debug.getNativeCallbackPaused();
 
 	/// Returns where the server is in its life.
 	public DapState getState() => this.state;
@@ -337,7 +345,8 @@ public escaped class DapServer
 	bool openProgram()
 	{
 		this.failure.clear();
-		this.program = openCampCliDebugProgram(this.project.view(), this.testFilter.view(), this.failure);
+		this.program = openCampCliDebugProgram(this.project.view(), this.testFilter.view(), this.failure,
+			nativeTargets: this.nativeTargets[..this.nativeTargetCount]);
 		if (this.program == null)
 		{
 			if (this.failure.getLength() == 0)
@@ -365,6 +374,44 @@ public escaped class DapServer
 			this.failure.addRange("a referenced module of the program could not be mapped to its source");
 			this.closeProgram();
 			return false;
+		}
+		if (!this.debug.enableNativeCallbackDebugging())
+		{
+			this.failure.addRange("could not allocate the native callback debugger worker");
+			this.closeProgram();
+			return false;
+		}
+		return true;
+	}
+
+	void clearNativeTargets()
+	{
+		within (this.allocator)
+			while (this.nativeTargetCount != 0)
+				delete this.nativeTargets[--this.nativeTargetCount];
+	}
+
+	bool readNativeTargets(JsonView arguments)
+	{
+		this.clearNativeTargets();
+		JsonView targets = default;
+		if (!findDapProperty(arguments, "nativeTargets", out targets))
+			return true;
+		if (targets.getType() != JsonType.ARRAY)
+			return false;
+		List<char>* text = new List<char>() finally delete;
+		foreach (JsonView target in targets.elements())
+		{
+			if (target.getType() != JsonType.STRING || this.nativeTargetCount == this.nativeTargets.length)
+				return false;
+			text.clear();
+			appendDapUnescaped(text, target.asStringEscaped());
+			if (text.getLength() == 0)
+				return false;
+			string owned = within (this.allocator) new $"{text.view()}";
+			if (owned == null)
+				return false;
+			this.nativeTargets[this.nativeTargetCount++] = owned;
 		}
 		return true;
 	}
@@ -442,6 +489,11 @@ public escaped class DapServer
 		this.project.addRange(project.view());
 		this.testFilter.clear();
 		readDapString(arguments, "testFilter", this.testFilter);
+		if (!this.readNativeTargets(arguments))
+		{
+			this.respondError(request, "nativeTargets must be an array of MODULE:host strings");
+			return;
+		}
 		bool entry = false;
 		this.stopOnEntry = readDapBool(arguments, "stopOnEntry", out entry) && entry;
 		if (!this.openProgram())
@@ -670,16 +722,7 @@ public escaped class DapServer
 		this.stopId = 0;
 		this.state = TERMINATED;
 		if (event.kind == ExecutionEventKind.COMPLETED)
-		{
-			JsonWriter writer = default;
-			this.startEvent(&writer, "exited");
-			writer.writeName("body");
-			writer.writeObjectStart();
-			writer.writeName("exitCode");
-			writer.write((int)event.exitCode);
-			writer.writeObjectEnd();
-			this.finishMessage(&writer);
-		}
+			this.sendExited((int)event.exitCode);
 		else if (event.kind == ExecutionEventKind.TRAPPED && !this.trapShown)
 		{
 			List<char>* text = new List<char>() finally delete;
@@ -692,9 +735,34 @@ public escaped class DapServer
 		this.sendEvent("terminated");
 	}
 
+	void sendExited(int exitCode)
+	{
+		JsonWriter writer = default;
+		this.startEvent(&writer, "exited");
+		writer.writeName("body");
+		writer.writeObjectStart();
+		writer.writeName("exitCode");
+		writer.write(exitCode);
+		writer.writeObjectEnd();
+		this.finishMessage(&writer);
+	}
+
+	bool stopWhileNativeCallWaits()
+	{
+		if (!this.needsImmediateExit())
+			return false;
+		this.paused = false;
+		this.state = EXITED;
+		this.sendExited(1);
+		this.sendEvent("terminated");
+		return true;
+	}
+
 	void handleTerminate(DapRequest* request)
 	{
 		this.respondEmpty(request);
+		if (this.stopWhileNativeCallWaits())
+			return;
 		if (this.state == STARTED || this.state == LAUNCHED)
 		{
 			this.paused = false;
@@ -706,12 +774,19 @@ public escaped class DapServer
 	void handleDisconnect(DapRequest* request)
 	{
 		this.respondEmpty(request);
+		if (this.stopWhileNativeCallWaits())
+			return;
 		this.closeProgram();
 		this.state = EXITED;
 	}
 
 	void handleRestart(DapRequest* request)
 	{
+		if (this.needsImmediateExit())
+		{
+			this.respondError(request, "restart is unavailable while a native call waits on a stopped callback");
+			return;
+		}
 		if (this.state != STARTED && this.state != TERMINATED)
 		{
 			this.respondError(request, "restart follows a launch that has started");
@@ -732,13 +807,19 @@ public escaped class DapServer
 
 	void handleReload(DapRequest* request)
 	{
+		if (this.needsImmediateExit())
+		{
+			this.respondError(request, "reload is unavailable while a native call waits on a stopped callback");
+			return;
+		}
 		if (this.debug == null || (this.state != LAUNCHED && this.state != STARTED))
 		{
 			this.respondError(request, "reload needs a program that has not ended");
 			return;
 		}
 		this.failure.clear();
-		CampCliDebugProgram* candidate = openCampCliDebugProgram(this.project.view(), this.testFilter.view(), this.failure);
+		CampCliDebugProgram* candidate = openCampCliDebugProgram(this.project.view(), this.testFilter.view(), this.failure,
+			nativeTargets: this.nativeTargets[..this.nativeTargetCount]);
 		if (candidate == null)
 		{
 			this.respondError(request, this.failure.getLength() == 0 ? "the edited project could not be built" : this.failure.view());

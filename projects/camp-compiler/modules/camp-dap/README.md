@@ -25,7 +25,8 @@ the mapping between protocol ids and the identities of the session.
 
 - `launch`: `project` (a `.campbuild` or `.camp` file, relative to `cwd` when given), `stopOnEntry`, `testFilter` (the
   exact ID of one test: the build is a test build and that test is the program), `backend` (`auto` or `waystone`; the
-  program runs on Waystone). Program arguments, `noDebug` and `attach` are refused. The build happens in `launch`; its
+  program runs on Waystone), and `nativeTargets` (an array of `MODULE:host` selections for shared libraries in a WIR app).
+  Program arguments, `noDebug` and `attach` are refused. The build happens in `launch`; its
   failure is the response's message. `configurationDone` starts the program.
 - `setBreakpoints` by source path, replacing the file's list. A breakpoint is verified, moved to the next line with code
   (with a message), or unverified with the reason (a line outside any function, a file outside the build). Conditions, hit
@@ -36,6 +37,11 @@ the mapping between protocol ids and the identities of the session.
   effects fail without running).
 - `continue`, `next`, `stepIn`, `stepOut`, `terminate`, `disconnect`, `restart` (builds the project again and rebinds the
   breakpoints; breakpoint ids stay the same).
+- A session with native shared libraries executes on a worker thread. A library that requires the main thread may
+  therefore fail during debugging. Breakpoints and steps can stop in WIR callbacks on the worker. The callback returns
+  its actual result when resumed. Callbacks on threads started by the library run without debugger stops. If you terminate
+  or disconnect with a callback paused while native code waits, the adapter sends `exited` and `terminated` and ends its
+  process. Restart is unavailable at that stop.
 - `camp/reload`: edit and continue. It builds the project again and asks the session to replace the code of the running
   program. The answer's `status` is `ok` (with `replacedFunctions`), `noChange`, `restartRequired` (with `issues`, and a
   console `output` event; the program keeps running its old code), `busy`, `invalid`, `limit` or `failed`; breakpoint
