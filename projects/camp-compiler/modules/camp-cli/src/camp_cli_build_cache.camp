@@ -103,6 +103,13 @@ internal bool campCliComputeModuleKeys(BuildGraph* graph, BuildModelInput[] inpu
 	return true;
 }
 
+// The bits index the exported references in the same order as the producer's compile key.
+internal struct CampCliWirSharedTypes
+{
+	bool recorded;
+	ulong providers;
+}
+
 // A completed producer publishes these small decision facts before consumers need its image.
 internal struct CampCliWirBuildSummary
 {
@@ -110,9 +117,12 @@ internal struct CampCliWirBuildSummary
 	fixed char[CAMP_FINGERPRINT_TEXT_LENGTH] image;
 	fixed char[CAMP_FINGERPRINT_TEXT_LENGTH] api;
 	PackageWirIdentity identity;
+	CampCliWirSharedTypes sharedTypes;
 }
 
 inline uint CAMP_CLI_WIR_BUILD_RECORD_MAGIC = 0x31524243; // CBR1
+// Exported library builds have no entry. CBR2 uses the entry fields for the shared-type mask.
+inline uint CAMP_CLI_WIR_SHARED_BUILD_RECORD_MAGIC = 0x32524243; // CBR2
 inline uint CAMP_CLI_WIR_BUILD_RECORD_CHECKSUM = 160;
 
 uint campCliBuildRecordWord(const byte[] bytes, nuint offset) => (uint)bytes[offset]
@@ -167,8 +177,10 @@ internal bool campCliReadBuildRecordBytes(FileHandle file, ulong offset, byte[] 
 
 bool campCliDecodeWirBuildRecord(const byte[] record, CampCliWirBuildSummary* summary)
 {
-	if (record.length != Wstn::WIR_BUILD_RECORD_SIZE
-		|| campCliBuildRecordWord(record, 0) != CAMP_CLI_WIR_BUILD_RECORD_MAGIC) return false;
+	if (record.length != Wstn::WIR_BUILD_RECORD_SIZE) return false;
+	uint magic = campCliBuildRecordWord(record, 0);
+	bool shared = magic == CAMP_CLI_WIR_SHARED_BUILD_RECORD_MAGIC;
+	if (magic != CAMP_CLI_WIR_BUILD_RECORD_MAGIC && !shared) return false;
 	fixed char[CAMP_FINGERPRINT_TEXT_LENGTH] digest = default;
 	fixed byte[32] expected = default;
 	CampFingerprintHasher hash = default;
@@ -189,6 +201,13 @@ bool campCliDecodeWirBuildRecord(const byte[] record, CampCliWirBuildSummary* su
 		for (uint part = 0; part < width; part++)
 			values[index] |= (ulong)record[cursor++] << (int)(8 * part);
 	}
+	summary.sharedTypes = default;
+	if (shared)
+	{
+		if (values[8] != 0 || values[9] != 0 || values[10] != 0) return false;
+		summary.sharedTypes = { true, values[6] | (values[7] << 32) };
+		values[6] = values[7] = 0;
+	}
 	summary.identity = { (ProjectId)(uint)values[0], (ModuleId)(uint)values[1], values[2], values[3], values[4], values[5],
 		(SymbolId)(uint)values[6], (SourceId)(uint)values[7],
 		{ (DocumentId)(uint)values[8], { (uint)values[9], (uint)values[10] } } };
@@ -196,12 +215,13 @@ bool campCliDecodeWirBuildRecord(const byte[] record, CampCliWirBuildSummary* su
 }
 
 internal bool campCliEncodeWirBuildRecord(byte[] record, const CampCliModuleKeys* keys,
-	const char[] api, PackageWirIdentity identity)
+	const char[] api, PackageWirIdentity identity, CampCliWirSharedTypes sharedTypes = default)
 {
 	if (record.length != Wstn::WIR_BUILD_RECORD_SIZE || keys == null) return false;
 	for (nuint index = 0; index < record.length; index++) record[index] = 0;
+	uint magic = sharedTypes.recorded ? CAMP_CLI_WIR_SHARED_BUILD_RECORD_MAGIC : CAMP_CLI_WIR_BUILD_RECORD_MAGIC;
 	for (uint part = 0; part < 4; part++)
-		record[part] = (byte)(CAMP_CLI_WIR_BUILD_RECORD_MAGIC >> (int)(8 * part));
+		record[part] = (byte)(magic >> (int)(8 * part));
 	if (!campCliBuildRecordDigest(keys.compile[..], record[4..36])
 		|| !campCliBuildRecordDigest(keys.inputs[..], record[36..68])
 		|| !campCliBuildRecordDigest(api, record[68..100])) return false;
@@ -210,6 +230,13 @@ internal bool campCliEncodeWirBuildRecord(byte[] record, const CampCliModuleKeys
 		identity.getGraphFingerprint(), identity.getSemanticFingerprint(), identity.getConfigurationFingerprint(),
 		identity.getTargetFingerprint(), (uint)identity.getEntrySymbol(), (uint)identity.getEntrySource(),
 		(uint)entry.document, entry.span.start, entry.span.length };
+	if (sharedTypes.recorded)
+	{
+		if (values[6] != 0 || values[7] != 0 || values[8] != 0 || values[9] != 0 || values[10] != 0)
+			return false;
+		values[6] = sharedTypes.providers & (ulong)uint.MAX;
+		values[7] = sharedTypes.providers >> 32;
+	}
 	nuint cursor = 100;
 	for (uint index = 0; index < values.length; index++)
 	{
@@ -257,7 +284,7 @@ internal bool campCliAppendProducerIdentity(CampFingerprintHasher* hash, const b
 	fixed char[CAMP_FINGERPRINT_TEXT_LENGTH] digest = default;
 	if (!campCliWirBuildRecordOffset(image, out offset)
 		|| !Wstn::copyWirContentHashText(image, digest[..]) || !campCliTextEquals(digest[..], summary.image[..])
-		|| !campCliEncodeWirBuildRecord(record[..], &summary.keys, summary.api[..], summary.identity)) return false;
+		|| !campCliEncodeWirBuildRecord(record[..], &summary.keys, summary.api[..], summary.identity, summary.sharedTypes)) return false;
 	for (nuint index = 0; index < record.length; index++)
 		if (image[offset + index] != record[index]) return false;
 	hash.appendBytes(image[..Wstn::WIR_HEADER_SIZE]);
@@ -322,13 +349,14 @@ internal bool campCliRefreshWirBuildRecord(const char[] output, const CampCliMod
 	if (!Wstn::copyWirContentHashText(image.bytes, digest[..])
 		|| !campCliTextEquals(summary.image[..], digest[..])
 		|| !campCliEncodeWirBuildRecord(image.bytes[offset..offset + Wstn::WIR_BUILD_RECORD_SIZE],
-			keys, current.api[..], current.identity)) return false;
+			keys, current.api[..], current.identity, current.sharedTypes)) return false;
 	IoError error = default;
 	return writeCampCliAtomicBytes(output, image.bytes, out error) == OK;
 }
 
 internal bool campCliWirBuildRecordMatches(const char[] output, const CampCliModuleKeys* keys,
-	bool rebuild, out PackageWirIdentity identity, const byte[] captured = default, within allocator)
+	bool rebuild, out PackageWirIdentity identity, const byte[] captured = default,
+	CampCliWirSharedTypes* sharedTypes = null, within allocator)
 {
 	identity = default;
 	CampCliWirBuildSummary summary = default;
@@ -343,13 +371,15 @@ internal bool campCliWirBuildRecordMatches(const char[] output, const CampCliMod
 	if (!campCliTextEquals(summary.keys.inputs[..], keys.inputs[..])
 		&& !campCliRefreshWirBuildRecord(output, keys, &summary)) return false;
 	identity = summary.identity;
+	if (sharedTypes != null) *sharedTypes = summary.sharedTypes;
 	return true;
 }
 
 // Stamps the caller's unpublished image, before its one atomic image+record publication.
 internal bool campCliSetWirBuildRecord(byte[] bytes, const char[] output, const CampCliModuleKeys* keys,
 	PackageWirIdentity identity, CompilerMetadataArtifact* artifact,
-	CompilationReferenceView view = CompilationReferenceView.SOURCE, within allocator)
+	CompilationReferenceView view = CompilationReferenceView.SOURCE, CampCliReferences* references = null,
+	CampCliWirSharedTypes* sharedTypes = null, within allocator)
 {
 	nuint offset;
 	if (artifact == null || !campCliWirBuildRecordOffset(bytes, out offset)) return false;
@@ -357,5 +387,35 @@ internal bool campCliSetWirBuildRecord(byte[] bytes, const char[] output, const 
 	List<char>* ignored = new List<char>() finally delete;
 	if (own == null || ignored == null
 		|| !campCliKeepReferenceInterface(artifact, { ignored.CharWriter, ignored.CharWriter }, output, "", own, view)) return false;
-	return campCliEncodeWirBuildRecord(bytes[offset..offset + Wstn::WIR_BUILD_RECORD_SIZE], keys, own.getBuildApiKey(0), identity);
+	CampCliWirSharedTypes decision = default;
+	SourceLocation entry = identity.getEntryLocation();
+	if (view == CompilationReferenceView.EXPORTED && references != null
+		&& (uint)identity.getEntrySymbol() == 0 && (uint)identity.getEntrySource() == 0
+		&& (uint)entry.document == 0 && entry.span.start == 0 && entry.span.length == 0)
+		decision = campCliRecordWirSharedTypes(references, own.sharedTypeUses[0]);
+	if (sharedTypes != null) *sharedTypes = decision;
+	return campCliEncodeWirBuildRecord(bytes[offset..offset + Wstn::WIR_BUILD_RECORD_SIZE], keys,
+		own.getBuildApiKey(0), identity, decision);
+}
+
+CampCliWirSharedTypes campCliRecordWirSharedTypes(CampCliReferences* references, CampCliSharedTypeUses* uses)
+{
+	CampCliWirSharedTypes result = { true, 0 };
+	if (uses == null) return result;
+	fixed bool[CAMP_CLI_MAX_COMPILED_REFERENCES] found = default;
+	uint ordinal = 0;
+	for (uint reference = 0; reference < references.count; reference++)
+	{
+		if (references.entries[reference].referenceView != CompilationReferenceView.EXPORTED) continue;
+		for (uint used = 0; used < uses.count; used++)
+			if (campCliTextEquals(references.names[reference], uses.names[used]))
+			{
+				found[used] = true;
+				result.providers |= (ulong)1 << (int)ordinal;
+			}
+		ordinal++;
+	}
+	for (uint used = 0; used < uses.count; used++)
+		if (!found[used]) return default;
+	return result;
 }
