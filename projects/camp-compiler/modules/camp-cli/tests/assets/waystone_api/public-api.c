@@ -164,6 +164,12 @@ static int check_delivery(WstnWirModuleImage *image, const char *host, WstnAlloc
     CHECK(catalog != NULL && status == 0);
     uint32_t count = WstnWaystoneTargetCatalog_targetCount(first);
     CHECK(count != 0 && WstnWaystoneTargetCatalog_targetCount(catalog) == count);
+    uint32_t fact_count = WstnWaystoneTargetCatalog_factCount(catalog);
+    WstnCatalogFact fact[2] = {0};
+    CHECK(fact_count >= 2 && WstnWaystoneTargetCatalog_readFacts(catalog, 0, fact, 2) == 2);
+    CHECK(fact[0].length > 0 && fact[0].name[0] != '\0');
+    CHECK(WstnWaystoneTargetCatalog_readFacts(catalog, fact_count - 1, fact, 2) == 1);
+    CHECK(WstnWaystoneTargetCatalog_readFacts(catalog, fact_count, fact, 2) == 0);
     WstnWaystoneTargetCatalog_destroy(first);
     char name[64];
     uint32_t name_length;
