@@ -361,8 +361,15 @@ static int check_emitter_declarations(WstnAllocator **allocator)
     uint32_t registers[] = {integer};
     uint32_t code[] = {0x04u | (37u << 16), 0x95u};
     CHECK(WstnWaystoneWirEmitter_emitCode(emitter, function, registers, 1, code, 2));
-    WstnWirDebugRow row = {.function = function, .pc = 0, .line = 1, .column = 1};
-    CHECK(WstnWaystoneWirEmitter_addDebugRows(emitter, "src/main.camp", 13, &row, 1));
+    WstnWirSourceFileId main_file = WstnWaystoneWirEmitter_declareSourceFile(emitter, "src/main.camp", 13);
+    WstnWirSourceFileId inline_file = WstnWaystoneWirEmitter_declareSourceFile(emitter, "src/inline.camp", 15);
+    CHECK(main_file != 0 && inline_file != 0 && main_file != inline_file);
+    CHECK(WstnWaystoneWirEmitter_declareSourceFile(emitter, "src/main.camp", 13) == main_file);
+    WstnWirDebugRow locations[] = {
+        {.function = function, .pc = 0, .file = main_file, .line = 1, .column = 1},
+        {.function = function, .pc = 1, .file = inline_file, .line = 2, .column = 1},
+    };
+    CHECK(WstnWaystoneWirEmitter_addDebugRows(emitter, locations, 2));
     const WstnWirMetadataSetData metadata_set[] = {{.id = 1, .schemaName = 1, .schemaMajor = 1, .tableCount = 1}};
     char schema_name[] = "schema", table_name[] = "table", column_name[] = "value";
     const WstnWirMetadataStringData strings[] = {
