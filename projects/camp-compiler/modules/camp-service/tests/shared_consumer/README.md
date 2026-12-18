@@ -6,10 +6,10 @@ build-input compilation and execution, intrinsic log delivery, and compiler
 diagnostics through the shared boundary. It is excluded from the production
 module manifest; the CLI and other compiler modules retain static references.
 
-From the beta repository root, run:
+Run it with a Fresh compiler (it builds `camp-service` as a shared library first, so the first run takes a while):
 
 ```sh
-"$CAMP_BOOTSTRAP_TOOL" test projects/camp-compiler/modules/camp-service/tests/shared_consumer/shared-consumer.campbuild --filter 'sharedService*'
+./run.sh /path/to/campc
 ```
 
 The caller supplies the entire logical build/source universe in memory. No
