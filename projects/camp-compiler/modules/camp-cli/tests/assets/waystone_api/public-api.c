@@ -406,6 +406,10 @@ static int check_emitter_declarations(WstnAllocator **allocator)
     name = WstnWaystoneWirEmitter_internString(emitter, "answer", 6);
     WstnWirFunctionId function = WstnWaystoneWirEmitter_declareFunction(emitter, name, integer, NULL, 0);
     CHECK(function != 0 && WstnWaystoneWirEmitter_declareExport(emitter, WstnWirSymbolKind_SYMBOL_FUNCTION, name, function, 0) != 0);
+    const WstnWirLocalDeclaration locals[] = {{integer, 0}, {integer, 0}};
+    CHECK(WstnWaystoneWirEmitter_declareLocals(emitter, 0, locals, 2) == 0);
+    CHECK(WstnWaystoneWirEmitter_declareLocals(emitter, function, locals, 2) == 1);
+    CHECK(WstnWaystoneWirEmitter_declareLocals(emitter, function, locals, 1) == 3);
     uint32_t registers[] = {integer};
     uint32_t code[] = {0x04u | (37u << 16), 0x95u};
     CHECK(WstnWaystoneWirEmitter_emitCode(emitter, function, registers, 1, code, 2));
