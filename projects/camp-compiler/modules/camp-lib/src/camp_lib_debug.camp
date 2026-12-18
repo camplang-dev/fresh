@@ -112,6 +112,7 @@ internal struct DebugGeneration
 {
 	uint identifier;
 	escaped DebugDocument[] documents;
+	escaped ProjectDebugVariable[] variables;
 }
 
 internal struct DebugSourceBreakpoint
@@ -125,6 +126,7 @@ internal escaped class DebugProgramCore
 	escaped Compilation* compilation;
 	escaped string name;
 	escaped DebugDocument[] documents;
+	escaped ProjectDebugVariable[] variables;
 	Table<DebugProgramInput> inputs;
 	SourceId lineage;
 	ProjectRevision compiledRevision;
@@ -132,11 +134,13 @@ internal escaped class DebugProgramCore
 	nuint owners;
 
 	internal DebugProgramCore(escaped Compilation* compilation, escaped string name, escaped DebugDocument[] documents,
-		escaped Table<DebugProgramInput> inputs, SourceId lineage, ProjectRevision revision, bool verify, within this.allocator)
+		escaped Table<DebugProgramInput> inputs, SourceId lineage, ProjectRevision revision, bool verify,
+		escaped ProjectDebugVariable[] variables, within this.allocator)
 	{
 		this.compilation = compilation;
 		this.name = name;
 		this.documents = documents;
+		this.variables = variables;
 		this.inputs = inputs;
 		this.lineage = lineage;
 		this.compiledRevision = revision;
@@ -151,6 +155,7 @@ internal escaped class DebugProgramCore
 			delete this.compilation;
 			releaseProjectDebugInputs(&this.inputs);
 			releaseProjectDebugDocuments(this.documents);
+			releaseProjectDebugVariables(this.variables);
 			delete this.name;
 		}
 	}
@@ -234,7 +239,7 @@ export escaped class DebugSession
 			delete this.execution;
 			delete this.program;
 			for (uint index = 0; index < this.generations.count; index++)
-				releaseProjectDebugDocuments(this.generations.at(index).documents);
+				this.releaseGeneration(this.generations.items[index]);
 			this.generations.release();
 			this.breakpoints.release();
 		}
@@ -375,6 +380,119 @@ export escaped class DebugSession
 		while (written != 0 && count < destination.length && start + count < total);
 		return OK;
 	}
+	/// Copies the named source variables of a paused frame.
+	export OperationStatus readVariables(this, uint stop, uint frame, uint start, DebugVariable[] destination,
+		out uint count, out uint total, within allocator)
+	{
+		count = 0;
+		total = 0;
+		if (!this.tryEnter())
+			return BUSY;
+		finally this.leave();
+		Wstn::RuntimeFrame selected;
+		OperationStatus status = this.selectVariableFrame(stop, frame, out selected);
+		if (status != OK)
+			return status;
+		const ProjectDebugVariable[] variables = this.sourceVariables(selected.generation);
+		for (uint index = 0; index < variables.length; index++)
+		{
+			const ProjectDebugVariable* variable = &variables[index];
+			if (!isProjectFrameVariable(variable, selected.function))
+				continue;
+			if (total >= start && count < destination.length)
+			{
+				const char[] name = variable.name;
+				destination[count++] = { index + 1, variable.row.location, name.length, variable.type.length,
+					variable.row.storage == CampWirVariableStorage.ARGUMENT };
+			}
+			total++;
+		}
+		return start > total ? INVALID_ARGUMENT : OK;
+	}
+
+	/// Copies a named variable's spelling while its stop is active.
+	export OperationStatus copyVariableName(this, uint stop, uint frame, uint variable,
+		char[] destination, out nuint required, within allocator)
+		=> this.copyVariableText(stop, frame, variable, destination, out required, false);
+
+	/// Copies a named variable's Camp type while its stop is active.
+	export OperationStatus copyVariableType(this, uint stop, uint frame, uint variable,
+		char[] destination, out nuint required, within allocator)
+		=> this.copyVariableText(stop, frame, variable, destination, out required, true);
+
+	OperationStatus copyVariableText(uint stop, uint frame, uint variable, char[] destination,
+		out nuint required, bool type, within allocator)
+	{
+		required = 0;
+		if (!this.tryEnter())
+			return BUSY;
+		finally this.leave();
+		Wstn::RuntimeFrame selected;
+		OperationStatus status = this.selectVariableFrame(stop, frame, out selected);
+		if (status != OK)
+			return status;
+		const ProjectDebugVariable[] variables = this.sourceVariables(selected.generation);
+		if (variable == 0 || variable > variables.length || !isProjectFrameVariable(&variables[variable - 1], selected.function))
+			return NOT_FOUND;
+		const ProjectDebugVariable* source = &variables[variable - 1];
+		const char[] text = type ? source.type : (const char[])source.name;
+		required = text.length;
+		if (destination.length < required)
+			return BUFFER_TOO_SMALL;
+		text.copyTo<char>(destination[..required]);
+		return OK;
+	}
+
+	/// Reads a detached value observation for one named source variable.
+	export OperationStatus readVariableValue(this, uint stop, uint frame, uint variable,
+		out DebugVariableValue value, within allocator)
+	{
+		value = default;
+		if (!this.tryEnter())
+			return BUSY;
+		finally this.leave();
+		Wstn::RuntimeFrame selected;
+		OperationStatus status = this.selectVariableFrame(stop, frame, out selected);
+		if (status != OK)
+			return status;
+		const ProjectDebugVariable[] variables = this.sourceVariables(selected.generation);
+		if (variable == 0 || variable > variables.length || !isProjectFrameVariable(&variables[variable - 1], selected.function))
+			return NOT_FOUND;
+		const ProjectDebugVariable* source = &variables[variable - 1];
+		if (!projectVariableInScope(source, selected.pc))
+		{
+			value.availability = DebugVariableAvailability.OUT_OF_SCOPE;
+			return OK;
+		}
+		if (source.row.storage == CampWirVariableStorage.FRAME_FIELD)
+		{
+			value.availability = DebugVariableAvailability.UNAVAILABLE;
+			return OK;
+		}
+		Wstn::RuntimeFrameValue physical;
+		Wstn::RuntimeFrameValueSource kind = source.row.storage == CampWirVariableStorage.ARGUMENT
+			? Wstn::RuntimeFrameValueSource.ARGUMENT : Wstn::RuntimeFrameValueSource.LOCAL;
+		Wstn::WirRuntimeInspectionStatus read = this.execution.readFrameValue(stop, frame, kind, source.row.index, out physical);
+		value = { projectVariableAvailability(physical.availability), physical.byteSize, physical.hasScalar,
+			physical.hasBytes, physical.signedValue, physical.bits, physical.floatingValue };
+		return projectDebugInspectionStatus(read);
+	}
+
+	OperationStatus selectVariableFrame(uint stop, uint frame, out Wstn::RuntimeFrame selected, within allocator)
+	{
+		selected = default;
+		fixed Wstn::RuntimeFrame[1] page;
+		uint count;
+		uint total;
+		Wstn::WirRuntimeInspectionStatus status = this.execution.readFrames(stop, frame, page[..], out count, out total);
+		if (status != Wstn::WirRuntimeInspectionStatus.OK)
+			return projectDebugInspectionStatus(status);
+		if (count == 0)
+			return NOT_FOUND;
+		selected = page[0];
+		return selected.module == this.entryModule ? OK : NOT_FOUND;
+	}
+
 	/// Adopts a compatible prepared revision. Existing frames keep their code and source maps.
 	/// @remarks The caller may release the candidate as soon as this operation returns.
 	export DebugReplacement replaceCode(this, const DebugProgram* candidate, DebugReplacementIssue[] issues)
@@ -409,6 +527,10 @@ export escaped class DebugSession
 				return result;
 			bool kept = false;
 			finally if (!kept) releaseProjectDebugDocuments(documents);
+			ProjectDebugVariable[] variables = copyProjectDebugVariables(candidate.core.variables);
+			if (candidate.core.variables.length != 0 && variables.elements == null)
+				return result;
+			finally if (!kept) releaseProjectDebugVariables(variables);
 			Wstn::RuntimeReplacementIssue[] runtimeIssues = new Wstn::RuntimeReplacementIssue[issues.length] finally delete;
 			if (issues.length != 0 && runtimeIssues.elements == null)
 				return result;
@@ -425,7 +547,7 @@ export escaped class DebugSession
 			{
 				this.currentGeneration = replaced.generation;
 				result.generation = replaced.generation;
-				this.generations.items[this.generations.count++] = { replaced.generation, documents };
+				this.generations.items[this.generations.count++] = { replaced.generation, documents, variables };
 				kept = true;
 				for (uint index = 0; index < this.breakpoints.count; index++)
 				{
@@ -465,9 +587,31 @@ export escaped class DebugSession
 				|| this.execution.refersToCodeGeneration(this.entryModule, generation.identifier))
 				this.generations.items[kept++] = generation;
 			else
-				within (this.allocator) releaseProjectDebugDocuments(generation.documents);
+				this.releaseGeneration(generation);
 		}
 		this.generations.count = kept;
+	}
+
+	void releaseGeneration(DebugGeneration generation)
+	{
+		within (this.allocator)
+		{
+			releaseProjectDebugDocuments(generation.documents);
+			releaseProjectDebugVariables(generation.variables);
+		}
+	}
+
+	scoped(this) const ProjectDebugVariable[] sourceVariables(const this, uint generation)
+	{
+		if (generation <= 1)
+			return this.core.variables;
+		for (uint index = 0; index < this.generations.count; index++)
+		{
+			const DebugGeneration* entry = this.generations.at(index);
+			if (entry.identifier == generation)
+				return entry.variables;
+		}
+		return default;
 	}
 
 	scoped(this) const DebugDocument[] sourceDocuments(const this, uint generation)
