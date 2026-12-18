@@ -1,0 +1,235 @@
+namespace Camp;
+
+/// Owns the transient ABI image and the public type roots for the C header writer.
+public struct CampWirAbiSurface
+{
+	OperationStatus status;
+	Wstn::WirEmitResult image;
+	escaped Wstn::WirTypeId[] publicTypes;
+	uint publicTypeCount;
+	/// Types of extern classes: the header declares them and never defines them.
+	escaped Wstn::WirTypeId[] opaqueTypes;
+	uint opaqueTypeCount;
+	escaped CampWirAbiConstant[] constants;
+}
+
+/// Names a public inline constant without assigning it storage.
+public struct CampWirAbiConstant
+{
+	Wstn::WirStringId name;
+	Wstn::WirConstExprId value;
+	Wstn::WirPredicateId availability;
+	/// A text constant has the UTF-8 bytes of its string in [text] and no [value].
+	bool isText;
+	Wstn::WirStringId text;
+}
+
+/// Encodes the declaration-only ABI for the existing C writer. The caller never publishes this image as a module.
+public CampWirAbiSurface emitCampWirAbiSurface(LoweringAbiSurface* surface, SemanticTypeSystem* types,
+	SemanticSignatureSet* signatures, SymbolIndex* symbols, ModuleId module, CampWirFlagTable* flags,
+	within allocator)
+{
+	LoweringFragment* layout = surface.getLayout();
+	Wstn::WirEmitter* emitter = new Wstn::WirEmitter() finally delete;
+	if (emitter == null)
+		return { RESOURCE_LIMIT };
+	emitter.beginModule({ true });
+	CampWirPrimitiveTypes primitives = default;
+	campWirAddPrimitiveTypes(emitter, &primitives);
+	uint boundCount = campWirBoundKeyCount(layout);
+	Wstn::WirTypeId[] boundTypes = new Wstn::WirTypeId[boundCount] finally delete;
+	if (boundCount != 0 && boundTypes.elements == null)
+		return { RESOURCE_LIMIT };
+	primitives.boundTypes = boundTypes.elements;
+	if (!campWirPrimitiveTypesValid(primitives) || !campWirAddBoundTypes(layout, emitter, flags, &primitives))
+		return { FAILED };
+	Wstn::WirTypeId[] aggregates = new Wstn::WirTypeId[layout.getAggregateCount()] finally delete;
+	Wstn::WirTypeId[] storage = new Wstn::WirTypeId[layout.getStorageCount()] finally delete;
+	Wstn::WirFieldId[] fields = new Wstn::WirFieldId[layout.getFieldCount()] finally delete;
+	Wstn::WirTypeId[] pointers = new Wstn::WirTypeId[layout.getPointeeCount()] finally delete;
+	if ((layout.getAggregateCount() != 0 && aggregates.elements == null)
+		|| (layout.getStorageCount() != 0 && storage.elements == null)
+		|| (layout.getFieldCount() != 0 && fields.elements == null)
+		|| (layout.getPointeeCount() != 0 && pointers.elements == null))
+		return { RESOURCE_LIMIT };
+	primitives.dataPointers = pointers;
+	CampWirNaming naming = { symbols, signatures, types, layout };
+	// The surface's constants and residual expressions keep plain integers; only declarations name their types.
+	CampWirPrimitiveTypes plainPrimitives = primitives;
+	Wstn::WirTypeId[] namedTypes = new Wstn::WirTypeId[layout.getNamedCount()] {} finally delete;
+	if (layout.getNamedCount() != 0 && namedTypes.elements == null)
+		return { RESOURCE_LIMIT };
+	if (!campWirAddNamedTypes(layout, &naming, true, module, emitter, &primitives, namedTypes))
+		return { FAILED };
+	primitives.namedTypes = namedTypes.elements;
+	primitives.namedTypeCount = layout.getNamedCount();
+	if (campWirAddAggregateTypes(&naming, layout, primitives, emitter, aggregates, storage, fields, symbols, flags)
+		!= CampWirDiagnosticCode.NONE
+		|| campWirAddStorageTypes(layout, primitives, emitter, aggregates, storage, symbols, flags)
+		!= CampWirDiagnosticCode.NONE)
+		return { FAILED };
+
+	for (uint index = 0; index < surface.getCallableCount(); index++)
+	{
+		LoweringAbiCallable callable = surface.getCallable(index);
+		SemanticSignatureDescriptor declaration = signatures.getSignature(callable.signature);
+		fixed Wstn::WirTypeId[127] parameters = default;
+		for (uint parameter = 0; parameter < callable.parameterCount; parameter++)
+		{
+			LoweringAbiParameter shape = surface.getParameter(callable.firstParameter + parameter);
+			parameters[parameter] = shape.aggregate.isNone() ? campWirResolveScalarType(shape.scalar, primitives)
+				: campWirAggregateResultType(layout, types, shape.aggregate, storage);
+			if (parameters[parameter].isNone())
+				return { FAILED };
+		}
+		Wstn::WirTypeId result = campWirResolveScalarType(callable.result, primitives);
+		Wstn::WirTypeId aggregate = campWirAggregateResultType(layout, types, callable.resultType, storage);
+		if (!aggregate.isNone())
+			result = aggregate;
+		if (result.isNone() || !campWirEmitAbiCallable(emitter, types, signatures, symbols, flags,
+			declaration, result, parameters[..callable.parameterCount]))
+			return { FAILED };
+	}
+
+	CampWirAbiConstant[] constants = new CampWirAbiConstant[surface.getConstantCount()];
+	finally { delete constants; }
+	if (surface.getConstantCount() != 0 && constants.elements == null)
+		return { RESOURCE_LIMIT };
+	for (uint index = 0; index < constants.length; index++)
+	{
+		LoweringAbiConstant constant = surface.getConstant(index);
+		Wstn::WirPredicateId availability = default;
+		if (!campWirBuildAvailabilityPredicate(symbols, flags, emitter, symbols.getAvailability(constant.symbol),
+			out availability))
+			return { FAILED };
+		const char[] name = symbols.getSymbol((uint)constant.symbol - 1).getNativeName();
+		if (name.length == 0)
+			return { FAILED };
+		if (constant.text)
+		{
+			const byte[] bytes = surface.getConstantText(constant);
+			constants[index] = { .name = emitter.addString(name), .availability = availability, .isText = true,
+				.text = emitter.addString({ .elements = (const char*)bytes.elements, .length = bytes.length }) };
+			continue;
+		}
+		Wstn::WirTypeId type = campWirResolveScalarType(constant.scalar, plainPrimitives);
+		if (type.isNone())
+			return { FAILED };
+		Wstn::WirConstExprId value = constant.stepCount == 0 ? emitter.internIntLiteralExpr(type, constant.bits)
+			: campWirResidualExpression(layout, constant.firstStep, constant.stepCount, plainPrimitives, storage,
+				symbols, flags, emitter);
+		if (value.isNone())
+			return { FAILED };
+		constants[index] = { emitter.addString(name), value, availability };
+	}
+
+	Wstn::WirTypeId[] publicTypes = new Wstn::WirTypeId[aggregates.length];
+	Wstn::WirTypeId[] opaqueTypes = new Wstn::WirTypeId[aggregates.length];
+	if (aggregates.length != 0 && (publicTypes.elements == null || opaqueTypes.elements == null))
+	{
+		delete publicTypes;
+		delete opaqueTypes;
+		return { RESOURCE_LIMIT };
+	}
+	uint count = 0;
+	uint opaqueCount = 0;
+	for (uint index = 0; index < aggregates.length; index++)
+	{
+		SymbolId symbol = layout.getAggregate(index).getSymbol();
+		if ((uint)symbol == 0 || !semanticSymbolIsLinkable(symbols, symbol)
+			|| symbols.getDocumentModule(symbols.getSymbol((uint)symbol - 1).document) != module)
+			continue;
+		// An extern class has no layout of its own to publish: the header names it and stays opaque.
+		SemanticTypeId declared = types.findBySymbol(symbol);
+		if (!declared.isNone() && types.getType(declared).externStorage)
+			opaqueTypes[opaqueCount++] = aggregates[index];
+		else
+			publicTypes[count++] = aggregates[index];
+	}
+	Wstn::WirEmitResult image = emitter.finish();
+	if (!image.succeeded() || image.getBytes().length == 0)
+	{
+		delete publicTypes;
+		delete opaqueTypes;
+		return { FAILED, image };
+	}
+	CampWirAbiConstant[] exposed = constants;
+	constants = default;
+	return { OK, image, publicTypes, count, opaqueTypes, opaqueCount, exposed };
+}
+
+bool campWirEmitAbiCallable(Wstn::WirEmitter* emitter, SemanticTypeSystem* types,
+	SemanticSignatureSet* signatures, SymbolIndex* symbols, CampWirFlagTable* flags, SemanticSignatureDescriptor declaration,
+	Wstn::WirTypeId result, Wstn::WirTypeId[] parameters, within allocator)
+{
+	SymbolId symbol = declaration.getSymbol();
+	Wstn::WirPredicateId available = default;
+	if (!campWirBuildAvailabilityPredicate(symbols, flags, emitter, symbols.getAvailability(symbol), out available))
+		return false;
+	for (uint index = 0; index < declaration.getAttributeCount(); index++)
+	{
+		SemanticAttributeDescriptor attribute = signatures.getAttribute(declaration.getId(), index);
+		if (attribute.parameterAttribute || attribute.getName().compareTo("symbol") != 0)
+			continue;
+		fixed SemanticSymbolArm[SEMANTIC_SYMBOL_ARM_LIMIT] arms = default;
+		const char[] text = attribute.getArgument();
+		uint count = semanticSymbolArms(text, default, types, symbols, arms[..]);
+		if (count == 0)
+			break;
+		for (uint arm = 0; arm < count; arm++)
+		{
+			const char[] name;
+			Wstn::WirPredicateId condition = default;
+			if (!semanticSymbolArmName(text, arms[arm], out name)
+				|| !campWirBuildAvailabilityPredicate(symbols, flags, emitter, arms[arm].condition, out condition))
+				return false;
+			Wstn::WirPredicateId selected = condition.isImplicitTrue() ? available
+				: available.isImplicitTrue() ? condition : emitter.predicateAnd(available, condition);
+			if (!campWirEmitAbiPrototype(emitter, types, symbols, flags, declaration, result, parameters, name, selected))
+				return false;
+			if (condition.isImplicitTrue())
+				return true;
+			Wstn::WirPredicateId fallback = emitter.predicateNot(condition);
+			available = available.isImplicitTrue() ? fallback : emitter.predicateAnd(available, fallback);
+		}
+		return count != 0;
+	}
+	const char[] nativeName = symbols.getSymbol((uint)symbol - 1).getNativeName();
+	return campWirEmitAbiPrototype(emitter, types, symbols, flags, declaration, result, parameters, nativeName, available);
+}
+
+bool campWirEmitAbiPrototype(Wstn::WirEmitter* emitter, SemanticTypeSystem* types,
+	SymbolIndex* symbols, CampWirFlagTable* flags, SemanticSignatureDescriptor declaration,
+	Wstn::WirTypeId result, Wstn::WirTypeId[] parameters, const char[] nativeName,
+	Wstn::WirPredicateId availability, within allocator)
+{
+	if (nativeName.length == 0)
+		return false;
+	Wstn::WirStringId name = emitter.addString(nativeName);
+	Wstn::WirFunctionId function = emitter.addFunctionPrototype(name, result, (byte)parameters.length);
+	if (function.isNone())
+		return false;
+	Wstn::WirCallingConvention convention = Wstn::WirCallingConvention.CDECL;
+	if (declaration.getDeferredCallSpec() != 0)
+	{
+		if (!campWirSetDeferredFunctionSignature(types, symbols, flags, emitter,
+			declaration.getDeferredCallSpec(), function, result, parameters, out convention))
+			return false;
+	}
+	else
+	{
+		CallSpecResult spec = declaration.getCallSpec();
+		if (spec.callingConvention != CallingConvention.UNKNOWN)
+			convention = campWirBuiltInConvention(spec.callingConvention);
+		emitter.setFunctionSignature(function, result, parameters, 0, convention);
+	}
+	Wstn::WirExportId exported = emitter.declareExport(SYMBOL_FUNCTION, name, function, default);
+	Wstn::WirStringId provider = emitter.addString("__wstn_unqualified");
+	Wstn::WirImportId imported = emitter.declareImport({ .source = NATIVE_LIBRARY, .kind = SYMBOL_FUNCTION,
+		.provider = provider, .entry = name, .function = function, .callingConvention = convention });
+	return (uint)exported != 0 && (uint)imported != 0
+		&& (availability.isImplicitTrue()
+			|| (emitter.addCondition(Wstn::WirConditionEntityKind.FUNCTION, 0, function.raw(), availability)
+				&& emitter.addCondition(Wstn::WirConditionEntityKind.IMPORT, 0, imported.raw(), availability)
+				&& emitter.addCondition(Wstn::WirConditionEntityKind.EXPORT, 0, (uint)exported, availability)));
+}
