@@ -291,6 +291,38 @@ static int check_emitter_types(WstnWaystoneWirEmitter *emitter, WstnWirTypeId in
     return 1;
 }
 
+static int check_emitter_declarations(WstnAllocator **allocator)
+{
+    WstnWaystoneWirEmitter *emitter = WstnWaystoneWirEmitter_begin(1, allocator);
+    CHECK(emitter != NULL);
+    WstnWirTypeId integer = WstnWaystoneWirEmitter_addPrimitiveType(emitter, WstnWirPrimitiveType_C_INT);
+    WstnWirStringId provider = WstnWaystoneWirEmitter_internString(emitter, "provider", 8);
+    WstnWirStringId entry = WstnWaystoneWirEmitter_internString(emitter, "value", 5);
+    WstnWirFunctionId declaration = WstnWaystoneWirEmitter_declareFunction(emitter, entry, integer, NULL, 0);
+    WstnWirImportDeclaration reference = {.source = WstnWirImportSource_WIR_MODULE,
+        .kind = WstnWirSymbolKind_SYMBOL_FUNCTION, .provider = provider, .entry = entry, .function = declaration};
+    CHECK(declaration != 0 && WstnWaystoneWirEmitter_declareImport(emitter, &reference) != 0);
+    CHECK(WstnWaystoneWirEmitter_declareModule(emitter, "provider", 8, "iface-v1", 8) == 1);
+    WstnWirStringId name = WstnWaystoneWirEmitter_internString(emitter, "counter", 7);
+    WstnWirConstExprId three = WstnWaystoneWirEmitter_internLiteral(emitter, integer, 3);
+    WstnWirGlobalId global = WstnWaystoneWirEmitter_declareGlobal(emitter, name, integer, three, 1);
+    CHECK(global != 0 && WstnWaystoneWirEmitter_declareExport(emitter, WstnWirSymbolKind_SYMBOL_GLOBAL, name, 0, global) != 0);
+    name = WstnWaystoneWirEmitter_internString(emitter, "answer", 6);
+    WstnWirFunctionId function = WstnWaystoneWirEmitter_declareFunction(emitter, name, integer, NULL, 0);
+    CHECK(function != 0 && WstnWaystoneWirEmitter_declareExport(emitter, WstnWirSymbolKind_SYMBOL_FUNCTION, name, function, 0) != 0);
+    uint32_t registers[] = {integer};
+    uint32_t code[] = {0x04u | (37u << 16), 0x95u};
+    CHECK(WstnWaystoneWirEmitter_emitCode(emitter, function, registers, 1, code, 2));
+    WstnWirDebugRow row = {.function = function, .pc = 0, .line = 1, .column = 1};
+    CHECK(WstnWaystoneWirEmitter_addDebugRows(emitter, "src/main.camp", 13, &row, 1));
+    WstnWirDiagnosticCode diagnostic;
+    WstnWirModuleImage *image = WstnWaystoneWirEmitter_finish(emitter, &diagnostic, allocator);
+    WstnWaystoneWirEmitter_destroy(emitter);
+    CHECK(image != NULL && diagnostic == WstnWirDiagnosticCode_OK && WstnWirModuleImage_getExportCount(image) == 2);
+    WstnWirModuleImage_destroy(image);
+    return 1;
+}
+
 static int check_emission(const char *host, WstnAllocator **allocator)
 {
     WstnWaystoneWirEmitter *emitter = WstnWaystoneWirEmitter_begin(1, allocator);
@@ -369,7 +401,8 @@ int main(int argc, char **argv)
         return 3;
     if (!check_metadata(bytes, length, &allocations.methods) || allocations.live != 0)
         return 4;
-    if (!check_emission(argv[1], &allocations.methods) || allocations.live != 0)
+    if (!check_emission(argv[1], &allocations.methods) || allocations.live != 0
+        || !check_emitter_declarations(&allocations.methods) || allocations.live != 0)
         return 5;
     if (!check_link(argv[3], argv[4], &allocations.methods) || allocations.live != 0)
         return 6;
