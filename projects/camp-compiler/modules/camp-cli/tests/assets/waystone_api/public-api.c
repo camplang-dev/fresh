@@ -403,8 +403,14 @@ static int check_emitter_declarations(WstnAllocator **allocator)
     WstnWirFunctionDeclaration signature = {.name = entry, .result = integer, .parameters = parameter_types,
         .parameterCount = 2, .parameterNames = parameter_names, .callingConvention = WstnWirCallingConvention_CDECL};
     CHECK(WstnWaystoneWirEmitter_declareFunctionWithSignature(emitter, &signature) == 0);
-    signature.parameterCount = 1;
-    WstnWirFunctionId declaration = WstnWaystoneWirEmitter_declareFunctionWithSignature(emitter, &signature);
+    WstnWirFunctionId declaration = WstnWaystoneWirEmitter_reserveFunction(emitter, entry, integer, 1);
+    uint32_t duplicate = 0;
+    CHECK(declaration != 0 && WstnWaystoneWirEmitter_setFunctionNames(emitter, declaration, parameter_names, 1, &duplicate));
+    CHECK(WstnWaystoneWirEmitter_setFunctionAbi(emitter, declaration, integer, parameter_types, 1, 0,
+        WstnWirCallingConvention_CDECL, NULL, 0));
+    WstnWirTypeId result_type;
+    CHECK(WstnWaystoneWirEmitter_copyEntityTypes(emitter, WstnWirEntityTypeKind_FUNCTION_RESULT, declaration, &result_type, 1) == 1
+        && result_type == integer);
     WstnWirImportDeclaration reference = {.source = WstnWirImportSource_WIR_MODULE,
         .kind = WstnWirSymbolKind_SYMBOL_FUNCTION, .provider = provider, .entry = entry, .function = declaration};
     WstnWirImportId imported = WstnWaystoneWirEmitter_declareImport(emitter, &reference);
