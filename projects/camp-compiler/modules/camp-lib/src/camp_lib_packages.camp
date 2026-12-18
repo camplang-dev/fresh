@@ -1,6 +1,7 @@
 namespace Camp;
 
-internal OperationStatus loadProjectPackages(const Project* project, bool verify, ConfigurationAtomValueInput[] imports,
+internal OperationStatus loadProjectPackages(const Project* project, const Wstn::WaystoneTargetContext* target, bool verify,
+	ConfigurationAtomValueInput[] imports,
 	CompilerDiagnosticStore* diagnostics,
 	escaped ProjectProviderSet** providers, within allocator)
 {
@@ -46,9 +47,9 @@ internal OperationStatus loadProjectPackages(const Project* project, bool verify
 			if (*providers == null)
 				return RESOURCE_LIMIT;
 		}
+		LockedProjectPackages locked = { directory, lockText, target, verify };
 		const char[] problem;
-		OperationStatus status = appendLockedProjectPackage(*providers, directory, lockText, directive.value,
-			verify, false, 0, out problem);
+		OperationStatus status = appendLockedProjectPackage(&locked, *providers, directive.value, false, 0, out problem);
 		if (status != OK)
 		{
 			string detail = new $"{directive.value}: {problem}" finally delete;
@@ -59,8 +60,16 @@ internal OperationStatus loadProjectPackages(const Project* project, bool verify
 	return OK;
 }
 
-OperationStatus appendLockedProjectPackage(ProjectProviderSet* providers, const char[] directory, const char[] lock,
-	const char[] reference, bool verify, bool inheritedApi, uint depth, out const char[] problem, within allocator)
+struct LockedProjectPackages
+{
+	const char[] directory;
+	const char[] lock;
+	const Wstn::WaystoneTargetContext* target;
+	bool verify;
+}
+
+OperationStatus appendLockedProjectPackage(const LockedProjectPackages* locked, ProjectProviderSet* providers,
+	const char[] reference, bool inheritedApi, uint depth, out const char[] problem, within allocator)
 {
 	problem = "the package reference is invalid";
 	const char[] name;
@@ -73,21 +82,17 @@ OperationStatus appendLockedProjectPackage(ProjectProviderSet* providers, const 
 		problem = "the package dependency nesting limit was exceeded";
 		return RESOURCE_LIMIT;
 	}
-	if (mode == DependencyLinkMode.SHARED && !inheritedApi)
-	{
-		problem = "the shared package has no selected native publication";
-		return INCOMPLETE;
-	}
 	const char[] version;
-	if (!findLockedPackageVersion(lock, name, out version) || !validBuildPublicationName(version))
+	if (!findLockedPackageVersion(locked.lock, name, out version) || !validBuildPublicationName(version))
 	{
 		problem = "the package has no valid version in packages.ini; run campc restore";
 		return NOT_FOUND;
 	}
-	string path = new $"{directory}/packages/{name}/{version}/bin/wir/{name}.wir";
+	string path = new $"{locked.directory}/packages/{name}/{version}/bin/wir/{name}.wir";
 	if (path == null)
 		return RESOURCE_LIMIT;
-	ProjectProvider provider = { .path = path, .apiReference = inheritedApi || mode == DependencyLinkMode.API };
+	ProjectProvider provider = { .path = path, .apiReference = inheritedApi || mode == DependencyLinkMode.API,
+		.sharedPackage = mode == DependencyLinkMode.SHARED };
 	bool kept = false;
 	finally if (!kept) provider.release();
 
@@ -106,7 +111,7 @@ OperationStatus appendLockedProjectPackage(ProjectProviderSet* providers, const 
 	}
 	file.bytes = default;
 	CampMetadataAccess access;
-	OperationStatus status = openCampMetadataAccess(provider.image, verify, out access);
+	OperationStatus status = openCampMetadataAccess(provider.image, locked.verify, out access);
 	finally access.release();
 	if (status != OK)
 	{
@@ -118,7 +123,7 @@ OperationStatus appendLockedProjectPackage(ProjectProviderSet* providers, const 
 		return RESOURCE_LIMIT;
 	PackageContractMismatch mismatch;
 	const char[] uses;
-	PackageInstalledStatus checked = verifyOpenedPackage(name, requested, lock, access.reader, storage, out uses,
+	PackageInstalledStatus checked = verifyOpenedPackage(name, requested, locked.lock, access.reader, storage, out uses,
 		getCurrentPackageContracts(), out mismatch);
 	if (checked != PackageInstalledStatus.OK)
 	{
@@ -136,6 +141,11 @@ OperationStatus appendLockedProjectPackage(ProjectProviderSet* providers, const 
 	bool api = provider.apiReference || access.reader.getApiOnly();
 	if (existing != null)
 	{
+		if (existing.sharedPackage != provider.sharedPackage)
+		{
+			problem = "the same package has incompatible shared and source views in this scope";
+			return INCOMPATIBLE;
+		}
 		if (api || !existing.apiReference)
 			return OK;
 		existing.apiReference = false;
@@ -147,7 +157,24 @@ OperationStatus appendLockedProjectPackage(ProjectProviderSet* providers, const 
 			problem = "the compiled provider limit was exceeded";
 			return RESOURCE_LIMIT;
 		}
-		status = describeProjectProvider(&provider, access.reader);
+		CampMetadataReader reader = access.reader;
+		if (provider.sharedPackage)
+		{
+			provider.packageVersion = new $"{version}";
+			hashCampNativeIdentity(locked.lock, provider.packageLockIdentity[..]);
+			provider.dependencies = new ProjectProviderSet();
+			if (provider.packageVersion == null || provider.dependencies == null)
+				return RESOURCE_LIMIT;
+			if (locked.target != null)
+			{
+				status = selectLockedProjectPackage(reader, locked.target, out provider.selected, out problem);
+				if (status != OK)
+					return status;
+				reader = provider.selected.metadataReader();
+			}
+		}
+		status = describeProjectProvider(&provider, reader);
+		uint row = providers.entries.count;
 		if (status == OK)
 			status = providers.keep(provider);
 		if (status != OK)
@@ -155,8 +182,10 @@ OperationStatus appendLockedProjectPackage(ProjectProviderSet* providers, const 
 			problem = "the package interface could not be registered";
 			return status;
 		}
+		existing = providers.entries.at(row);
 		kept = true;
 	}
+	ProjectProviderSet* dependencies = existing.sharedPackage ? existing.dependencies : providers;
 	nuint position = 0;
 	while (position < uses.length)
 	{
@@ -164,11 +193,43 @@ OperationStatus appendLockedProjectPackage(ProjectProviderSet* providers, const 
 		position = nextPackageUse(uses, position, out dependency);
 		if (dependency.length == 0)
 			continue;
-		status = appendLockedProjectPackage(providers, directory, lock, dependency, verify, api, depth + 1, out problem);
+		status = appendLockedProjectPackage(locked, dependencies, dependency, api, depth + 1, out problem);
 		if (status != OK)
 			return status;
 	}
 	return OK;
+}
+
+struct ProjectPackageTargetFact
+{
+	fixed char[128] name;
+}
+
+OperationStatus selectLockedProjectPackage(CampMetadataReader source, const Wstn::WaystoneTargetContext* target,
+	out escaped CampMetadataArtifact* selected, out const char[] problem, within allocator)
+{
+	selected = null;
+	problem = "the package target configuration could not be read";
+	uint count = target.factCount();
+	fixed ProjectPackageTargetFact[128] names;
+	fixed ConfigurationImportedAtomInput[128] imports;
+	if (count > imports.length)
+		return RESOURCE_LIMIT;
+	for (uint index = 0; index < count; index++)
+	{
+		uint length;
+		bool enabled;
+		if (!target.readFact(index, out enabled, &names[index].name[0], names[index].name.length, out length))
+			return INCOMPATIBLE;
+		imports[index] = { names[index].name[..length] };
+	}
+	ResolvedConfiguration* configuration;
+	OperationStatus status = resolveCampMetadataConfiguration(source, imports[..count], out configuration, out problem);
+	finally releaseResolvedConfiguration(configuration);
+	if (status != OK)
+		return status;
+	problem = "the package could not form a selected shared interface";
+	return selectProjectNativeMetadata(source, configuration, target, out selected);
 }
 
 const char[] projectPackageProblem(PackageInstalledStatus status, PackageContractMismatch mismatch)
