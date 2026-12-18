@@ -1,0 +1,164 @@
+namespace Camp;
+
+// Keeps syntax and semantic state at stable addresses through binding, lowering and analysis queries.
+internal struct ProjectFrontendState
+{
+	CompilationSources sources;
+	PublishedModuleRequirement published;
+	escaped CompilationCompiledModule[] references;
+	escaped SyntaxConfigurationValue[] values;
+	uint valueCount;
+	SemanticNaturalRange naturalRange;
+	escaped SymbolIndex* symbols;
+	escaped SemanticTypeSystem* types;
+	escaped SemanticConstantSet* constants;
+	escaped SemanticAvailabilityAnalysis* availability;
+	escaped SemanticSignatureSet* signatures;
+	escaped AbiExpansion* expansion;
+	escaped SemanticBodyAnalysis* bodies;
+	uint authoredCount;
+	bool overloadFailed;
+	bool deferred;
+
+	internal void release(within allocator)
+	{
+		releaseSemanticBodyAnalysis(this.bodies);
+		releaseAbiExpansion(this.expansion);
+		releaseSemanticSignatureSet(this.signatures);
+		releaseSemanticAvailabilityAnalysis(this.availability);
+		this.published.release();
+		releaseSemanticConstantSet(this.constants);
+		delete this.types;
+		releaseSymbolIndex(this.symbols);
+		this.sources.release();
+		delete this.values;
+		delete this.references;
+	}
+
+	internal scoped(this, diagnostics) CompilerBodyDiagnosticContext bodyContext(CompilerDiagnosticStore* diagnostics)
+	{
+		return { diagnostics, this.expansion, this.types, this.signatures,
+			this.sources.inputs[..this.sources.treeCount], this.sources.treeCount };
+	}
+
+	internal scoped(this) CompilationQueryView queryView(const this) => { this.types, this.signatures, this.expansion, this.bodies, &this.sources };
+}
+
+internal OperationStatus bindProjectDeclarations(const Project* project, ProjectProviderSet* providers,
+	ResolvedConfiguration* configuration, const ProjectCompilationOptions* options, CompilerDiagnosticStore* diagnostics,
+	ProjectFrontendState* state, bool retainSyntax = false, const CompilationSources* previous = null,
+	within Allocator* allocator)
+{
+	state.sources.ownerAllocator = allocator;
+	BuildGraph* graph = project.graph;
+	BuildModuleDescriptor root = graph.getModule(project.rootModule);
+	TargetCatalog* catalog = project.core.targetCatalog();
+	if (projectNeedsCompiledProviders(graph, configuration, project.rootModule, options.providerTarget))
+		return INCOMPLETE;
+	state.naturalRange = readCompilationNaturalRange(graph, root.buildPath);
+	if (!state.naturalRange.isValid())
+	{
+		appendCompilerCatalogDiagnostic(diagnostics, BUILD_NATURAL_RANGE_INVALID);
+		return FAILED;
+	}
+	uint providerCount = providers == null ? 0 : providers.entries.count;
+	state.references = new CompilationCompiledModule[providerCount];
+	if (providerCount != 0 && state.references.elements == null)
+		return RESOURCE_LIMIT;
+	for (uint index = 0; index < providerCount; index++)
+		state.references[index] = (escaped CompilationCompiledModule)providers.entries.at(index).describe();
+	uint documentCount = graph.getSourceCount() > project.inputs.length ? graph.getSourceCount() : (uint)project.inputs.length;
+	if (!state.sources.allocateDocuments(documentCount + providerCount) || (retainSyntax && !state.sources.keepSyntaxLeases()))
+		return RESOURCE_LIMIT;
+	CompilationAvailabilityOptions availability = {
+		.graph = graph, .rootBuildPath = root.buildPath, .definitions = project.definitions,
+		.target = options.target, .recordTargetFacts = options.native,
+	};
+	prepareCompilationRequirement(&state.sources, catalog, &availability);
+	CompilationSourceOptions input = { graph, project.inputs, state.references };
+	OperationStatus parsed = parseCompilationSources(&state.sources, &input, root, diagnostics, null, null, previous);
+	if (parsed != OK)
+		return parsed;
+	SymbolIndexInput[] documents = state.sources.inputs[..state.sources.treeCount];
+	SymbolIndexBuildResult indexed = SymbolIndex.build(documents);
+	if (!indexed.succeeded())
+		return FAILED;
+	state.symbols = indexed.index;
+	bool invalidExtension;
+	bool nativeNamesFailed;
+	CompilationPhaseOutcome phase = checkCompilationSymbols(diagnostics, documents, state.symbols,
+		out invalidExtension, out nativeNamesFailed);
+	if (phase != CompilationPhaseOutcome.CONTINUE)
+		return compilationOperationStatus(phase);
+	if (reportUndecidedCompilationRequirement(diagnostics, state.symbols))
+		return FAILED;
+	uint valueCapacity = configuration.getImportedAtomCount() + configuration.getFlagCount() + 1;
+	state.values = new SyntaxConfigurationValue[valueCapacity];
+	SyntaxConfigurationValue[] proof = new SyntaxConfigurationValue[valueCapacity] finally delete;
+	if (state.values.elements == null || proof.elements == null)
+		return RESOURCE_LIMIT;
+	OperationStatus configurationStatus = collectPortableAvailabilityValues(configuration, false, state.values, out state.valueCount);
+	if (configurationStatus != OK)
+		return configurationStatus;
+	state.types = SemanticTypeSystem.begin();
+	if (state.types == null)
+		return RESOURCE_LIMIT;
+	configurationStatus = configurePortableTypeSystem(state.types, configuration, catalog, state.values[..state.valueCount],
+		state.sources.moduleRequirement[..state.sources.moduleRequirementLength], state.naturalRange);
+	if (configurationStatus != OK)
+		return configurationStatus;
+	SymbolIndexBuildResult predeclared = predeclareIteratorStates(state.types, documents, state.symbols);
+	if (!predeclared.succeeded())
+		return RESOURCE_LIMIT;
+	releaseSymbolIndex(state.symbols);
+	state.symbols = predeclared.index;
+	bool declarationsFailed;
+	phase = bindCompilationDeclarations(state.types, documents, state.references, diagnostics, state.symbols, null,
+		out state.constants, out declarationsFailed);
+	if (phase != CompilationPhaseOutcome.CONTINUE)
+		return compilationOperationStatus(phase);
+	bool availabilityFailed;
+	phase = analyzeCompilationAvailability(&state.sources, diagnostics, state.symbols, &availability,
+		state.values[..state.valueCount], proof, &state.published, out state.availability, out availabilityFailed);
+	if (phase != CompilationPhaseOutcome.CONTINUE)
+		return compilationOperationStatus(phase);
+	if (reportUndecidedCompilationRequirement(diagnostics, state.symbols))
+		return FAILED;
+	bool lifecycleFailed;
+	bool shared = options.artifact == BuildArtifact.SHARED_LIBRARY;
+	phase = bindCompilationSignatures(state.types, state.constants, documents, diagnostics, configuration, state.symbols,
+		state.values[..state.valueCount], graph, shared ? root.id : default, out state.signatures, out state.authoredCount,
+		out state.overloadFailed, out lifecycleFailed);
+	if (phase != CompilationPhaseOutcome.CONTINUE)
+		return compilationOperationStatus(phase);
+	if (declarationsFailed || availabilityFailed || invalidExtension)
+		return FAILED;
+	phase = expandCompilationAbi(state.signatures, state.types, documents, diagnostics, state.symbols, root.id,
+		root.apiOnly ? root.id : default, state.values[..state.valueCount], out state.expansion);
+	if (phase != CompilationPhaseOutcome.CONTINUE)
+		return compilationOperationStatus(phase);
+	return nativeNamesFailed || lifecycleFailed ? FAILED : OK;
+}
+
+internal bool findProjectOmissions(ProjectFrontendState* state, out escaped uint[] omitted, within allocator)
+{
+	omitted = default;
+	SyntaxConfigurationValue[] production = new SyntaxConfigurationValue[state.values.length] finally delete;
+	if (production.elements == null)
+		return false;
+	omitted = compilationFindOmittedSignatures(&state.sources, state.signatures, state.expansion.getSemanticSymbols(),
+		false, state.values[..state.valueCount], production);
+	return true;
+}
+
+internal OperationStatus bindProjectBodies(const Project* project, ProjectFrontendState* state,
+	CompilerDiagnosticStore* diagnostics, const uint[] omitted, within Allocator* allocator)
+{
+	BuildModuleDescriptor root = project.graph.getModule(project.rootModule);
+	bool explicitWithin = compilationDefaultsToExplicitWithin(project.graph, root.buildPath, state.signatures, state.authoredCount);
+	CompilerBodyDiagnosticContext bodyContext = state.bodyContext(diagnostics);
+	CompilationPhaseOutcome phase = bindCompilationBodies(&bodyContext, state.constants, state.authoredCount,
+		omitted, explicitWithin, state.sources.moduleRequirement[..state.sources.moduleRequirementLength],
+		out state.bodies, out state.deferred);
+	return phase == CompilationPhaseOutcome.CONTINUE ? OK : compilationOperationStatus(phase);
+}
