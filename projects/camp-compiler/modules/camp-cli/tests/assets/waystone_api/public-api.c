@@ -378,7 +378,13 @@ static int check_emitter_declarations(WstnAllocator **allocator)
     WstnWirTypeId integer = WstnWaystoneWirEmitter_addPrimitiveType(emitter, WstnWirPrimitiveType_C_INT);
     WstnWirStringId provider = WstnWaystoneWirEmitter_internString(emitter, "provider", 8);
     WstnWirStringId entry = WstnWaystoneWirEmitter_internString(emitter, "value", 5);
-    WstnWirFunctionId declaration = WstnWaystoneWirEmitter_declareFunction(emitter, entry, integer, NULL, 0);
+    WstnWirTypeId parameter_types[] = {integer, integer};
+    WstnWirStringId parameter_names[] = {entry, entry};
+    WstnWirFunctionDeclaration signature = {.name = entry, .result = integer, .parameters = parameter_types,
+        .parameterCount = 2, .parameterNames = parameter_names, .callingConvention = WstnWirCallingConvention_CDECL};
+    CHECK(WstnWaystoneWirEmitter_declareFunctionWithSignature(emitter, &signature) == 0);
+    signature.parameterCount = 1;
+    WstnWirFunctionId declaration = WstnWaystoneWirEmitter_declareFunctionWithSignature(emitter, &signature);
     WstnWirImportDeclaration reference = {.source = WstnWirImportSource_WIR_MODULE,
         .kind = WstnWirSymbolKind_SYMBOL_FUNCTION, .provider = provider, .entry = entry, .function = declaration};
     CHECK(declaration != 0 && WstnWaystoneWirEmitter_declareImport(emitter, &reference) != 0);
