@@ -1,0 +1,169 @@
+namespace Wstn;
+
+export NativeLibraryStatus;
+export NativeManifestStatus;
+
+/// The bytes of a named native publication file, supplied by the caller.
+export struct NativePublicationFile
+{
+	AotDeliveryText name;
+	const byte* bytes;
+	uint length;
+}
+
+/// The consumer's expected publication and the inputs already read from its directory.
+export struct NativePublicationCheck
+{
+	const WirModuleImage* companion;
+	const WaystoneTargetContext* target;
+	AotDeliveryText moduleName;
+	AotDeliveryText consumer;
+	AotDeliveryText libraryFile;
+	AotDeliveryText headerPath;
+	const byte[] header;
+	const string[] enabledAtoms;
+	const NativePublicationFile* files;
+	uint fileCount;
+}
+
+/// Owns a native-library manifest. Read-only views borrow its text.
+export escaped class NativeManifest
+{
+	escaped char[] text;
+	uint files;
+	uint exports;
+
+	internal NativeManifest(escaped char[] text, uint files, uint exports, within this.allocator)
+	{
+		this.text = text;
+		this.files = files;
+		this.exports = exports;
+	}
+
+	/// Releases this manifest and all borrowed text.
+	export ~NativeManifest()
+	{
+		within (this.allocator) delete this.text;
+	}
+
+	/// Opens a complete supported manifest and retains a copy of its text.
+	export static NativeManifest* open(const char[] text, out NativeManifestStatus status, within allocator)
+	{
+		NativeLibraryManifest parsed;
+		nuint files;
+		nuint exports;
+		status = parseNativeLibraryManifest(text, out parsed, out files, out exports);
+		if (status != OK)
+			return null;
+		if (files > uint.MAX || exports > uint.MAX)
+		{
+			status = BUFFER_TOO_SMALL;
+			return null;
+		}
+		char[] copy = new char[text.length];
+		if (copy.elements == null)
+		{
+			status = BUFFER_TOO_SMALL;
+			return null;
+		}
+		text.copyTo<char>(copy);
+		NativeManifest* result = new NativeManifest(copy, (uint)files, (uint)exports);
+		if (result == null)
+		{
+			delete copy;
+			status = BUFFER_TOO_SMALL;
+		}
+		return result;
+	}
+
+	/// Returns the number of files in the publication.
+	export uint fileCount(const this) => this.files;
+
+	/// Borrows the role and base name of a file listed in this manifest.
+	export scoped(this) bool fileAt(const this, uint index, out AotDeliveryText role, out AotDeliveryText name)
+	{
+		role = default;
+		name = default;
+		const char[] foundName;
+		const char[] foundRole;
+		const char[] digest;
+		if (!findNativeLibraryFile(this.text, index, out foundRole, out foundName, out digest))
+			return false;
+		role = nativePublicationText(foundRole);
+		name = nativePublicationText(foundName);
+		return true;
+	}
+
+	/// Checks one delivered shared library for the target, its header, companion, files and export signatures.
+	/// @remarks The caller resolves the files inside the publication and keeps their content stable through linking.
+	export NativeLibraryStatus checkShared(const this, const NativePublicationCheck* request, char[] detail,
+		out nuint detailLength, within allocator)
+	{
+		detailLength = 0;
+		if (request == null || request.companion == null || request.target == null
+			|| request.fileCount != this.files || request.fileCount > 64 || request.fileCount != 0 && request.files == null)
+			return MANIFEST_INVALID;
+		TargetContext* target = request.target.borrowContext();
+		TargetInfo selected;
+		fixed char[TARGET_CATALOG_NAME_CAPACITY] targetName;
+		fixed char[NATIVE_DIGEST_TEXT_LENGTH] targetFingerprint;
+		uint nameLength;
+		if (!target.selectedTargetInfo(out selected) || !selected.copyName(targetName[..], out nameLength)
+			|| !computeNativeTargetFingerprint(target, targetFingerprint[..], request.enabledAtoms))
+			return TARGET_MISMATCH;
+		NativeLibraryFileBytes[] files = stackalloc NativeLibraryFileBytes[request.fileCount];
+		for (uint index = 0; index < files.length; index++)
+		{
+			NativePublicationFile file = request.files[index];
+			files[index] = { nativePublicationChars(file.name), { .elements = file.bytes, .length = file.length } };
+		}
+		NativeLibraryExpectation expectation = {
+			.provider = nativePublicationChars(request.moduleName), .consumer = nativePublicationChars(request.consumer),
+			.name = nativePublicationChars(request.moduleName), .file = nativePublicationChars(request.libraryFile),
+			.target = targetName[..nameLength], .targetFingerprint = targetFingerprint[..],
+			.importLibraryRequired = target.factEnabled("OS_WINDOWS") && this.exports != 0, .kind = "shared-library",
+			.headerPath = nativePublicationChars(request.headerPath), .header = request.header,
+		};
+		NativeLibraryCheck checked = checkNativeLibrary(&expectation, this.text, request.companion.storage, files);
+		if (!checked.succeeded())
+			detailLength = writeNativeLibraryDiagnostic(&checked, detail);
+		return checked.status;
+	}
+
+	/// Registers the exports of a checked shared companion with a delivery request.
+	/// @remarks Keep this manifest alive until delivery finishes.
+	export TargetAotStatus addSharedProvider(const this, AotDeliveryRequest* delivery, AotDeliveryText moduleName,
+		const WirModuleImage* companion, within allocator)
+	{
+		NativeLibraryManifest manifest;
+		nuint files;
+		nuint exports;
+		if (delivery == null || companion == null
+			|| parseNativeLibraryManifest(this.text, out manifest, out files, out exports) != NativeManifestStatus.OK
+			|| manifest.kind.compareTo("shared-library") != 0
+			|| manifest.name.compareTo(nativePublicationChars(moduleName)) != 0)
+			return INVALID_REQUEST;
+		AotNativeProviderBinding[] bindings = new AotNativeProviderBinding[this.exports] finally delete;
+		if (this.exports != 0 && bindings.elements == null)
+			return RESOURCE_LIMIT;
+		nuint cursor = 0;
+		for (uint index = 0; index < this.exports; index++)
+		{
+			const char[] link;
+			const char[] symbol;
+			const char[] signature;
+			if (!nextNativeLibraryExport(this.text, &cursor, out link, out symbol, out signature))
+				return INVALID_REQUEST;
+			bindings[index] = (escaped AotNativeProviderBinding){
+				nativePublicationText(link), nativePublicationText(symbol), nativePublicationText(signature) };
+		}
+		AotNativeProviderInput input = { moduleName, companion, bindings.elements, this.exports, true };
+		return delivery.addNativeProvider(&input);
+	}
+}
+
+scoped(text) AotDeliveryText nativePublicationText(const char[] text)
+	=> { text.elements, (uint)text.length };
+
+scoped(text) const char[] nativePublicationChars(AotDeliveryText text)
+	=> { .elements = text.bytes, .length = text.length };

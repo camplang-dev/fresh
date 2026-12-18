@@ -1,0 +1,227 @@
+namespace Camp;
+
+// A checked runtime stays beside its manifest. The native build borrows these paths until linking completes.
+internal struct ProjectNativeProvider
+{
+	escaped ProjectProvider* source;
+	escaped string directory;
+	escaped string manifestPath;
+	escaped string header;
+	escaped string library;
+	escaped string link;
+	escaped string[] enabled;
+	escaped Wstn::NativeManifest* manifest;
+	Wstn::Sha256Digest publication;
+
+	internal void release(within allocator)
+	{
+		delete this.manifest;
+		delete this.link;
+		delete this.library;
+		delete this.header;
+		delete this.manifestPath;
+		delete this.directory;
+		foreach (string name in this.enabled)
+			delete name;
+		delete this.enabled;
+	}
+}
+
+internal OperationStatus prepareProjectNativeProvider(ProjectNativeProvider* native, ProjectProvider* source,
+	const Wstn::WaystoneTargetContext* target, const char[] consumer, BuildResult* result, within allocator)
+{
+	// The compilation keeps this provider until the synchronous native build returns.
+	native.source = (escaped ProjectProvider*)source;
+	if (!source.exportedView || source.apiOnly)
+		return INCOMPLETE;
+	const char[] name = source.name;
+	const char[] expected = $"{name}.shared.wir";
+	if (!validBuildPublicationName(name) || buildFileName(source.path).compareTo(expected) != 0)
+		return refuseProjectNativeProvider(result, source.path, "expected a delivered <module>.shared.wir");
+	native.directory = buildFileParentPath(source.path);
+	if (native.directory == null)
+		return RESOURCE_LIMIT;
+	native.manifestPath = new $"{native.directory}/{name}.shared.manifest";
+	native.header = new $"{name}.h";
+	bool windows = target.factEnabled("OS_WINDOWS");
+	if (windows)
+		native.library = new $"{name}.dll";
+	else
+	{
+		const char[] extension = target.factEnabled("OS_MACOSX") ? ".dylib" : ".so";
+		native.library = new $"lib{name}{extension}";
+	}
+	if (native.manifestPath == null || native.header == null || native.library == null)
+		return RESOURCE_LIMIT;
+	OperationStatus status = collectSettledNativeFlags(source.image, out native.enabled);
+	if (status != OK)
+		return status == RESOURCE_LIMIT ? status
+			: refuseProjectNativeProvider(result, source.path, "the delivered interface has invalid settled flags");
+	return checkProjectNativeProvider(native, target, consumer, result, true);
+}
+
+OperationStatus collectSettledNativeFlags(const Wstn::WirModuleImage* image, out escaped string[] enabled,
+	within allocator)
+{
+	enabled = default;
+	CampMetadataAccess access;
+	OperationStatus status = openCampMetadataAccess(image, false, out access);
+	finally access.release();
+	if (status != OK)
+		return status;
+	CampMetadataReader reader = access.reader;
+	if (!reader.getCompleteInterface())
+		return INCOMPATIBLE;
+	uint count = reader.getFlagCount();
+	if (count == 0)
+		return OK;
+	string[] flags = new string[count] {};
+	if (flags.elements == null)
+		return RESOURCE_LIMIT;
+	enabled = flags;
+	// The producer rewrites all flag formulas to their selected Boolean literals.
+	for (uint row = 1; row <= count; row++)
+	{
+		CampMetadataFlagView flag;
+		if (!reader.flagAt(row, out flag))
+			return INCOMPATIBLE;
+		const byte[] bytes = flag.getActiveFormula();
+		const char[] formula = { .elements = (const char*)bytes.elements, .length = bytes.length };
+		if (formula.compareTo("FALSE") == 0)
+			continue;
+		if (formula.compareTo("TRUE") != 0)
+			return INCOMPATIBLE;
+		const byte[] name = flag.getName();
+		const char[] flagName = { .elements = (const char*)name.elements, .length = name.length };
+		flags[row - 1] = new $"{flagName}";
+		if (flags[row - 1] == null)
+			return RESOURCE_LIMIT;
+	}
+	uint retained = 0;
+	for (uint index = 0; index < count; index++)
+		if (flags[index] != null)
+			flags[retained++] = flags[index];
+	enabled = (escaped string[])flags[..retained];
+	return OK;
+}
+
+internal OperationStatus checkProjectNativeProvider(ProjectNativeProvider* native,
+	const Wstn::WaystoneTargetContext* target, const char[] consumer, BuildResult* result, bool initial, within allocator)
+{
+	BuildBinaryReadResult record = readBuildBinaryFile(native.manifestPath);
+	finally delete record.bytes;
+	if (record.status != OK)
+		return record.status == RESOURCE_LIMIT ? record.status
+			: refuseProjectNativeProvider(result, native.manifestPath, "cannot read the shared manifest");
+	Wstn::Sha256Digest identity;
+	Wstn::digestText((const char*)record.bytes.elements, record.bytes.length, out identity);
+	if (!initial)
+		for (nuint index = 0; index < identity.bytes.length; index++)
+			if (identity.bytes[index] != native.publication.bytes[index])
+				return refuseProjectNativeProvider(result, native.manifestPath, "the shared manifest changed during the build");
+	Wstn::NativeManifest* manifest = native.manifest;
+	if (initial)
+	{
+		const char[] text = { .elements = (const char*)record.bytes.elements, .length = record.bytes.length };
+		Wstn::NativeManifestStatus opened;
+		native.manifest = Wstn::NativeManifest.open(text, out opened);
+		manifest = native.manifest;
+		if (manifest == null)
+			return opened == Wstn::NativeManifestStatus.BUFFER_TOO_SMALL ? RESOURCE_LIMIT
+				: refuseProjectNativeProvider(result, native.manifestPath, "invalid shared manifest");
+		native.publication = identity;
+	}
+
+	string headerPath = joinBuildFilePath(native.directory, native.header) finally delete;
+	if (headerPath == null)
+		return RESOURCE_LIMIT;
+	BuildBinaryReadResult header = readBuildBinaryFile(headerPath);
+	finally delete header.bytes;
+	if (header.status != OK)
+		return header.status == RESOURCE_LIMIT ? header.status
+			: refuseProjectNativeProvider(result, headerPath, "cannot read the public header");
+	fixed Wstn::NativePublicationFile[64] files = default;
+	fixed OwnedNativePublicationFile[64] owned = default;
+	uint loaded = 0;
+	finally for (uint index = 0; index < loaded; index++) delete owned[index].bytes;
+	uint count = manifest.fileCount();
+	if (count > files.length)
+		return RESOURCE_LIMIT;
+	bool windows = target.factEnabled("OS_WINDOWS");
+	for (uint index = 0; index < count; index++)
+	{
+		Wstn::AotDeliveryText role;
+		Wstn::AotDeliveryText name;
+		if (!manifest.fileAt(index, out role, out name))
+			return refuseProjectNativeProvider(result, native.manifestPath, "invalid shared manifest file");
+		const char[] fileName = { .elements = name.bytes, .length = name.length };
+		const char[] fileRole = { .elements = role.bytes, .length = role.length };
+		if (!validBuildPublicationName(fileName))
+			return refuseProjectNativeProvider(result, native.manifestPath, "unsafe shared publication file name");
+		string path = joinBuildFilePath(native.directory, fileName) finally delete;
+		if (path == null)
+			return RESOURCE_LIMIT;
+		BuildBinaryReadResult file = readBuildBinaryFile(path);
+		if (file.status != OK)
+			return file.status == RESOURCE_LIMIT ? file.status
+				: refuseProjectNativeProvider(result, path, "cannot read a shared publication file");
+		owned[loaded++].bytes = file.bytes;
+		files[index] = (escaped Wstn::NativePublicationFile){ name, file.bytes.elements, (uint)file.bytes.length };
+		if (initial && fileRole.compareTo(windows ? "import-library" : "shared-library") == 0)
+		{
+			native.link = new $"{path}";
+			if (native.link == null)
+				return RESOURCE_LIMIT;
+		}
+	}
+	Wstn::NativePublicationCheck check = {
+		.companion = native.source.image, .target = target, .moduleName = campNativeDeliveryText(native.source.name),
+		.consumer = campNativeDeliveryText(consumer), .libraryFile = campNativeDeliveryText(native.library),
+		.headerPath = campNativeDeliveryText(native.header), .header = header.bytes, .enabledAtoms = native.enabled,
+		.files = files[..count].elements, .fileCount = count,
+	};
+	nuint length;
+	Wstn::NativeLibraryStatus checked = manifest.checkShared(&check, result.detail[..], out length);
+	result.detailLength = (uint)length;
+	return checked == Wstn::NativeLibraryStatus.OK ? OK : INCOMPATIBLE;
+}
+
+struct OwnedNativePublicationFile
+{
+	escaped byte[] bytes;
+}
+
+OperationStatus refuseProjectNativeProvider(BuildResult* result, const char[] path, const char[] message)
+{
+	const char[] detail = $"{path}: {message}";
+	nuint length = detail.length > result.detail.length ? result.detail.length : detail.length;
+	detail[..length].copyTo<char>(result.detail[..length]);
+	result.detailLength = (uint)length;
+	return INCOMPATIBLE;
+}
+
+internal struct ProjectNativeLinkCheck
+{
+	ProjectNativeProvider[] providers;
+	const Wstn::WaystoneTargetContext* target;
+	const char[] consumer;
+	BuildResult* result;
+	Allocator* allocator;
+	OperationStatus status;
+}
+
+internal bool validateProjectNativeLinks(void* context)
+{
+	ProjectNativeLinkCheck* validation = (ProjectNativeLinkCheck*)context;
+	within (validation.allocator)
+	{
+		for (uint index = 0; index < validation.providers.length; index++)
+		{
+			validation.status = checkProjectNativeProvider(&validation.providers[index], validation.target,
+				validation.consumer, validation.result, false);
+			if (validation.status != OK)
+				return false;
+		}
+	}
+	return true;
+}
