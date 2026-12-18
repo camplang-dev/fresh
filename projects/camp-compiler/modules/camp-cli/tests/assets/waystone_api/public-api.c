@@ -170,6 +170,13 @@ static int check_delivery(WstnWirModuleImage *image, const char *host, WstnAlloc
     CHECK(fact[0].length > 0 && fact[0].name[0] != '\0');
     CHECK(WstnWaystoneTargetCatalog_readFacts(catalog, fact_count - 1, fact, 2) == 1);
     CHECK(WstnWaystoneTargetCatalog_readFacts(catalog, fact_count, fact, 2) == 0);
+    uint32_t variant_count = WstnWaystoneTargetCatalog_variantCount(catalog);
+    WstnCatalogVariant variant[2] = {0};
+    CHECK(variant_count >= 2 && WstnWaystoneTargetCatalog_readVariants(catalog, 0, variant, 2) == 2);
+    CHECK(variant[0].identifier != 0 && variant[0].targetLength != 0
+        && variant[0].dimensionLength != 0 && variant[0].nameLength != 0);
+    CHECK(WstnWaystoneTargetCatalog_readVariants(catalog, variant_count - 1, variant, 2) == 1);
+    CHECK(WstnWaystoneTargetCatalog_readVariants(catalog, variant_count, variant, 2) == 0);
     WstnWaystoneTargetCatalog_destroy(first);
     char name[64];
     uint32_t name_length;
