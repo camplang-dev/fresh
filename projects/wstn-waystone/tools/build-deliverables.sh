@@ -11,45 +11,58 @@ if [[ "${campc}" == */* ]]; then
 	campc="${campc_dir}/$(basename "${campc}")"
 fi
 profile="${PROFILE:-DEBUG}"
-stamp="$(date +%Y%m%d-%H%M%S)"
+case "$profile" in
+	DEBUG|RELEASE) ;;
+	*) echo "build-deliverables: PROFILE must be DEBUG or RELEASE" >&2; exit 64 ;;
+esac
 
-mkdir -p bin tmp
-shopt -s nullglob
-stale=(bin/*)
-if (( ${#stale[@]} > 0 )); then
-	mkdir -p "tmp/stale-bin-${stamp}"
-	for path in "${stale[@]}"; do
-		mv "$path" "tmp/stale-bin-${stamp}/"
-	done
+case "$(uname -s):$(uname -m)" in
+	Darwin:x86_64) target=clang-macos-x64 ;;
+	Darwin:arm64) target=clang-macos-arm64 ;;
+	Linux:x86_64) target=gcc-linux-x64 ;;
+	MSYS*:x86_64|MINGW*:x86_64|CYGWIN*:x86_64) target=msvc-windows-x64 ;;
+	*) echo "build-deliverables: unsupported build host" >&2; exit 64 ;;
+esac
+
+cd -- "$(dirname -- "$0")/.."
+for module in wstn-tool wstn-cli wstn-lib; do
+	(cd "modules/$module" && "$campc" restore "$module.campbuild")
+done
+for module in wstn-tool wstn-c99-cli wstn-aot-cli wstn-lib; do
+	(cd "modules/$module" && "$campc" build "$module.campbuild" --target "$target" --profile "$profile")
+done
+
+exec_dir="${target}_${profile}"
+shared_dir="lib/${target}_shared_${profile}"
+exe_suffix=''
+case "$target" in
+	*-windows-*) exe_suffix=.exe; library_file=waystone.dll ;;
+	*-macos-*) library_file=libwaystone.dylib ;;
+	*) library_file=libwaystone.so ;;
+esac
+tools=(waystone waystone-c99 waystone-aot)
+publication=("$library_file" waystone.h waystone.shared.wir waystone.shared.manifest)
+if [[ -f "bin/$shared_dir/waystone.lib" ]]; then
+	publication+=(waystone.lib)
 fi
-
-(cd modules/wstn-tool && "${campc}" restore wstn-tool.campbuild)
-(cd modules/wstn-cli && "${campc}" restore wstn-cli.campbuild)
-(cd modules/wstn-lib && "${campc}" restore wstn-lib.campbuild)
-
-(cd modules/wstn-tool && "${campc}" build wstn-tool.campbuild)
-(cd modules/wstn-c99-cli && "${campc}" build wstn-c99-cli.campbuild)
-(cd modules/wstn-aot-cli && "${campc}" build wstn-aot-cli.campbuild)
-(cd modules/wstn-lib && "${campc}" build wstn-lib.campbuild)
-
-exec_dir="$(find bin -maxdepth 1 -type d -name "*_${profile}" ! -name "*_shared_${profile}" | sort | head -n 1)"
-shared_dir="$(find bin -maxdepth 1 -type d -name "*_shared_${profile}" | sort | head -n 1)"
-
-if [[ -z "${exec_dir}" || -z "${shared_dir}" ]]; then
-	echo "build-deliverables: expected artifact directories were not produced" >&2
-	exit 1
-fi
-
-ln -sf "${exec_dir#bin/}/waystone" bin/waystone
-ln -sf "${exec_dir#bin/}/waystone-c99" bin/waystone-c99
-ln -sf "${exec_dir#bin/}/waystone-aot" bin/waystone-aot
+for program in "${tools[@]}"; do
+	if [[ ! -f "bin/$exec_dir/$program$exe_suffix" ]]; then
+		echo "build-deliverables: missing bin/$exec_dir/$program$exe_suffix" >&2
+		exit 1
+	fi
+done
+for file in "${publication[@]}"; do
+	if [[ ! -f "bin/$shared_dir/$file" ]]; then
+		echo "build-deliverables: missing bin/$shared_dir/$file" >&2
+		exit 1
+	fi
+done
+for program in "${tools[@]}"; do
+	ln -sf "$exec_dir/$program$exe_suffix" "bin/$program$exe_suffix"
+done
+for file in "${publication[@]}"; do
+	ln -sf "$shared_dir/$file" "bin/$file"
+done
 ln -sf ../tools/package-native.sh bin/waystone-package-native
-
-shared_file="$(find "${shared_dir}" -maxdepth 1 -type f \( -name "libwaystone.*" -o -name "waystone.*" \) | sort | head -n 1)"
-if [[ -z "${shared_file}" ]]; then
-	echo "build-deliverables: expected shared library was not produced" >&2
-	exit 1
-fi
-ln -sf "${shared_file#bin/}" "bin/$(basename "${shared_file}")"
 
 echo "Built Waystone deliverables in bin/"
