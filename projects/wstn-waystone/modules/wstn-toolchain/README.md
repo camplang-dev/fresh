@@ -90,7 +90,7 @@ before any C is written.
   change the interpreter's physical-host ABI.
 - A native MSVC build sets `ToolchainSearch.architecture`. Matching tools on
   `PATH` are reused; otherwise discovery locates `vcvarsall.bat` through
-  `CAMP_VCVARSALL`, `CAMP_VSINSTALLDIR`, `vswhere` (optionally `CAMP_VSWHERE`),
+  `WSTN_VCVARSALL`, `WSTN_VSINSTALLDIR`, `vswhere` (optionally `WSTN_VSWHERE`),
   then known Visual Studio installation roots. Invalid explicit setup/root
   overrides fail. Discovery captures the requested x86/x64 environment and
   verifies its `VSCMD_ARG_TGT_ARCH` before compiling. A missing or mismatched

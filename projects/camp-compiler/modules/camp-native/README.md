@@ -109,8 +109,9 @@ environment: `VSCMD_ARG_TGT_ARCH`, then `Platform` if the first is blank,
 then OS bitness. Both explicit `msvc-windows-x86` and `msvc-windows-x64` builds are
 available. A matching environment is reused; otherwise Waystone locates and
 runs `vcvarsall.bat` for the requested architecture and applies the captured
-settings only to compiler/linker children. `CAMP_VCVARSALL` and
-`CAMP_VSINSTALLDIR` override setup discovery. A missing or mismatched setup
+settings only to compiler/linker children. Camp passes `CAMP_VCVARSALL`,
+`CAMP_VSINSTALLDIR` and `CAMP_VSWHERE` to the toolchain search for this invocation.
+A missing or mismatched setup
 fails before C compilation with the requested architecture and a remedy.
 The interpreter continues using the physical host ABI.
 

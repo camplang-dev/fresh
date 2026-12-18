@@ -8,17 +8,17 @@ $moduleRoot = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Pat
 $outputRoot = Join-Path $moduleRoot "bin\fixtures\$Architecture"
 $sourceFile = Join-Path $moduleRoot "fixtures\target_extension_fixture.c"
 
-$setup = $env:CAMP_VCVARSALL
+$setup = $env:WSTN_VCVARSALL
 if (!$setup) {
-	$installation = $env:CAMP_VSINSTALLDIR
+	$installation = $env:WSTN_VSINSTALLDIR
 	if (!$installation) {
-		$locator = $env:CAMP_VSWHERE
+		$locator = $env:WSTN_VSWHERE
 		if (!$locator) {
 			$locator = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
 		}
 		$installation = & $locator -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
 	}
-	if (!$installation) { throw "Visual Studio C tools were not found. Set CAMP_VCVARSALL to the setup script." }
+	if (!$installation) { throw "Visual Studio C tools were not found. Set WSTN_VCVARSALL to the setup script." }
 	$setup = Join-Path $installation "VC\Auxiliary\Build\vcvarsall.bat"
 }
 if (!(Test-Path -LiteralPath $setup -PathType Leaf)) { throw "MSVC setup script was not found at $setup." }
