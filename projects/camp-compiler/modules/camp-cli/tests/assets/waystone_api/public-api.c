@@ -492,6 +492,21 @@ static int check_emission(const char *host, WstnAllocator **allocator)
     CHECK(WstnWirModuleImage_getExportCount(image) == 1 && WstnWirModuleImage_getExport(image, 0, &entry));
     CHECK(entry.function == function && check_delivery(image, host, allocator));
     WstnWirModuleImage_destroy(image);
+
+    emitter = WstnWaystoneWirEmitter_begin(1, allocator);
+    CHECK(emitter != NULL);
+    integer = WstnWaystoneWirEmitter_addPrimitiveType(emitter, WstnWirPrimitiveType_C_INT);
+    name = WstnWaystoneWirEmitter_internString(emitter, "broken", 6);
+    function = WstnWaystoneWirEmitter_declareFunction(emitter, name, integer, NULL, 0);
+    uint32_t invalid_code[] = {0x04u, 0xffu, 0x95u};
+    CHECK(function != 0 && WstnWaystoneWirEmitter_emitCode(emitter, function, &integer, 1, invalid_code, 3));
+    WstnWirEmissionReport report = {0};
+    CHECK(WstnWaystoneWirEmitter_finishWithReport(emitter, &report, allocator) == NULL);
+    WstnWaystoneWirEmitter_destroy(emitter);
+    CHECK(report.diagnostic == WstnWirDiagnosticCode_INVALID_OPCODE && report.emittedInstructionCount == 3);
+    CHECK(report.problemCount != 0 && report.problems[0].code == WstnWirDiagnosticCode_INVALID_OPCODE);
+    CHECK(report.problems[0].function == function && report.problems[0].hasInstruction
+        && report.problems[0].instruction == 1);
     return 1;
 }
 
