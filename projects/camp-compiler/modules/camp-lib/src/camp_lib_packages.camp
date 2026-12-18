@@ -1,0 +1,190 @@
+namespace Camp;
+
+internal OperationStatus loadProjectPackages(const Project* project, bool verify, ConfigurationAtomValueInput[] imports,
+	CompilerDiagnosticStore* diagnostics,
+	escaped ProjectProviderSet** providers, within allocator)
+{
+	uint directives = project.graph.getDirectiveCount(project.rootModule);
+	BuildBinaryReadResult lock = default;
+	finally { delete lock.bytes; }
+	const char[] lockText = default;
+	const char[] directory = default;
+	for (uint index = 0; index < directives; index++)
+	{
+		BuildDirectiveDescriptor directive = project.graph.getDirective(project.rootModule, index);
+		if (directive.kind != PACKAGE_REFERENCE)
+			continue;
+		bool active;
+		if (!project.graph.selectDirective(project.rootModule, index, project.configuration, imports, out active))
+		{
+			appendCompilerCatalogDiagnostic(diagnostics, CompilerDiagnosticCode.SEMANTIC_INVALID, directive.location,
+				origin: "the package reference condition could not be evaluated");
+			return INCOMPATIBLE;
+		}
+		if (!active)
+			continue;
+		if (project.physicalRoot.physicalInitialDirectory == null)
+			return INCOMPLETE;
+		if (directory.length == 0)
+		{
+			directory = project.physicalRoot.physicalInitialDirectory;
+			string path = joinBuildFilePath(directory, "packages.ini") finally delete;
+			if (path == null)
+				return RESOURCE_LIMIT;
+			lock = readBuildBinaryFile(path);
+			if (lock.status != OK)
+			{
+				appendCompilerCatalogDiagnostic(diagnostics, CompilerDiagnosticCode.SEMANTIC_INVALID, directive.location,
+					origin: "the project has no readable packages.ini; run campc restore");
+				return lock.status == RESOURCE_LIMIT ? RESOURCE_LIMIT : NOT_FOUND;
+			}
+			lockText = { .elements = (const char*)lock.bytes.elements, .length = lock.bytes.length };
+		}
+		if (*providers == null)
+		{
+			*providers = new ProjectProviderSet();
+			if (*providers == null)
+				return RESOURCE_LIMIT;
+		}
+		const char[] problem;
+		OperationStatus status = appendLockedProjectPackage(*providers, directory, lockText, directive.value,
+			verify, false, 0, out problem);
+		if (status != OK)
+		{
+			string detail = new $"{directive.value}: {problem}" finally delete;
+			appendCompilerCatalogDiagnostic(diagnostics, CompilerDiagnosticCode.SEMANTIC_INVALID, directive.location, origin: detail);
+			return status;
+		}
+	}
+	return OK;
+}
+
+OperationStatus appendLockedProjectPackage(ProjectProviderSet* providers, const char[] directory, const char[] lock,
+	const char[] reference, bool verify, bool inheritedApi, uint depth, out const char[] problem, within allocator)
+{
+	problem = "the package reference is invalid";
+	const char[] name;
+	const char[] requested;
+	DependencyLinkMode mode;
+	if (!splitPackageReferenceMode(reference, out name, out requested, out mode) || !validBuildPublicationName(name))
+		return INCOMPATIBLE;
+	if (depth > 16)
+	{
+		problem = "the package dependency nesting limit was exceeded";
+		return RESOURCE_LIMIT;
+	}
+	if (mode == DependencyLinkMode.SHARED && !inheritedApi)
+	{
+		problem = "the shared package has no selected native publication";
+		return INCOMPLETE;
+	}
+	const char[] version;
+	if (!findLockedPackageVersion(lock, name, out version) || !validBuildPublicationName(version))
+	{
+		problem = "the package has no valid version in packages.ini; run campc restore";
+		return NOT_FOUND;
+	}
+	string path = new $"{directory}/packages/{name}/{version}/bin/wir/{name}.wir";
+	if (path == null)
+		return RESOURCE_LIMIT;
+	ProjectProvider provider = { .path = path, .apiReference = inheritedApi || mode == DependencyLinkMode.API };
+	bool kept = false;
+	finally if (!kept) provider.release();
+
+	BuildBinaryReadResult file = readBuildBinaryFile(path);
+	finally { delete file.bytes; }
+	if (file.status != OK)
+	{
+		problem = "the package is locked but its WIR image is missing; run campc restore";
+		return file.status == RESOURCE_LIMIT ? RESOURCE_LIMIT : NOT_FOUND;
+	}
+	provider.image = Wstn::adoptWirImage(file.bytes);
+	if (provider.image == null)
+	{
+		problem = "the package has an unreadable WIR image; run campc restore";
+		return INCOMPATIBLE;
+	}
+	file.bytes = default;
+	CampMetadataAccess access;
+	OperationStatus status = openCampMetadataAccess(provider.image, verify, out access);
+	finally access.release();
+	if (status != OK)
+	{
+		problem = "the package interface could not be read; run campc restore";
+		return status;
+	}
+	char[] storage = new char[PACKAGE_MANIFEST_MAX_BYTES] finally delete;
+	if (storage.elements == null)
+		return RESOURCE_LIMIT;
+	PackageContractMismatch mismatch;
+	const char[] uses;
+	PackageInstalledStatus checked = verifyOpenedPackage(name, requested, lock, access.reader, storage, out uses,
+		getCurrentPackageContracts(), out mismatch);
+	if (checked != PackageInstalledStatus.OK)
+	{
+		problem = projectPackageProblem(checked, mismatch);
+		return INCOMPATIBLE;
+	}
+
+	ProjectProvider* existing = null;
+	for (uint index = 0; index < providers.entries.count; index++)
+		if (providers.entries.at(index).path.compareTo(path) == 0)
+		{
+			existing = providers.entries.at(index);
+			break;
+		}
+	bool api = provider.apiReference || access.reader.getApiOnly();
+	if (existing != null)
+	{
+		if (api || !existing.apiReference)
+			return OK;
+		existing.apiReference = false;
+	}
+	else
+	{
+		if (providers.entries.count == 64)
+		{
+			problem = "the compiled provider limit was exceeded";
+			return RESOURCE_LIMIT;
+		}
+		status = describeProjectProvider(&provider, access.reader);
+		if (status == OK)
+			status = providers.keep(provider);
+		if (status != OK)
+		{
+			problem = "the package interface could not be registered";
+			return status;
+		}
+		kept = true;
+	}
+	nuint position = 0;
+	while (position < uses.length)
+	{
+		const char[] dependency;
+		position = nextPackageUse(uses, position, out dependency);
+		if (dependency.length == 0)
+			continue;
+		status = appendLockedProjectPackage(providers, directory, lock, dependency, verify, api, depth + 1, out problem);
+		if (status != OK)
+			return status;
+	}
+	return OK;
+}
+
+const char[] projectPackageProblem(PackageInstalledStatus status, PackageContractMismatch mismatch)
+{
+	switch (status)
+	{
+		case PackageInstalledStatus.REQUEST_UNMET: return "the locked version does not satisfy the package request";
+		case PackageInstalledStatus.MANIFEST_INVALID: return "the installed package manifest is invalid; run campc restore";
+		case PackageInstalledStatus.WIR_HASH_MISMATCH: return "the installed package hash differs from packages.ini; run campc restore";
+		case PackageInstalledStatus.CONTRACT_MISMATCH:
+			switch (mismatch)
+			{
+				case PackageContractMismatch.CAMP_LANGUAGE: return "the package uses another Camp language major";
+				case PackageContractMismatch.API_SCHEMA: return "the package uses another Camp API schema major";
+				default: return "the package uses another Waystone WIR major";
+			}
+		default: return "the installed package does not match packages.ini; run campc restore";
+	}
+}
