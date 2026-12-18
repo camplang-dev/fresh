@@ -5087,6 +5087,12 @@ SourceLocation campWirOriginLocation(
 	LoweringOriginId origin) => (uint)origin == 0 ? default
 	: fragment.getOrigin((uint)origin - 1).getLocation();
 
+struct CampWirFieldCondition
+{
+	uint offset;
+	Wstn::WirPredicateId predicate;
+}
+
 /// Adds the struct types of the fragment. Returns NONE, INVALID_LOWERING for inconsistent tables,
 /// UNSUPPORTED_LOWERING for a field scalar WIR cannot type, FORMAT_LIMIT when the module cannot
 /// hold another type, or EMISSION_FAILED when scratch memory is unavailable.
@@ -5155,18 +5161,29 @@ CampWirDiagnosticCode campWirAddAggregateTypes(
 	if (!campWirAddDataPointerTypes(naming, fragment, emitter, primitiveTypes, aggregateTypes, flags))
 		return CampWirDiagnosticCode.FORMAT_LIMIT;
 
+	Table<Wstn::WirFieldDeclaration> fields = default;
+	Table<CampWirFieldCondition> conditions = default;
+	finally
+	{
+		within (allocator) fields.release();
+		within (allocator) conditions.release();
+	}
 	// Placements hold the end of each aggregate's range; the preceding end is its start.
 	for (uint aggregateIndex = 0; aggregateIndex < aggregateTypes.length; aggregateIndex++)
 	{
+		fields.clear();
+		conditions.clear();
 		uint slotEnd = fieldStart[aggregateIndex + 1];
 		uint slotBegin = aggregateIndex == 0 ? 0 : fieldStart[aggregateIndex];
 		LoweringAggregateDescriptor aggregate = fragment.getAggregate(aggregateIndex);
 		// The semantic layout assigns an empty aggregate one byte. Waystone
 		// otherwise gives an empty struct size zero, which ALLOCA_TYPE traps on.
-		if (aggregate.getFieldCount() == 0
-			&& emitter.addField(aggregateTypes[aggregateIndex], emitter.addString("_camp_empty"),
-				primitiveTypes.unsigned8) == (Wstn::WirFieldId)0)
-			return CampWirDiagnosticCode.FORMAT_LIMIT;
+		if (aggregate.getFieldCount() == 0)
+		{
+			Wstn::WirFieldDeclaration padding = { emitter.addString("_camp_empty"), primitiveTypes.unsigned8 };
+			if (!fields.append(padding))
+				return CampWirDiagnosticCode.EMISSION_FAILED;
+		}
 		for (uint slot = slotBegin; slot < slotEnd; slot++)
 		{
 			uint fieldIndex = fieldOrder[slot];
@@ -5227,32 +5244,56 @@ CampWirDiagnosticCode campWirAddAggregateTypes(
 			Wstn::WirStringId fieldName = campWirAddFieldName(naming, fieldIndex, emitter);
 			if (fieldName == (Wstn::WirStringId)0)
 				return CampWirDiagnosticCode.FORMAT_LIMIT;
-			fieldTypes[fieldIndex] = emitter.addField(aggregateTypes[aggregateIndex], fieldName, type);
-			if (fieldTypes[fieldIndex] == (Wstn::WirFieldId)0)
-				return CampWirDiagnosticCode.FORMAT_LIMIT;
+			uint offset = fields.count;
+			Wstn::WirFieldDeclaration row = { fieldName, type };
+			if (!fields.append(row))
+				return CampWirDiagnosticCode.EMISSION_FAILED;
+			// Keep the batch-relative field ID until the emitter assigns the first ID.
+			fieldTypes[fieldIndex] = (Wstn::WirFieldId)(offset + 1);
 			// A declared field under `requires` is kept; it takes space only where its requirement holds. A
 			// slot of an interface or virtual table keeps its place on every target.
-			if ((field.isMember() || field.getRole() == LoweringFieldRole.INTERFACE_VTABLE)
-				&& !campWirAddAvailabilityCondition(availability, flags, emitter,
-				(Wstn::WirConditionEntityKind)CAMP_WIR_FIELD_CONDITION_KIND, 0,
-				fieldTypes[fieldIndex].raw(), field.getSymbol()))
-				return CampWirDiagnosticCode.EMISSION_FAILED;
+			Wstn::WirPredicateId predicate = default;
+			if (availability != null && (field.isMember() || field.getRole() == LoweringFieldRole.INTERFACE_VTABLE))
+			{
+				uint formula = availability.getAvailability(field.getSymbol());
+				if (formula != 0 && !campWirBuildAvailabilityPredicate(availability, flags, emitter, formula, out predicate))
+					return CampWirDiagnosticCode.EMISSION_FAILED;
+				CampWirFieldCondition condition = { offset, predicate };
+				if (!predicate.isImplicitTrue() && !conditions.append(condition))
+					return CampWirDiagnosticCode.EMISSION_FAILED;
+			}
 			if (companion != (Wstn::WirTypeId)0)
 			{
 				// The first emitted field still anchors address and copy operations over the payload.
 				const char[] suffix = field.getExpansion() == LoweringFieldExpansion.ARRAY
 					? "_length" : "_context";
 				Wstn::WirStringId companionName = campWirAddFieldName(naming, fieldIndex, emitter, suffix);
-				Wstn::WirFieldId companionField = emitter.addField(aggregateTypes[aggregateIndex], companionName, companion);
-				if (companionName == (Wstn::WirStringId)0 || companionField == (Wstn::WirFieldId)0)
+				if (companionName == (Wstn::WirStringId)0)
 					return CampWirDiagnosticCode.FORMAT_LIMIT;
-				if (field.isMember() && !campWirAddAvailabilityCondition(availability, flags, emitter,
-					(Wstn::WirConditionEntityKind)CAMP_WIR_FIELD_CONDITION_KIND, 0,
-					companionField.raw(), field.getSymbol()))
+				Wstn::WirFieldDeclaration companionRow = { companionName, companion };
+				CampWirFieldCondition condition = { fields.count, predicate };
+				if (!fields.append(companionRow)
+					|| (field.isMember() && !predicate.isImplicitTrue() && !conditions.append(condition)))
 					return CampWirDiagnosticCode.EMISSION_FAILED;
 			}
 		}
-		emitter.finishStructType(aggregateTypes[aggregateIndex]);
+		if (fields.count == 0)
+			continue;
+		Wstn::WirFieldId first = emitter.addAggregateFields(aggregateTypes[aggregateIndex], fields.range(0, fields.count));
+		if (first.raw() == 0)
+			return CampWirDiagnosticCode.FORMAT_LIMIT;
+		for (uint slot = slotBegin; slot < slotEnd; slot++)
+		{
+			uint index = fieldOrder[slot];
+			fieldTypes[index] = (Wstn::WirFieldId)(first.raw() + fieldTypes[index].raw() - 1);
+		}
+		for (uint index = 0; index < conditions.count; index++)
+		{
+			CampWirFieldCondition condition = *conditions.at(index);
+			if (!emitter.addCondition((Wstn::WirConditionEntityKind)CAMP_WIR_FIELD_CONDITION_KIND, 0,
+				first.raw() + condition.offset, condition.predicate))
+				return CampWirDiagnosticCode.EMISSION_FAILED;
+		}
 	}
 	return CampWirDiagnosticCode.NONE;
 }
