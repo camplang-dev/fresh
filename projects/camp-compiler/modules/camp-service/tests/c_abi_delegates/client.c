@@ -59,8 +59,8 @@ int main(void)
 	int32_t left = 1;
 	int32_t right = 2;
 	void *context = NULL;
-	uint32_t (*writer)(void *, const char *, uintptr_t);
-	int32_t (*adder)(void *, int32_t, int32_t);
+	DgCharWriter writer;
+	DgAdder adder;
 
 	failures += Dg_useNamed(count_bytes, &calls, "abc", 3) != 3;
 	failures += Dg_useInline(count_bytes, &calls, "abcd", 4) != 4;

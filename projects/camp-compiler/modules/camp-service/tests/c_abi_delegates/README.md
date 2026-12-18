@@ -2,7 +2,7 @@
 
 This fixture checks that a C caller can use the shared library `delegates` from its generated header alone: delegate
 function pointers typed with their context in every form (parameter, struct field, result, array, `thrown`, `out` and
-optional parameters), a `const void*` parameter, enumerations as typedefs with their constants, and a struct passed and
+optional parameters), a `const void*` parameter, enumerations and integer newtypes as typedefs with their constants, delegate newtypes as function-pointer typedefs, and a struct passed and
 returned by value. It has to compile a C translation unit under a strict C compiler and run it, so it is not a plain
 `@test` fixture.
 
