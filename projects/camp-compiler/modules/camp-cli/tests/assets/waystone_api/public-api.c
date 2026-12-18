@@ -334,6 +334,13 @@ static int check_emitter_types(WstnWaystoneWirEmitter *emitter, WstnWirTypeId in
         .addressSpace = WstnWirAddressSpace_DATA, .pointerFlavor = WstnWirPointerFlavor_DATA};
     WstnWirTypeId pointer_id = WstnWaystoneWirEmitter_internType(emitter, &pointer);
     CHECK(pointer_id != 0 && WstnWaystoneWirEmitter_internType(emitter, &pointer) == pointer_id);
+    WstnWirTypeRequest distinct_pointer = pointer;
+    distinct_pointer.distinct = 1;
+    WstnWirTypeId distinct_id = WstnWaystoneWirEmitter_internType(emitter, &distinct_pointer);
+    CHECK(distinct_id != 0 && distinct_id != pointer_id);
+    WstnWirConstantRequest literal = {.kind = WstnWirConstExprKind_LITERAL, .type = integer, .literalValue = 3};
+    WstnWirConstExprId value = WstnWaystoneWirEmitter_declareConstant(emitter, &literal);
+    CHECK(value != 0 && WstnWaystoneWirEmitter_declareConstant(emitter, &literal) != value);
     WstnWirConstExprId length = WstnWaystoneWirEmitter_internLiteral(emitter, integer, 3);
     WstnWirTypeRequest array = {.kind = WstnWirTypeKind_ARRAY, .relatedType = integer, .count = length};
     WstnWirTypeId array_id = WstnWaystoneWirEmitter_internType(emitter, &array);
