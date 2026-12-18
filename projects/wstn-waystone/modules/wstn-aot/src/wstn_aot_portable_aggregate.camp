@@ -135,7 +135,8 @@ internal WirDiagnosticCode emitWirAotLayoutType(WirAotTextOutput* output, WirAot
 {
 	nuint floor = layouts.floor;
 	nuint depth = floor;
-	WirDiagnosticCode code = pushWirAotLayoutType(layouts, type, conditions, predicates, active, &depth);
+	bool publicAliases = output.typeNames != null;
+	WirDiagnosticCode code = pushWirAotLayoutType(layouts, type, conditions, predicates, active, publicAliases, &depth);
 	while (code == OK && depth != floor && pollWirAotText(output))
 	{
 		WirAotPortableTypeFrame* frame = &layouts.work[depth - 1];
@@ -146,7 +147,7 @@ internal WirDiagnosticCode emitWirAotLayoutType(WirAotTextOutput* output, WirAot
 			break;
 		if (dependency != 0)
 		{
-			code = pushWirAotLayoutType(layouts, dependency, conditions, predicates, dependencyOn, &depth);
+			code = pushWirAotLayoutType(layouts, dependency, conditions, predicates, dependencyOn, publicAliases, &depth);
 			continue;
 		}
 		layouts.floor = depth;
@@ -164,12 +165,14 @@ internal WirDiagnosticCode emitWirAotLayoutType(WirAotTextOutput* output, WirAot
 }
 
 WirDiagnosticCode pushWirAotLayoutType(WirAotPortableLayouts* layouts, uint type, WirEntitySelector* conditions,
-	WirAotPortablePredicates* predicates, ulong active, nuint* depth)
+	WirAotPortablePredicates* predicates, ulong active, bool publicAliases, nuint* depth)
 {
 	const byte[] types = layouts.types.payload();
 	nuint record;
 	if (!findWirAotPortableType(types, layouts.types.entryCount(), type, out record))
 		return INVALID_INSTRUCTION_OPERAND;
+	if (publicAliases && (WirTypeKind)types[record + 4] == POINTER)
+		findWirAotPortableTypeExact(types, layouts.types.entryCount(), type, out record);
 	WirAotPortableTypeEmission* state = &layouts.states[record / WIR_TYPE_RECORD_SIZE];
 	active &= ~state.emitted;
 	if (active == 0)
@@ -182,7 +185,7 @@ WirDiagnosticCode pushWirAotLayoutType(WirAotPortableLayouts* layouts, uint type
 	if (*depth == layouts.work.length)
 		return EMITTER_CAPACITY_EXCEEDED;
 	WirTypeKind kind = (WirTypeKind)types[record + 4];
-	uint cursor = kind == BOUND_STRUCT || kind == BOUND_INT ? readAotU32(types, record + 8) : kind == ARRAY ? 1 : 0;
+	uint cursor = kind == BOUND_STRUCT || kind == BOUND_INT ? readAotU32(types, record + 8) : kind == ARRAY || kind == NAMED ? 1 : 0;
 	layouts.work[*depth] = { .record = record, .id = type, .kind = kind, .active = active, .remaining = active, .cursor = cursor };
 	*depth = *depth + 1;
 	state.visiting |= active;
@@ -197,7 +200,7 @@ WirDiagnosticCode nextWirAotLayoutDependency(WirAotTextOutput* output, WirAotPor
 	dependencyOn = 0;
 	if (frame.kind == STRUCT || frame.kind == UNION)
 		return nextWirAotLayoutField(layouts.fields, conditions, predicates, frame, out dependency, out dependencyOn);
-	if (frame.kind == ARRAY)
+	if (frame.kind == ARRAY || frame.kind == NAMED)
 	{
 		if (frame.cursor != 0)
 		{
@@ -251,9 +254,19 @@ WirDiagnosticCode nextWirAotPointerDependency(WirAotTextOutput* output, WirAotPo
 {
 	dependency = 0;
 	dependencyOn = frame.active;
-	uint baseType = wirAotCallbackTypeBase(layouts.types, frame.id, out _);
+	bool publicAliases = output.typeNames != null;
+	uint baseType = wirAotCallbackTypeBase(layouts.types, frame.id, out _, publicAliases);
 	if (baseType == 0)
 		return OK;
+	if (publicAliases && isWirAotNamedType(layouts.types, baseType))
+	{
+		if (frame.cursor == 0)
+		{
+			frame.cursor = 1;
+			dependency = baseType;
+		}
+		return OK;
+	}
 
 	WirFunctionTypeView signature;
 	bool callback = findWirFunctionType(output.typeImage, (WirTypeId)baseType, out signature);
@@ -334,6 +347,15 @@ WirDiagnosticCode finishWirAotLayoutType(WirAotTextOutput* output, WirAotPortabl
 	}
 	else if (frame.kind == POINTER)
 		return OK;
+	else if (frame.kind == NAMED)
+	{
+		bool guarded = openWirAotPortableGuard(output, predicates, frame.active, predicates.allTargets());
+		WirSectionView values;
+		output.typeImage.findSection(NAMED_VALUES, out values);
+		WirDiagnosticCode code = writeWirAotNamedAlias(output, layouts.types, values, frame.record);
+		closeWirAotPortableGuard(output, guarded);
+		return code;
+	}
 	else if (frame.kind == ARRAY)
 	{
 		const byte[] bytes = layouts.types.payload();
@@ -664,72 +686,81 @@ internal scoped(output) const char[] wirAotNamedTypeSpelling(const WirAotTextOut
 	return { .elements = (const char*)name.elements, .length = name.length };
 }
 
-// Writes the typedefs of the named types of the image, each with the constants of its enumerators, in record order, so a
-// named type comes after what its underlying type names.
-internal bool writeWirAotNamedTypes(WirAotTextOutput* output, WirAotPortableImage* context)
+// Scalar declarations can publish enum constants without a use in a function signature.
+// Pointer aliases are written as the header's actual signatures and layouts reach them.
+internal bool writeWirAotNamedScalars(WirAotTextOutput* output, WirAotPortableImage* context)
 {
 	WirSectionView types = output.layouts.types;
 	const byte[] bytes = types.payload();
 	WirSectionView values;
-	bool hasValues = context.image.findSection(NAMED_VALUES, out values);
+	context.image.findSection(NAMED_VALUES, out values);
 	for (uint index = 0; index < types.entryCount() && pollWirAotText(output); index++)
 	{
 		nuint record = (nuint)index * WIR_TYPE_RECORD_SIZE;
 		if ((WirTypeKind)bytes[record + 4] != NAMED)
 			continue;
-		uint id = readAotU32(bytes, record);
 		uint underlying = readAotU32(bytes, record + 8);
-		const char[] name = wirAotNamedTypeSpelling(output, id);
-		if (name.length == 0 || !validWirAotParameterName({ .elements = (const byte*)name.elements, .length = name.length }))
+		nuint baseRecord;
+		if (findWirAotPortableType(bytes, types.entryCount(), underlying, out baseRecord)
+			&& (WirTypeKind)bytes[baseRecord + 4] == POINTER)
+			continue;
+		uint id = readAotU32(bytes, record);
+		WirDiagnosticCode code = checkWirAotLayoutAvailability(context.conditions, context.predicates, TYPE, id,
+			context.all);
+		if (code == OK)
+			code = writeWirAotNamedAlias(output, types, values, record);
+		if (code != OK)
 		{
-			context.diagnostics.add({ ERROR, NAMED_TYPE_INVALID, { RECORD, TYPES, (WirFunctionId)0, index,
+			context.diagnostics.add({ ERROR, code, { RECORD, TYPES, (WirFunctionId)0, index,
 				types.offset() + (ulong)record } });
 			return false;
 		}
-		WirDiagnosticCode code = checkWirAotLayoutAvailability(context.conditions, context.predicates,
-			WirConditionEntityKind.TYPE, id, context.all);
-		if (code != OK)
-		{
-			context.diagnostics.add({ ERROR, code });
-			return false;
-		}
-		// Another header of the same program may already name the type, so the first one to be read wins.
-		writeAotText(output, "#ifndef __WSTN_C_NAMED_");
-		for (nuint letter = 0; letter < name.length; letter++)
-			writeWirAotHexByte(output, (byte)name[letter], true);
-		writeAotText(output, "\n#define __WSTN_C_NAMED_");
-		for (nuint letter = 0; letter < name.length; letter++)
-			writeWirAotHexByte(output, (byte)name[letter], true);
-		writeAotText(output, "\ntypedef ");
-		writeWirAotTypeStart(output, underlying);
-		writeAotText(output, " ");
-		writeAotText(output, name);
-		writeWirAotTypeEnd(output, underlying);
-		writeAotText(output, ";\n");
-		uint first = readAotU32(bytes, record + 16);
-		uint count = readAotU32(bytes, record + 20);
-		for (uint value = 0; hasValues && value < count && first + value < values.entryCount(); value++)
-		{
-			nuint at = (nuint)(first + value) * WIR_NAMED_VALUE_RECORD_SIZE;
-			const byte[] constant = wirAotParameterText(output.typeNames, (WirStringId)readAotU32(values.payload(), at + 4));
-			if (!validWirAotParameterName(constant))
-			{
-				context.diagnostics.add({ ERROR, NAMED_TYPE_INVALID, { RECORD, NAMED_VALUES, (WirFunctionId)0,
-					first + value, values.offset() + (ulong)at } });
-				return false;
-			}
-			writeAotText(output, "#define ");
-			writeAotText(output, { .elements = (const char*)constant.elements, .length = constant.length });
-			writeAotText(output, " ((");
-			writeAotText(output, name);
-			writeAotText(output, ")");
-			long number = (long)((ulong)readAotU32(values.payload(), at + 8) | ((ulong)readAotU32(values.payload(), at + 12) << 32));
-			writeWirAotSignedNumber(output, number);
-			writeAotText(output, ")\n");
-		}
-		writeAotText(output, "#endif\n");
 	}
 	return output.status == OK;
+}
+
+WirDiagnosticCode writeWirAotNamedAlias(WirAotTextOutput* output, WirSectionView types, WirSectionView values,
+	nuint record)
+{
+	const byte[] bytes = types.payload();
+	uint id = readAotU32(bytes, record);
+	const char[] name = wirAotNamedTypeSpelling(output, id);
+	if (name.length == 0 || !validWirAotParameterName({ .elements = (const byte*)name.elements, .length = name.length }))
+		return NAMED_TYPE_INVALID;
+	// Another header of the same program may already name the type.
+	writeAotText(output, "#ifndef __WSTN_C_NAMED_");
+	for (nuint letter = 0; letter < name.length; letter++)
+		writeWirAotHexByte(output, (byte)name[letter], true);
+	writeAotText(output, "\n#define __WSTN_C_NAMED_");
+	for (nuint letter = 0; letter < name.length; letter++)
+		writeWirAotHexByte(output, (byte)name[letter], true);
+	writeAotText(output, "\ntypedef ");
+	uint underlying = readAotU32(bytes, record + 8);
+	writeWirAotTypeStart(output, underlying);
+	writeAotText(output, " ");
+	writeAotText(output, name);
+	writeWirAotTypeEnd(output, underlying);
+	writeAotText(output, ";\n");
+	uint first = readAotU32(bytes, record + 16);
+	uint count = readAotU32(bytes, record + 20);
+	for (uint value = 0; value < count && first + value < values.entryCount(); value++)
+	{
+		nuint at = (nuint)(first + value) * WIR_NAMED_VALUE_RECORD_SIZE;
+		const byte[] constant = wirAotParameterText(output.typeNames, (WirStringId)readAotU32(values.payload(), at + 4));
+		if (!validWirAotParameterName(constant))
+			return NAMED_TYPE_INVALID;
+		writeAotText(output, "#define ");
+		writeAotText(output, { .elements = (const char*)constant.elements, .length = constant.length });
+		writeAotText(output, " ((");
+		writeAotText(output, name);
+		writeAotText(output, ")");
+		const byte[] valuesBytes = values.payload();
+		long number = (long)((ulong)readAotU32(valuesBytes, at + 8) | ((ulong)readAotU32(valuesBytes, at + 12) << 32));
+		writeWirAotSignedNumber(output, number);
+		writeAotText(output, ")\n");
+	}
+	writeAotText(output, "#endif\n");
+	return OK;
 }
 
 // Writes [number] in decimal.
