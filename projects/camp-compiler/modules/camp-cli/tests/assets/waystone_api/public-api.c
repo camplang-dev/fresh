@@ -413,6 +413,8 @@ static int check_emitter_declarations(WstnAllocator **allocator)
     WstnWirSourceFileId inline_file = WstnWaystoneWirEmitter_declareSourceFile(emitter, "src/inline.camp", 15);
     CHECK(main_file != 0 && inline_file != 0 && main_file != inline_file);
     CHECK(WstnWaystoneWirEmitter_declareSourceFile(emitter, "src/main.camp", 13) == main_file);
+    WstnWirOriginDeclaration origin = {.kind = WstnWirOriginKind_FUNCTION, .entity = function, .file = main_file};
+    CHECK(WstnWaystoneWirEmitter_declareOrigins(emitter, &origin, 1));
     WstnWirDebugRow locations[] = {
         {.function = function, .pc = 0, .file = main_file, .line = 1, .column = 1},
         {.function = function, .pc = 1, .file = inline_file, .line = 2, .column = 1},
