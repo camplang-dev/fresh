@@ -51,23 +51,28 @@ export escaped class Project
 {
 	escaped CompilerServiceCore* core;
 	escaped BuildGraph* graph;
+	escaped ResolvedConfiguration* configuration;
 	escaped BuildModelInput[] inputs;
 	escaped char[] inputStorage;
 	escaped char[] targetOverride;
+	escaped uint[] references;
 	BuildFileRoot physicalRoot;
 	uint rootModule;
 	nuint charge;
 	ProjectRevision currentRevision;
 
-	internal Project(escaped CompilerServiceCore* core, escaped BuildGraph* graph, uint rootModule,
+	internal Project(escaped CompilerServiceCore* core, escaped BuildGraph* graph,
+		escaped ResolvedConfiguration* configuration, uint rootModule,
 		escaped BuildModelInput[] inputs, escaped char[] storage, escaped char[] targetOverride,
-		nuint charge, escaped BuildFileRoot physicalRoot, within this.allocator)
+		escaped uint[] references, nuint charge, escaped BuildFileRoot physicalRoot, within this.allocator)
 	{
 		this.core = core;
 		this.graph = graph;
+		this.configuration = configuration;
 		this.inputs = inputs;
 		this.inputStorage = storage;
 		this.targetOverride = targetOverride;
+		this.references = references;
 		this.physicalRoot = physicalRoot;
 		this.rootModule = rootModule;
 		this.charge = charge;
@@ -78,11 +83,13 @@ export escaped class Project
 	export ~Project()
 	{
 		releaseBuildGraph(this.graph);
+		releaseResolvedConfiguration(this.configuration);
 		within (this.allocator)
 		{
 			delete this.inputs;
 			delete this.inputStorage;
 			delete this.targetOverride;
+			delete this.references;
 			disposeBuildFileRoot(&this.physicalRoot);
 		}
 		this.core.releaseBytes(this.charge);
@@ -131,18 +138,21 @@ export escaped class Project
 		return OK;
 	}
 
-	/// Returns the number of direct project references of the root.
-	export uint dependencyCount(const this) => this.graph.getReferenceCount(this.rootModule);
+	/// Returns the number of selected direct project references of the root.
+	export uint dependencyCount(const this) => (uint)this.references.length;
 
 	/// Reads a direct project reference. Text views borrow the project.
 	export bool readDependency(const this, uint index, out scoped(this) DependencyInfo dependency)
 	{
 		dependency = default;
-		string path = this.graph.getReference(this.rootModule, index);
+		if (index >= this.references.length)
+			return false;
+		uint reference = this.references[index];
+		string path = this.graph.getReference(this.rootModule, reference);
 		if (path == null)
 			return false;
 		int module = findBuildModule(this.graph, path);
-		DependencyLinkMode mode = this.graph.getReferenceMode(this.rootModule, index);
+		DependencyLinkMode mode = this.graph.getReferenceMode(this.rootModule, reference);
 		DependencyView view = mode == SHARED ? DependencyView.EXPORTED
 			: mode == API ? DependencyView.DECLARATIONS : DependencyView.SOURCE;
 		dependency = { module < 0 ? path : this.graph.getModule((uint)module).name, mode, view, default, path };
@@ -223,7 +233,23 @@ escaped Project* openCapturedProject(CompilerServiceCore* core, const char[] log
 	out escaped CompilerDiagnosticSet* diagnostics, within allocator)
 {
 	diagnostics = null;
-	BuildRequestUniverseResult expanded = expandPortableProjectInputs(core.catalog, views, root);
+	fixed Wstn::CatalogFact[128] names = default;
+	fixed ConfigurationImportedAtomInput[128] atoms = default;
+	fixed ConfigurationAtomValueInput[128] values = default;
+	uint count;
+	if (!readPortableProjectFacts(core.catalog, names[..], atoms[..], values[..], out count))
+	{
+		status = RESOURCE_LIMIT;
+		return null;
+	}
+	ConfigurationResolveResult resolved = resolveConfiguration(default, atoms[..count]);
+	status = resolved.status;
+	if (!resolved.succeeded())
+		return null;
+	ResolvedConfiguration* facts = resolved.configuration;
+	finally releaseResolvedConfiguration(facts);
+
+	BuildRequestUniverseResult expanded = expandBuildRequestUniverse(views, root, facts, values[..count]);
 	status = expanded.status;
 	if (!expanded.succeeded())
 	{
@@ -248,31 +274,38 @@ escaped Project* openCapturedProject(CompilerServiceCore* core, const char[] log
 		releaseBuildGraph(loaded.graph);
 		return null;
 	}
+	ConfigurationResolveResult configuration = resolveProjectConfiguration(loaded.graph, options, atoms[..count]);
+	if (!configuration.succeeded())
+	{
+		status = configuration.status;
+		diagnostics = projectConfigurationDiagnostics(loaded.graph, configuration.diagnostic);
+		releaseBuildGraph(loaded.graph);
+		return null;
+	}
 	const char[] target = options == null ? default : options.requestedTarget();
-	Project* project = captureProject(core, loaded.graph, (uint)rootModule, views, target);
+	Project* project = captureProject(core, loaded.graph, configuration.configuration, (uint)rootModule,
+		views, values[..count], target, out status);
 	if (project == null)
 	{
-		status = RESOURCE_LIMIT;
 		releaseBuildGraph(loaded.graph);
+		releaseResolvedConfiguration(configuration.configuration);
 	}
 	return project;
 }
 
-BuildRequestUniverseResult expandPortableProjectInputs(Wstn::WaystoneTargetCatalog* catalog,
-	BuildModelInput[] inputs, const char[] root, within allocator)
+internal ConfigurationResolveResult resolveProjectConfiguration(BuildGraph* graph, BuildOptions* options,
+	ConfigurationImportedAtomInput[] atoms, within allocator)
 {
-	fixed Wstn::CatalogFact[128] names = default;
-	fixed ConfigurationImportedAtomInput[128] atoms = default;
-	fixed ConfigurationAtomValueInput[128] values = default;
-	uint count;
-	if (!readPortableProjectFacts(catalog, names[..], atoms[..], values[..], out count))
+	fixed ConfigurationDefinitionInput[CONFIGURATION_MAX_DEFINITIONS] definitions = default;
+	uint count = options == null ? 0 : options.definitionCount();
+	if (count > definitions.length)
 		return { RESOURCE_LIMIT };
-	ConfigurationResolveResult resolved = resolveConfiguration(default, atoms[..count]);
-	if (!resolved.succeeded())
-		return { resolved.status };
-	ResolvedConfiguration* facts = resolved.configuration;
-	finally releaseResolvedConfiguration(facts);
-	return expandBuildRequestUniverse(inputs, root, facts, values[..count]);
+	for (uint index = 0; index < count; index++)
+		definitions[index] = options.definition(index);
+	uint graphCount;
+	if (!collectBuildConfigurationDefinitions(graph, definitions[count..], out graphCount))
+		return { RESOURCE_LIMIT };
+	return resolveConfiguration(definitions[..count + graphCount], atoms);
 }
 
 internal bool readPortableProjectFacts(Wstn::WaystoneTargetCatalog* catalog, Wstn::CatalogFact[] names,
@@ -336,9 +369,12 @@ internal escaped CompilerDiagnosticSet* projectExpansionDiagnostics(BuildRequest
 	return diagnostics;
 }
 
-internal escaped Project* captureProject(CompilerServiceCore* core, escaped BuildGraph* graph, uint rootModule,
-	BuildModelInput[] views, const char[] target, escaped BuildFileRoot physicalRoot = default, within allocator)
+internal escaped Project* captureProject(CompilerServiceCore* core, escaped BuildGraph* graph,
+	escaped ResolvedConfiguration* configuration, uint rootModule,
+	BuildModelInput[] views, ConfigurationAtomValueInput[] values, const char[] target,
+	out OperationStatus status, escaped BuildFileRoot physicalRoot = default, within allocator)
 {
+	status = RESOURCE_LIMIT;
 	nuint storageBytes = 0;
 	for (uint index = 0; index < views.length; index++)
 	{
@@ -347,7 +383,9 @@ internal escaped Project* captureProject(CompilerServiceCore* core, escaped Buil
 			return null;
 		storageBytes += view.path.length + view.text.length;
 	}
-	nuint baseCharge = sizeof(Project) + sizeof(BuildModelInput) * views.length;
+	uint referenceCount = graph.getReferenceCount(rootModule);
+	nuint baseCharge = sizeof(Project) + sizeof(ResolvedConfiguration)
+		+ sizeof(BuildModelInput) * views.length + sizeof(uint) * referenceCount;
 	if (storageBytes > nuint.MAX - baseCharge || target.length > nuint.MAX - baseCharge - storageBytes)
 		return null;
 	nuint charge = baseCharge + storageBytes + target.length;
@@ -361,8 +399,12 @@ internal escaped Project* captureProject(CompilerServiceCore* core, escaped Buil
 	BuildModelInput[] captured = new BuildModelInput[views.length];
 	char[] storage = new char[storageBytes];
 	char[] requested = copyCampLibraryText(target);
+	uint[] selected = referenceCount == 0 ? default : new uint[referenceCount];
+	uint selectedCount = 0;
 	Project* project = null;
-	if (captured.elements != null && storage.elements != null && (target.length == 0 || requested.elements != null))
+	if (captured.elements != null && storage.elements != null && (target.length == 0 || requested.elements != null)
+		&& (referenceCount == 0 || selected.elements != null)
+		&& selectProjectReferences(graph, configuration, rootModule, values, selected, out selectedCount, out status))
 	{
 		nuint cursor = 0;
 		for (uint index = 0; index < views.length; index++)
@@ -377,15 +419,48 @@ internal escaped Project* captureProject(CompilerServiceCore* core, escaped Buil
 			BuildModelInput retained = { path, text };
 			captured[index] = (escaped)retained;
 		}
-		project = new Project(core, graph, rootModule, (escaped)captured, (escaped)storage, (escaped)requested, charge, physicalRoot);
+		project = new Project(core, graph, configuration, rootModule, (escaped)captured, (escaped)storage,
+			(escaped)requested, (escaped)selected[..selectedCount], charge, physicalRoot);
+		status = project == null ? RESOURCE_LIMIT : OK;
 	}
 	if (project == null)
 	{
 		delete captured;
 		delete storage;
 		delete requested;
+		delete selected;
 		core.releaseBytes(charge);
 		core.release();
 	}
 	return project;
+}
+
+bool selectProjectReferences(BuildGraph* graph, ResolvedConfiguration* configuration, uint module,
+	ConfigurationAtomValueInput[] values, uint[] selected, out uint written, out OperationStatus status)
+{
+	written = 0;
+	status = INVALID_ARGUMENT;
+	for (uint index = 0; index < selected.length; index++)
+	{
+		string condition = graph.getReferenceCondition(module, index);
+		bool enabled = true;
+		if (condition != null && !configuration.evaluateExpression(condition, values, out enabled))
+			return false;
+		if (enabled)
+			selected[written++] = index;
+	}
+	status = OK;
+	return true;
+}
+
+internal escaped CompilerDiagnosticSet* projectConfigurationDiagnostics(BuildGraph* graph, ConfigurationDiagnostic failure, within allocator)
+{
+	CompilerDiagnosticSet* diagnostics = new CompilerDiagnosticSet();
+	if (diagnostics == null)
+		return null;
+	if (collectCompilerBuildConfigurationDiagnostic(&diagnostics.rows, failure)
+		&& retainProjectDiagnosticPaths(diagnostics, graph))
+		return diagnostics;
+	delete diagnostics;
+	return null;
 }
