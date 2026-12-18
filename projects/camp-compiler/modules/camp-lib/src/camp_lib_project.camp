@@ -1,0 +1,387 @@
+namespace Camp;
+
+/// Identifies the role of a document in a closed project input universe.
+export enum BuildInputKind
+{
+	MANIFEST,
+	RESPONSE,
+	SOURCE,
+}
+
+/// Supplies one logical UTF-8 document to an in-memory project.
+export struct BuildInput
+{
+	const char[] logicalPath;
+	const byte[] bytes;
+	BuildInputKind kind;
+}
+
+/// Identifies a revision within one project.
+export newtype ProjectRevision: uint;
+
+/// Describes the current root and target selection of a project.
+export struct ProjectDescription
+{
+	const char[] rootPath;
+	const char[] target;
+	const char[] variant;
+	ProjectRevision revision;
+}
+
+/// Identifies what a project can see through a dependency edge.
+export enum DependencyView
+{
+	SOURCE,
+	EXPORTED,
+	DECLARATIONS,
+}
+
+/// Describes the selected view and provider of one dependency.
+export struct DependencyInfo
+{
+	const char[] name;
+	DependencyLinkMode mode;
+	DependencyView view;
+	const char[] interfaceIdentity;
+	const char[] providerPath;
+}
+
+/// Owns a captured build graph and the documents used to open it.
+export escaped class Project
+{
+	escaped CompilerServiceCore* core;
+	escaped BuildGraph* graph;
+	escaped BuildModelInput[] inputs;
+	escaped char[] inputStorage;
+	escaped char[] targetOverride;
+	uint rootModule;
+	nuint charge;
+	ProjectRevision currentRevision;
+
+	internal Project(escaped CompilerServiceCore* core, escaped BuildGraph* graph, uint rootModule,
+		escaped BuildModelInput[] inputs, escaped char[] storage, escaped char[] targetOverride,
+		nuint charge, within this.allocator)
+	{
+		this.core = core;
+		this.graph = graph;
+		this.inputs = inputs;
+		this.inputStorage = storage;
+		this.targetOverride = targetOverride;
+		this.rootModule = rootModule;
+		this.charge = charge;
+		this.currentRevision = (ProjectRevision)1;
+	}
+
+	/// Releases the graph, captured inputs and retained service core.
+	export ~Project()
+	{
+		releaseBuildGraph(this.graph);
+		within (this.allocator)
+		{
+			delete this.inputs;
+			delete this.inputStorage;
+			delete this.targetOverride;
+		}
+		this.core.releaseBytes(this.charge);
+		this.core.release();
+	}
+
+	/// Returns the current project revision.
+	export ProjectRevision revision(const this) => this.currentRevision;
+
+	/// Returns the root and selected target. Text views borrow the project.
+	export scoped(this) ProjectDescription describe(const this)
+	{
+		ProjectDescription description = { .rootPath = this.graph.getModule(this.rootModule).buildPath,
+			.target = this.targetOverride, .revision = this.currentRevision };
+		uint count = this.graph.getDirectiveCount(this.rootModule);
+		for (uint index = 0; index < count; index++)
+		{
+			BuildDirectiveDescriptor directive = this.graph.getDirective(this.rootModule, index);
+			if (directive.kind == TARGET && description.target.length == 0)
+				description.target = directive.value;
+			if (directive.kind == VARIANT && description.variant.length == 0)
+				description.variant = directive.value;
+		}
+		return description;
+	}
+
+	/// Finds a document by its normalized project path, or returns the empty ID.
+	export DocumentId documentForPath(const this, const char[] path, within allocator)
+	{
+		string normalized = normalizeBuildPath(path) finally delete;
+		if (normalized == null)
+			return (DocumentId)0;
+		for (uint index = 0; index < this.graph.getDocumentCount(); index++)
+		{
+			DocumentId document = (DocumentId)(index + 1);
+			if (normalized.compareTo(this.graph.getDocumentPath(document)) == 0)
+				return document;
+		}
+		return (DocumentId)0;
+	}
+
+	/// Copies a document's logical path into caller storage and reports the required size.
+	export OperationStatus pathOf(const this, DocumentId document, char[] destination, out nuint required)
+	{
+		required = 0;
+		string path = this.graph.getDocumentPath(document);
+		if (path == null)
+			return NOT_FOUND;
+		const char[] text = path;
+		required = text.length;
+		if (destination.length < required)
+			return BUFFER_TOO_SMALL;
+		text.copyTo<char>(destination[..required]);
+		return OK;
+	}
+
+	/// Returns the number of direct project references of the root.
+	export uint dependencyCount(const this) => this.graph.getReferenceCount(this.rootModule);
+
+	/// Reads a direct project reference. Text views borrow the project.
+	export bool readDependency(const this, uint index, out scoped(this) DependencyInfo dependency)
+	{
+		dependency = default;
+		string path = this.graph.getReference(this.rootModule, index);
+		if (path == null)
+			return false;
+		int module = findBuildModule(this.graph, path);
+		DependencyLinkMode mode = this.graph.getReferenceMode(this.rootModule, index);
+		DependencyView view = mode == SHARED ? DependencyView.EXPORTED
+			: mode == API ? DependencyView.DECLARATIONS : DependencyView.SOURCE;
+		dependency = { module < 0 ? path : this.graph.getModule((uint)module).name, mode, view, default, path };
+		return true;
+	}
+}
+
+/// Traverses the direct project references in build-document order.
+/// @remarks The project must outlive the iterator and the text views it yields.
+export struct iter DependencyInfo dependencies(const Project* this)
+{
+	for (uint index = 0; index < this.dependencyCount(); index++)
+	{
+		DependencyInfo dependency;
+		if (this.readDependency(index, out dependency))
+			yield dependency;
+	}
+}
+
+/// Opens a project from a closed logical input universe and captures its documents.
+/// @remarks Paths are relative to the supplied logical root. The inputs and options may be released after the call.
+/// The caller owns any diagnostic set returned with a failed open.
+export escaped Project* openInputs(CompilerService* service, const char[] logicalRoot, const char[] rootPath,
+	const BuildInput[] inputs, BuildOptions* options, out OperationStatus status,
+	out escaped CompilerDiagnosticSet* diagnostics, within allocator)
+{
+	status = INVALID_ARGUMENT;
+	diagnostics = null;
+	if (service == null || logicalRoot.length == 0 || inputs.length > BUILD_REQUEST_MAX_INPUTS)
+		return null;
+	string root = normalizeBuildPath(rootPath) finally delete;
+	if (root == null)
+		return null;
+	fixed BuildModelInput[BUILD_REQUEST_MAX_INPUTS] views = default;
+	uint count = (uint)inputs.length;
+	for (uint index = 0; index < count; index++)
+	{
+		BuildInput input = inputs[index];
+		if (input.logicalPath.length == 0 || (uint)input.kind > (uint)BuildInputKind.SOURCE)
+			return null;
+		views[index] = { input.logicalPath, { .elements = (const char*)input.bytes.elements, .length = input.bytes.length } };
+	}
+	int rootIndex = findBuildRequestInput(views[..count], root);
+	const char[] arguments = options == null ? default : options.arguments();
+	if (rootIndex >= 0 && inputs[(uint)rootIndex].kind != MANIFEST)
+		return null;
+	if (rootIndex < 0)
+	{
+		if (arguments.length == 0)
+			return null;
+		if (count == views.length)
+		{
+			status = RESOURCE_LIMIT;
+			return null;
+		}
+		views[count++] = { root, arguments };
+	}
+	else if (arguments.length != 0)
+	{
+		const char[] existing = views[(uint)rootIndex].text;
+		status = RESOURCE_LIMIT;
+		if (existing.length >= nuint.MAX - arguments.length)
+			return null;
+		char[] overlay = new char[existing.length + 1 + arguments.length] finally delete;
+		if (overlay.elements == null)
+			return null;
+		existing.copyTo<char>(overlay[..existing.length]);
+		overlay[existing.length] = '\n';
+		arguments.copyTo<char>(overlay[existing.length + 1..]);
+		views[(uint)rootIndex].text = overlay;
+		return openCapturedProject(service.core, logicalRoot, root, views[..count], options, out status, out diagnostics);
+	}
+	return openCapturedProject(service.core, logicalRoot, root, views[..count], options, out status, out diagnostics);
+}
+
+escaped Project* openCapturedProject(CompilerServiceCore* core, const char[] logicalRoot, const char[] root,
+	BuildModelInput[] views, BuildOptions* options, out OperationStatus status,
+	out escaped CompilerDiagnosticSet* diagnostics, within allocator)
+{
+	diagnostics = null;
+	BuildRequestUniverseResult expanded = expandPortableProjectInputs(core.catalog, views, root);
+	status = expanded.status;
+	if (!expanded.succeeded())
+	{
+		diagnostics = projectExpansionDiagnostics(expanded, views);
+		releaseBuildRequestFailureTrace(expanded.trace);
+		return null;
+	}
+	BuildRequestUniverse* universe = expanded.universe;
+	finally releaseBuildRequestUniverse(universe);
+	BuildGraphLoadResult loaded = loadBuildGraph(universe.getInputs(), logicalRoot, null, true);
+	status = loaded.status;
+	if (!loaded.succeeded())
+	{
+		diagnostics = projectGraphDiagnostics(loaded.graph);
+		releaseBuildGraph(loaded.graph);
+		return null;
+	}
+	int rootModule = findBuildModule(loaded.graph, root);
+	if (rootModule < 0)
+	{
+		status = INVALID_ARGUMENT;
+		releaseBuildGraph(loaded.graph);
+		return null;
+	}
+	const char[] target = options == null ? default : options.requestedTarget();
+	Project* project = captureProject(core, loaded.graph, (uint)rootModule, views, target);
+	if (project == null)
+	{
+		status = RESOURCE_LIMIT;
+		releaseBuildGraph(loaded.graph);
+	}
+	return project;
+}
+
+BuildRequestUniverseResult expandPortableProjectInputs(Wstn::WaystoneTargetCatalog* catalog,
+	BuildModelInput[] inputs, const char[] root, within allocator)
+{
+	// As with a closed portable build request, target facts are available and initially false.
+	fixed Wstn::CatalogFact[128] names = default;
+	fixed ConfigurationImportedAtomInput[128] atoms = default;
+	fixed ConfigurationAtomValueInput[128] values = default;
+	uint count = catalog.factCount();
+	if (count > names.length || catalog.readFacts(0, names[..count]) != count)
+		return { RESOURCE_LIMIT };
+	for (uint index = 0; index < count; index++)
+	{
+		const char[] name = names[index].name[..names[index].length];
+		atoms[index] = { name };
+		values[index] = { name, false };
+	}
+	ConfigurationResolveResult resolved = resolveConfiguration(default, atoms[..count]);
+	if (!resolved.succeeded())
+		return { resolved.status };
+	ResolvedConfiguration* facts = resolved.configuration;
+	finally releaseResolvedConfiguration(facts);
+	return expandBuildRequestUniverse(inputs, root, facts, values[..count]);
+}
+
+escaped CompilerDiagnosticSet* projectGraphDiagnostics(BuildGraph* graph, within allocator)
+{
+	if (graph == null || graph.getDiagnosticCount() == 0)
+		return null;
+	CompilerDiagnosticSet* diagnostics = new CompilerDiagnosticSet();
+	if (diagnostics == null)
+		return null;
+	if (!collectCompilerBuildDiagnostics(&diagnostics.rows, graph))
+	{
+		delete diagnostics;
+		return null;
+	}
+	for (uint index = 0; index < graph.getDocumentCount(); index++)
+	{
+		DocumentId document = (DocumentId)(index + 1);
+		string path = graph.getDocumentPath(document);
+		if (path != null && !diagnostics.retainPath(document, path))
+		{
+			delete diagnostics;
+			return null;
+		}
+	}
+	return diagnostics;
+}
+
+escaped CompilerDiagnosticSet* projectExpansionDiagnostics(BuildRequestUniverseResult failure,
+	BuildModelInput[] inputs, within allocator)
+{
+	CompilerDiagnosticSet* diagnostics = new CompilerDiagnosticSet();
+	if (diagnostics == null)
+		return null;
+	if (!collectCompilerRequestDiagnostics(&diagnostics.rows, failure))
+	{
+		delete diagnostics;
+		return null;
+	}
+	for (uint index = 0; index < inputs.length; index++)
+		if (!diagnostics.retainPath((DocumentId)(index + 1), inputs[index].path))
+		{
+			delete diagnostics;
+			return null;
+		}
+	return diagnostics;
+}
+
+escaped Project* captureProject(CompilerServiceCore* core, escaped BuildGraph* graph, uint rootModule,
+	BuildModelInput[] views, const char[] target, within allocator)
+{
+	nuint storageBytes = 0;
+	for (uint index = 0; index < views.length; index++)
+	{
+		BuildModelInput view = views[index];
+		if (view.path.length > nuint.MAX - storageBytes || view.text.length > nuint.MAX - storageBytes - view.path.length)
+			return null;
+		storageBytes += view.path.length + view.text.length;
+	}
+	nuint baseCharge = sizeof(Project) + sizeof(BuildModelInput) * views.length;
+	if (storageBytes > nuint.MAX - baseCharge || target.length > nuint.MAX - baseCharge - storageBytes)
+		return null;
+	nuint charge = baseCharge + storageBytes + target.length;
+	if (!core.tryReserve(charge))
+		return null;
+	if (!core.tryRetain())
+	{
+		core.releaseBytes(charge);
+		return null;
+	}
+	BuildModelInput[] captured = new BuildModelInput[views.length];
+	char[] storage = new char[storageBytes];
+	char[] requested = copyCampLibraryText(target);
+	Project* project = null;
+	if (captured.elements != null && storage.elements != null && (target.length == 0 || requested.elements != null))
+	{
+		nuint cursor = 0;
+		for (uint index = 0; index < views.length; index++)
+		{
+			BuildModelInput view = views[index];
+			char[] path = storage[cursor..cursor + view.path.length];
+			cursor += view.path.length;
+			char[] text = storage[cursor..cursor + view.text.length];
+			cursor += view.text.length;
+			view.path.copyTo<char>(path);
+			view.text.copyTo<char>(text);
+			BuildModelInput retained = { path, text };
+			captured[index] = (escaped)retained;
+		}
+		project = new Project(core, graph, rootModule, (escaped)captured, (escaped)storage, (escaped)requested, charge);
+	}
+	if (project == null)
+	{
+		delete captured;
+		delete storage;
+		delete requested;
+		core.releaseBytes(charge);
+		core.release();
+	}
+	return project;
+}

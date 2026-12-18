@@ -38,19 +38,115 @@ export struct TargetInfo
 	uint aot;
 }
 
-/// Owns a compiler service with an explicit resource policy.
-export escaped class CompilerService
+internal escaped class CompilerServiceCore
 {
 	ServicePolicy effectivePolicy;
 	escaped char[] suppliedIdentity;
-	escaped Wstn::WaystoneTargetCatalog* catalog;
+	internal escaped Wstn::WaystoneTargetCatalog* catalog;
+	nuint references;
+	nuint currentBytes;
+	nuint peakBytes;
 
-	CompilerService(ServicePolicy policy, escaped char[] suppliedIdentity,
-		escaped Wstn::WaystoneTargetCatalog* catalog, within this.allocator)
+	internal CompilerServiceCore(ServicePolicy policy, escaped char[] suppliedIdentity,
+		escaped Wstn::WaystoneTargetCatalog* catalog, nuint baseCharge, within this.allocator)
 	{
 		this.effectivePolicy = policy;
 		this.suppliedIdentity = suppliedIdentity;
 		this.catalog = catalog;
+		this.references = 1;
+		this.currentBytes = baseCharge;
+		this.peakBytes = baseCharge;
+	}
+
+	~CompilerServiceCore()
+	{
+		delete this.catalog;
+		within (this.allocator) delete this.suppliedIdentity;
+	}
+
+	internal bool tryRetain()
+	{
+		nuint observed = atomicCompareExchange(&this.references, (nuint)0, (nuint)0);
+		while (observed != 0 && observed != nuint.MAX)
+		{
+			nuint actual = atomicCompareExchange(&this.references, observed, observed + 1);
+			if (actual == observed)
+				return true;
+			observed = actual;
+		}
+		return false;
+	}
+
+	internal void release()
+	{
+		nuint observed = atomicCompareExchange(&this.references, (nuint)0, (nuint)0);
+		while (observed != 0)
+		{
+			nuint actual = atomicCompareExchange(&this.references, observed, observed - 1);
+			if (actual == observed)
+			{
+				if (observed == 1)
+					within (this.allocator) delete this;
+				return;
+			}
+			observed = actual;
+		}
+	}
+
+	internal bool tryReserve(nuint bytes)
+	{
+		if (bytes > this.effectivePolicy.memoryBudget)
+			return false;
+		nuint available = this.effectivePolicy.memoryBudget - bytes;
+		nuint observed = atomicCompareExchange(&this.currentBytes, (nuint)0, (nuint)0);
+		while (observed <= available)
+		{
+			nuint needed = observed + bytes;
+			nuint actual = atomicCompareExchange(&this.currentBytes, observed, needed);
+			if (actual == observed)
+			{
+				nuint peak = atomicCompareExchange(&this.peakBytes, (nuint)0, (nuint)0);
+				while (peak < needed)
+				{
+					nuint prior = atomicCompareExchange(&this.peakBytes, peak, needed);
+					if (prior == peak)
+						break;
+					peak = prior;
+				}
+				return true;
+			}
+			observed = actual;
+		}
+		return false;
+	}
+
+	internal void releaseBytes(nuint bytes)
+	{
+		nuint observed = atomicCompareExchange(&this.currentBytes, (nuint)0, (nuint)0);
+		while (observed >= bytes)
+		{
+			nuint actual = atomicCompareExchange(&this.currentBytes, observed, observed - bytes);
+			if (actual == observed)
+				return;
+			observed = actual;
+		}
+	}
+
+	internal ServiceMemory memory()
+	{
+		return { this.effectivePolicy.memoryBudget, atomicCompareExchange(&this.currentBytes, (nuint)0, (nuint)0),
+			atomicCompareExchange(&this.peakBytes, (nuint)0, (nuint)0) };
+	}
+}
+
+/// Owns a compiler service with an explicit resource policy.
+export escaped class CompilerService
+{
+	internal escaped CompilerServiceCore* core;
+
+	CompilerService(escaped CompilerServiceCore* core, within this.allocator)
+	{
+		this.core = core;
 	}
 
 	/// Creates a service under the supplied allocator and copies its optional identity.
@@ -58,9 +154,9 @@ export escaped class CompilerService
 	export static escaped CompilerService* begin(ServiceOptions options, out OperationStatus status, within allocator)
 	{
 		ServiceProfileLimits limits = selectServiceProfileLimits(options.profile, options.memoryBudget);
+		nuint baseCharge = sizeof(CompilerServiceCore) + sizeof(CompilerService);
 		status = RESOURCE_LIMIT;
-		if (limits.memoryBudget < sizeof(CompilerService)
-			|| options.suppliedIdentity.length > limits.memoryBudget - sizeof(CompilerService))
+		if (limits.memoryBudget < baseCharge || options.suppliedIdentity.length > limits.memoryBudget - baseCharge)
 			return null;
 		status = FAILED;
 		char[] identity = default;
@@ -80,11 +176,17 @@ export escaped class CompilerService
 			delete identity;
 			return null;
 		}
-		CompilerService* service = new CompilerService(policy, (escaped)identity, catalog);
-		if (service == null)
+		CompilerServiceCore* core = new CompilerServiceCore(policy, (escaped)identity, catalog, baseCharge + identity.length);
+		if (core == null)
 		{
 			delete catalog;
 			delete identity;
+			return null;
+		}
+		CompilerService* service = new CompilerService(core);
+		if (service == null)
+		{
+			core.release();
 			return null;
 		}
 		status = OK;
@@ -94,31 +196,27 @@ export escaped class CompilerService
 	/// Releases service storage using the allocator selected by [begin].
 	export ~CompilerService()
 	{
-		delete this.catalog;
-		within (this.allocator) delete this.suppliedIdentity;
+		this.core.releaseBytes(sizeof(CompilerService));
+		this.core.release();
 	}
 
 	/// Returns the effective limits of this service.
-	export ServicePolicy policy(const this) => this.effectivePolicy;
+	export ServicePolicy policy(const this) => this.core.effectivePolicy;
 
 	/// Returns service storage charges. Independently owned images have their own allocation context.
-	export ServiceMemory memory(const this)
-	{
-		nuint bytes = sizeof(CompilerService) + this.suppliedIdentity.length;
-		return { this.effectivePolicy.memoryBudget, bytes, bytes };
-	}
+	export ServiceMemory memory(const this) => this.core.memory();
 
 	/// Creates an independently owned set of project build options.
 	export escaped BuildOptions* newBuildOptions(const this, within allocator) => new BuildOptions();
 
 	/// Returns the number of available target descriptions.
-	export uint targetCount(const this) => this.catalog.targetCount();
+	export uint targetCount(const this) => this.core.catalog.targetCount();
 
 	/// Reads a target and copies its name. A short buffer receives the full required length.
 	export OperationStatus readTarget(const this, uint index, out TargetInfo target, char[] name, out uint required)
 	{
 		Wstn::CatalogTarget row;
-		bool copied = this.catalog.readTarget(index, out row, name.elements, name.length, out required);
+		bool copied = this.core.catalog.readTarget(index, out row, name.elements, name.length, out required);
 		target = { row.identifier, row.binding, row.interpretation, row.aot };
 		if (copied)
 			return OK;
