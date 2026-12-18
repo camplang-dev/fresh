@@ -268,11 +268,35 @@ static int check_delivery(WstnWirModuleImage *image, const char *host, WstnAlloc
     return 1;
 }
 
+static int check_emitter_types(WstnWaystoneWirEmitter *emitter, WstnWirTypeId integer)
+{
+    WstnWirTypeRequest primitive = {.kind = WstnWirTypeKind_PRIMITIVE, .primitive = WstnWirPrimitiveType_C_INT};
+    CHECK(WstnWaystoneWirEmitter_internType(emitter, &primitive) == integer);
+    WstnWirTypeRequest pointer = {.kind = WstnWirTypeKind_POINTER, .relatedType = integer,
+        .addressSpace = WstnWirAddressSpace_DATA, .pointerFlavor = WstnWirPointerFlavor_DATA};
+    WstnWirTypeId pointer_id = WstnWaystoneWirEmitter_internType(emitter, &pointer);
+    CHECK(pointer_id != 0 && WstnWaystoneWirEmitter_internType(emitter, &pointer) == pointer_id);
+    WstnWirConstExprId length = WstnWaystoneWirEmitter_internLiteral(emitter, integer, 3);
+    WstnWirTypeRequest array = {.kind = WstnWirTypeKind_ARRAY, .relatedType = integer, .count = length};
+    WstnWirTypeId array_id = WstnWaystoneWirEmitter_internType(emitter, &array);
+    CHECK(length != 0 && array_id != 0 && WstnWaystoneWirEmitter_internType(emitter, &array) == array_id);
+    WstnWirTypeId parameters[] = {integer};
+    WstnWirTypeRequest function = {.kind = WstnWirTypeKind_FUNCTION, .relatedType = integer, .parameters = parameters,
+        .parameterCount = 1, .addressSpace = WstnWirAddressSpace_DATA, .pointerFlavor = WstnWirPointerFlavor_DATA};
+    WstnWirTypeId function_id = WstnWaystoneWirEmitter_internType(emitter, &function);
+    CHECK(function_id != 0 && WstnWaystoneWirEmitter_internType(emitter, &function) == function_id);
+    WstnWirFactId fact = WstnWaystoneWirEmitter_internFact(emitter, "OS_WINDOWS", 10);
+    WstnWirPredicateId predicate = WstnWaystoneWirEmitter_internPredicate(emitter, WstnWirPredicateOpcode_FACT, fact, 0, 0);
+    CHECK(predicate != 0 && WstnWaystoneWirEmitter_internPredicate(emitter, WstnWirPredicateOpcode_FACT, fact, 0, 0) == predicate);
+    return 1;
+}
+
 static int check_emission(const char *host, WstnAllocator **allocator)
 {
     WstnWaystoneWirEmitter *emitter = WstnWaystoneWirEmitter_begin(1, allocator);
     CHECK(emitter != NULL);
     uint32_t integer = WstnWaystoneWirEmitter_addPrimitiveType(emitter, WstnWirPrimitiveType_C_INT);
+    CHECK(integer != 0 && check_emitter_types(emitter, integer));
     uint32_t name = WstnWaystoneWirEmitter_internString(emitter, "main", 4);
     uint32_t function = WstnWaystoneWirEmitter_declareFunction(emitter, name, integer, NULL, 0);
     CHECK(integer != 0 && name != 0 && function != 0);
