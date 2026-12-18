@@ -53,6 +53,67 @@ export struct AotDeliveryWriter
 	fn TargetAotStatus(void* context) poll;
 }
 
+/// Reports a generated tree's status, first WIR diagnostic and content digest.
+export struct AotTreeResult
+{
+	TargetAotStatus status;
+	WirDiagnosticCode diagnostic;
+	fixed char[64] digest;
+}
+
+/// Identifies one native linker input.
+export enum AotNativeLinkKind
+{
+	SHARED_LIBRARY,
+	RAW_LINK_INPUT,
+}
+
+/// Borrows a selected shared provider or a raw linker input.
+export struct AotNativeLinkInput
+{
+	AotNativeLinkKind kind;
+	AotDeliveryText name;
+	AotDeliveryText path;
+}
+
+/// Selects the directories, profile and object reuse of a native build from a C tree.
+export struct AotNativeTreeOptions
+{
+	AotDeliveryText treeDirectory;
+	AotDeliveryText workDirectory;
+	AotDeliveryText outputPath;
+	AotDeliveryText objectContext;
+	const AotNativeLinkInput[] inputs;
+	uint compileJobs;
+	bool optimize;
+	bool debugInfo;
+	bool reuseCompilation;
+	bool refreshObjectReceipts;
+	void* validationContext;
+	fn bool(void* context) validateLink;
+}
+
+/// Reports the native toolchain outcome and a bounded copy of its diagnostic.
+export struct AotNativeTreeResult
+{
+	TargetAotStatus status;
+	uint extensionCode;
+	uint wirCode;
+	fixed char[1024] detail;
+	uint detailLength;
+}
+
+struct AotTreeLinkValidation
+{
+	const AotNativeTreeOptions* options;
+}
+
+struct AotTreeDestination
+{
+	ToolchainTreeBuilder* builder;
+	Allocator* allocator;
+}
+
 struct AotDeliveryDestination
 {
 	const AotDeliveryWriter* writer;
@@ -189,6 +250,113 @@ export escaped class AotDeliveryRequest
 		diagnostic = result.diagnostics.firstErrorCode();
 		return result.status;
 	}
+
+	/// Writes and fingerprints the generated C tree in a new or empty staging directory.
+	/// @remarks The caller owns the staging directory and can discard it on failure.
+	export AotTreeResult writeTree(const this, AotDeliveryText directory, within Allocator* allocator)
+	{
+		AotTreeResult result = { INVALID_REQUEST };
+		if (directory.bytes == null || directory.length == 0)
+			return result;
+		ToolchainTreeBuilder* builder = createToolchainTreeBuilder({ directory.bytes, directory.length }) finally delete;
+		if (builder == null)
+		{
+			result.status = EXTENSION_FAILED;
+			return result;
+		}
+		AotTreeDestination destination = { builder, allocator };
+		AotDeliveryWriter writer = { &destination, writeAotTreeChunk };
+		result.status = this.stream(&writer, out result.diagnostic);
+		if (result.status == OK && finishToolchainTree(builder, result.digest[..]) != ToolchainTreeStatus.OK)
+			result.status = EXTENSION_FAILED;
+		return result;
+	}
+
+	/// Builds an executable or library from a generated tree, including native object reuse.
+	/// @remarks The target belongs to this request's catalog. Use an output path in staging when replacing a publication.
+	export AotNativeTreeResult buildNativeTree(const this, const WaystoneTargetContext* target,
+		const AotNativeTreeOptions* options, within Allocator* allocator)
+	{
+		AotNativeTreeResult result = { INVALID_REQUEST };
+		const WirAotPortableInput[] images = this.images.take();
+		if (this.catalog == null || target == null || options == null || images.length == 0
+			|| target.catalogGeneration() != this.catalog.borrowCatalog().generation())
+			return result;
+		TargetAotInput[] inputs = new TargetAotInput[options.inputs.length] finally delete;
+		TargetAotText[] searchPaths = copyAotDeliveryTexts(this.options.runtimeSearchDirectories) finally delete;
+		if ((options.inputs.length != 0 && inputs.elements == null)
+			|| (this.options.runtimeSearchDirectories.length != 0 && searchPaths.elements == null))
+		{
+			result.status = RESOURCE_LIMIT;
+			return result;
+		}
+		for (uint index = 0; index < options.inputs.length; index++)
+		{
+			AotNativeLinkInput input = options.inputs[index];
+			if (input.kind != AotNativeLinkKind.SHARED_LIBRARY && input.kind != AotNativeLinkKind.RAW_LINK_INPUT)
+				return result;
+			TargetAotInputKind kind = input.kind == AotNativeLinkKind.SHARED_LIBRARY
+				? TargetAotInputKind.SHARED_LIBRARY : TargetAotInputKind.RAW_LINK_INPUT;
+			// The caller keeps the input names alive throughout the synchronous build.
+			inputs[index] = (escaped TargetAotInput){
+				kind, { input.name.bytes, input.name.length }, { input.path.bytes, input.path.length } };
+		}
+		WirAotTreeBuildRequest build = {
+			.images = images,
+			.catalog = this.catalog.borrowCatalog(),
+			.target = target.borrowContext(),
+			.tree = { options.treeDirectory.bytes, options.treeDirectory.length },
+			.artifactKind = this.options.artifact,
+			.debugInfo = options.debugInfo,
+			.optimize = options.optimize,
+			.workDirectory = { options.workDirectory.bytes, options.workDirectory.length },
+			.outputPath = { options.outputPath.bytes, options.outputPath.length },
+			.inputs = inputs,
+			.privateStaticDependencies = this.options.artifact == TargetAotArtifactKind.SHARED_LIBRARY,
+			.reuseCompilation = options.reuseCompilation,
+			.compileJobs = options.compileJobs,
+			.runtimeSearchDirectories = searchPaths,
+			.objectContext = { options.objectContext.bytes, options.objectContext.length },
+			.refreshObjectReceipts = options.refreshObjectReceipts,
+		};
+		AotTreeLinkValidation validation = { options };
+		if (options.validateLink != default)
+		{
+			build.beforeLink = (TargetAotPoll)validateAotTreeLink;
+			build.linkContext = &validation;
+		}
+		WirAotNativePublication* built = buildWirAotNativeFromTree(&build, default) finally delete;
+		if (built == null)
+		{
+			result.status = RESOURCE_LIMIT;
+			return result;
+		}
+		TargetAotDiagnostic failure = built.failure();
+		result.status = built.outcome();
+		result.extensionCode = failure.extensionCode;
+		result.wirCode = failure.wirCode;
+		result.detailLength = failure.detail.length < result.detail.length ? failure.detail.length : (uint)result.detail.length;
+		for (uint index = 0; index < result.detailLength; index++)
+			result.detail[index] = failure.detail.bytes[index];
+		return result;
+	}
+
+}
+
+TargetAotStatus writeAotTreeChunk(void* context, const char* path, uint pathLength, const byte* bytes, uint length)
+{
+	AotTreeDestination* destination = (AotTreeDestination*)context;
+	ToolchainTreeStatus status = within (destination.allocator)
+		appendToolchainTreeFile(destination.builder, { path, pathLength }, bytes, length);
+	if (status == ToolchainTreeStatus.OK)
+		return OK;
+	return status == ToolchainTreeStatus.RESOURCE_LIMIT ? RESOURCE_LIMIT : EXTENSION_FAILED;
+}
+
+_wstncall TargetAotStatus validateAotTreeLink(void* context)
+{
+	const AotNativeTreeOptions* request = ((AotTreeLinkValidation*)context).options;
+	return request.validateLink(request.validationContext) ? OK : INVALID_REQUEST;
 }
 
 escaped TargetAotText[] copyAotDeliveryTexts(const AotDeliveryText[] source, within allocator)
