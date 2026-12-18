@@ -288,6 +288,30 @@ static int check_emitter_types(WstnWaystoneWirEmitter *emitter, WstnWirTypeId in
     WstnWirFactId fact = WstnWaystoneWirEmitter_internFact(emitter, "OS_WINDOWS", 10);
     WstnWirPredicateId predicate = WstnWaystoneWirEmitter_internPredicate(emitter, WstnWirPredicateOpcode_FACT, fact, 0, 0);
     CHECK(predicate != 0 && WstnWaystoneWirEmitter_internPredicate(emitter, WstnWirPredicateOpcode_FACT, fact, 0, 0) == predicate);
+    WstnWirStringId record_name = WstnWaystoneWirEmitter_internString(emitter, "Record", 6);
+    WstnWirTypeRequest record_type = {.kind = WstnWirTypeKind_STRUCT, .name = record_name,
+        .layout = WstnWirCRecordLayout_COMPLETE};
+    WstnWirTypeId record = WstnWaystoneWirEmitter_internType(emitter, &record_type);
+    WstnWirTypeRequest linked_type = pointer;
+    linked_type.relatedType = record;
+    WstnWirTypeId linked = WstnWaystoneWirEmitter_internType(emitter, &linked_type);
+    WstnWirFieldDeclaration fields[] = {
+        {WstnWaystoneWirEmitter_internString(emitter, "value", 5), integer},
+        {WstnWaystoneWirEmitter_internString(emitter, "next", 4), linked},
+    };
+    CHECK(record != 0 && linked != 0 && WstnWaystoneWirEmitter_declareTypeFields(emitter, integer, fields, 2) == 0);
+    CHECK(WstnWaystoneWirEmitter_declareTypeFields(emitter, record, fields, 2) == 1);
+    const WstnWirNamedValueInput values[] = {{WstnWaystoneWirEmitter_internString(emitter, "Seven", 5), 7}};
+    WstnWirTypeRequest named = {.kind = WstnWirTypeKind_NAMED, .relatedType = integer,
+        .name = WstnWaystoneWirEmitter_internString(emitter, "Choice", 6), .namedValues = values, .namedValueCount = 1};
+    CHECK(WstnWaystoneWirEmitter_internType(emitter, &named) != 0);
+    WstnWirTypeRequest fallback = {.kind = WstnWirTypeKind_BOUND_ARM, .primitive = WstnWirPrimitiveType_I32};
+    WstnWirTypeId fallback_id = WstnWaystoneWirEmitter_internType(emitter, &fallback);
+    WstnWirTypeRequest guarded = {.kind = WstnWirTypeKind_BOUND_ARM, .primitive = WstnWirPrimitiveType_I64,
+        .relatedType = fallback_id, .availability = predicate};
+    WstnWirTypeId guarded_id = WstnWaystoneWirEmitter_internType(emitter, &guarded);
+    WstnWirTypeRequest bound = {.kind = WstnWirTypeKind_BOUND_INT, .relatedType = guarded_id};
+    CHECK(fallback_id != 0 && guarded_id != 0 && WstnWaystoneWirEmitter_internType(emitter, &bound) != 0);
     return 1;
 }
 
