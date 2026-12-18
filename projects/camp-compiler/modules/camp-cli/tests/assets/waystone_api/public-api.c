@@ -268,6 +268,29 @@ static int check_delivery(WstnWirModuleImage *image, const char *host, WstnAlloc
     return 1;
 }
 
+static int check_emitter_constants(WstnWaystoneWirEmitter *emitter, WstnWirTypeId integer,
+    WstnWirTypeId record, WstnWirFieldId field, WstnWirPredicateId predicate)
+{
+    WstnWirConstantRequest request = {.kind = WstnWirConstExprKind_SIZEOF, .type = UINT32_MAX};
+    CHECK(WstnWaystoneWirEmitter_declareConstant(emitter, NULL) == 0);
+    CHECK(WstnWaystoneWirEmitter_declareConstant(emitter, &request) == 0);
+    request.type = record;
+    WstnWirConstExprId size = WstnWaystoneWirEmitter_declareConstant(emitter, &request);
+    CHECK(size != 0 && WstnWaystoneWirEmitter_declareConstant(emitter, &request) == size);
+    request = (WstnWirConstantRequest){.kind = WstnWirConstExprKind_OFFSETOF, .field = field};
+    WstnWirConstExprId offset = WstnWaystoneWirEmitter_declareConstant(emitter, &request);
+    request = (WstnWirConstantRequest){.kind = WstnWirConstExprKind_ADD, .left = size, .right = offset};
+    WstnWirConstExprId sum = WstnWaystoneWirEmitter_declareConstant(emitter, &request);
+    request = (WstnWirConstantRequest){.kind = WstnWirConstExprKind_PREDICATE, .type = integer, .predicate = predicate};
+    WstnWirConstExprId condition = WstnWaystoneWirEmitter_declareConstant(emitter, &request);
+    request = (WstnWirConstantRequest){.kind = WstnWirConstExprKind_SELECT, .type = integer,
+        .left = size, .right = sum, .condition = condition};
+    WstnWirConstExprId count = WstnWaystoneWirEmitter_declareConstant(emitter, &request);
+    WstnWirTypeRequest array = {.kind = WstnWirTypeKind_ARRAY, .relatedType = integer, .count = count};
+    CHECK(offset != 0 && sum != 0 && condition != 0 && count != 0 && WstnWaystoneWirEmitter_internType(emitter, &array) != 0);
+    return 1;
+}
+
 static int check_emitter_types(WstnWaystoneWirEmitter *emitter, WstnWirTypeId integer)
 {
     WstnWirTypeRequest primitive = {.kind = WstnWirTypeKind_PRIMITIVE, .primitive = WstnWirPrimitiveType_C_INT};
@@ -300,7 +323,8 @@ static int check_emitter_types(WstnWaystoneWirEmitter *emitter, WstnWirTypeId in
         {WstnWaystoneWirEmitter_internString(emitter, "next", 4), linked},
     };
     CHECK(record != 0 && linked != 0 && WstnWaystoneWirEmitter_declareTypeFields(emitter, integer, fields, 2) == 0);
-    CHECK(WstnWaystoneWirEmitter_declareTypeFields(emitter, record, fields, 2) == 1);
+    WstnWirFieldId first_field = WstnWaystoneWirEmitter_declareTypeFields(emitter, record, fields, 2);
+    CHECK(first_field == 1 && check_emitter_constants(emitter, integer, record, first_field + 1, predicate));
     const WstnWirNamedValueInput values[] = {{WstnWaystoneWirEmitter_internString(emitter, "Seven", 5), 7}};
     WstnWirTypeRequest named = {.kind = WstnWirTypeKind_NAMED, .relatedType = integer,
         .name = WstnWaystoneWirEmitter_internString(emitter, "Choice", 6), .namedValues = values, .namedValueCount = 1};
