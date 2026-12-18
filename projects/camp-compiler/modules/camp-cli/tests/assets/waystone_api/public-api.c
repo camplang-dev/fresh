@@ -387,8 +387,14 @@ static int check_emitter_declarations(WstnAllocator **allocator)
     WstnWirFunctionId declaration = WstnWaystoneWirEmitter_declareFunctionWithSignature(emitter, &signature);
     WstnWirImportDeclaration reference = {.source = WstnWirImportSource_WIR_MODULE,
         .kind = WstnWirSymbolKind_SYMBOL_FUNCTION, .provider = provider, .entry = entry, .function = declaration};
-    CHECK(declaration != 0 && WstnWaystoneWirEmitter_declareImport(emitter, &reference) != 0);
+    WstnWirImportId imported = WstnWaystoneWirEmitter_declareImport(emitter, &reference);
+    CHECK(declaration != 0 && imported != 0);
     CHECK(WstnWaystoneWirEmitter_declareModule(emitter, "provider", 8, "iface-v1", 8) == 1);
+    WstnWirFactId windows = WstnWaystoneWirEmitter_internFact(emitter, "OS_WINDOWS", 10);
+    WstnWirPredicateId guarded = WstnWaystoneWirEmitter_internPredicate(emitter, WstnWirPredicateOpcode_FACT, windows, 0, 0);
+    WstnWirConditionRecord availability = {.entityKind = WstnWirConditionEntityKind_IMPORT, .entityId = imported, .predicate = guarded};
+    CHECK(guarded != 0 && !WstnWaystoneWirEmitter_declareConditions(emitter, NULL, 1));
+    CHECK(WstnWaystoneWirEmitter_declareConditions(emitter, &availability, 1));
     WstnWirStringId name = WstnWaystoneWirEmitter_internString(emitter, "counter", 7);
     WstnWirConstExprId three = WstnWaystoneWirEmitter_internLiteral(emitter, integer, 3);
     WstnWirGlobalId global = WstnWaystoneWirEmitter_declareGlobal(emitter, name, integer, three, 1);
