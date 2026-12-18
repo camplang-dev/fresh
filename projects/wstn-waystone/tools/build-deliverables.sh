@@ -42,7 +42,7 @@ case "$target" in
 esac
 tools=(waystone waystone-c99 waystone-aot)
 publication=("$library_file" waystone.h waystone.shared.wir waystone.shared.manifest)
-if [[ -f "bin/$shared_dir/waystone.lib" ]]; then
+if [[ -n "$exe_suffix" ]]; then
 	publication+=(waystone.lib)
 fi
 for program in "${tools[@]}"; do
