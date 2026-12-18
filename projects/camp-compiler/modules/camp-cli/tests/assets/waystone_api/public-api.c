@@ -152,6 +152,45 @@ static WstnTargetAotStatus poll_delivery(void *context)
     return ((struct DeliverySink *)context)->cancel ? WstnTargetAotStatus_CANCELLED : WstnTargetAotStatus_OK;
 }
 
+static int check_target_context(WstnWaystoneTargetCatalog *catalog, WstnAllocator **allocator)
+{
+    uint32_t selected = 0;
+    uint32_t count = WstnWaystoneTargetCatalog_targetCount(catalog);
+    for (uint32_t index = 0; index < count; ++index)
+    {
+        char name[64];
+        uint32_t name_length;
+        WstnCatalogTarget row;
+        if (WstnWaystoneTargetCatalog_readTarget(catalog, index, &row, name, sizeof name, &name_length)
+            && name_length == sizeof "windows-x16" - 1 && memcmp(name, "windows-x16", name_length) == 0)
+            selected = row.identifier;
+    }
+    CHECK(selected != 0);
+    uint32_t status;
+    WstnWaystoneTargetContext *context = WstnWaystoneTargetCatalog_resolve(catalog, selected, NULL, 0, &status, allocator);
+    CHECK(context != NULL && status == 0);
+    WstnResolvedTargetIdentity identity = WstnWaystoneTargetContext_identity(context);
+    WstnResolvedTargetDataLayout layout = WstnWaystoneTargetContext_dataLayout(context);
+    CHECK(identity.identifier == selected && identity.generation == WstnWaystoneTargetContext_catalogGeneration(context));
+    CHECK(layout.status == WstnTargetDataLayoutStatus_AVAILABLE && layout.pointerBytes == 2 && layout.intBytes == 2);
+    WstnTargetTypeSpecQuery type = {"_near", 5, 1, 0, 0};
+    WstnResolvedTypeSpecRule type_rule = WstnWaystoneTargetContext_queryTypeSpec(context, &type);
+    CHECK(type_rule.status == WstnTargetQueryStatus_APPLICABLE && type_rule.planKey == 1101 && type_rule.widthBytes == 2);
+    WstnTargetCallSpecQuery call = {"_cdecl", 6, 1};
+    WstnResolvedCallSpecRule call_rule = WstnWaystoneTargetContext_queryCallSpec(context, &call);
+    CHECK(call_rule.status == WstnTargetQueryStatus_APPLICABLE && call_rule.runtimePlanKey == 2101
+        && call_rule.callingConvention == WstnTargetCallingConvention_CDECL && call_rule.rightToLeft);
+    WstnTargetConversionQuery conversion = {
+        "_near", 5, "_far", 4, WstnTargetConversionOperandKind_POINTER, WstnTargetConversionOperandKind_POINTER,
+    };
+    WstnResolvedConversionRule conversion_rule = WstnWaystoneTargetContext_queryConversion(context, &conversion);
+    CHECK(conversion_rule.status == WstnTargetQueryStatus_APPLICABLE && conversion_rule.runtimePlanKey == 3101
+        && conversion_rule.classification == WstnTargetConversionKind_IMPLICIT && !conversion_rule.noOp);
+    CHECK(WstnWaystoneTargetContext_queryTypeSpec(context, NULL).status == WstnTargetQueryStatus_MALFORMED);
+    WstnWaystoneTargetContext_destroy(context);
+    return 1;
+}
+
 static int check_delivery(WstnWirModuleImage *image, const char *host, WstnAllocator **allocator)
 {
     uint32_t status;
@@ -177,6 +216,7 @@ static int check_delivery(WstnWirModuleImage *image, const char *host, WstnAlloc
         && variant[0].dimensionLength != 0 && variant[0].nameLength != 0);
     CHECK(WstnWaystoneTargetCatalog_readVariants(catalog, variant_count - 1, variant, 2) == 1);
     CHECK(WstnWaystoneTargetCatalog_readVariants(catalog, variant_count, variant, 2) == 0);
+    CHECK(check_target_context(catalog, allocator));
     WstnWaystoneTargetCatalog_destroy(first);
     char name[64];
     uint32_t name_length;
