@@ -114,6 +114,12 @@ internal struct DebugGeneration
 	escaped DebugDocument[] documents;
 }
 
+internal struct DebugSourceBreakpoint
+{
+	uint identifier;
+	DocumentId document;
+}
+
 internal escaped class DebugProgramCore
 {
 	escaped Compilation* compilation;
@@ -206,7 +212,9 @@ export escaped class DebugSession
 	escaped Wstn::RuntimeExecution* execution;
 	uint entryModule;
 	uint currentGeneration;
+	nuint busy;
 	Table<DebugGeneration> generations;
+	Table<DebugSourceBreakpoint> breakpoints;
 
 	internal DebugSession(escaped DebugProgramCore* core, escaped Wstn::RuntimeProgram* program,
 		escaped Wstn::RuntimeExecution* execution, uint entryModule, within this.allocator)
@@ -228,6 +236,7 @@ export escaped class DebugSession
 			for (uint index = 0; index < this.generations.count; index++)
 				releaseProjectDebugDocuments(this.generations.at(index).documents);
 			this.generations.release();
+			this.breakpoints.release();
 		}
 		this.core.release();
 	}
@@ -241,23 +250,31 @@ export escaped class DebugSession
 			result.status = INVALID_ARGUMENT;
 			return result;
 		}
-		const DebugDocument[] documents = this.sourceDocuments(this.currentGeneration);
-		for (uint index = 0; index < documents.length; index++)
-			if (documents[index].document == document)
-			{
-				Wstn::RuntimeBreakpoint placed = this.execution.addSourceBreakpoint(index + 1, line);
-				result.identifier = placed.identifier;
-				result.status = placed.status == Wstn::WirRuntimeBreakpointStatus.BOUND ? OK : NOT_FOUND;
-				result.line = placed.line == 0 ? line : placed.line;
-				break;
-			}
+		if (!this.tryEnter())
+			return { .status = BUSY, .document = document, .line = line };
+		finally this.leave();
+		uint source = this.findSourceFile(document);
+		if (source == 0)
+			return result;
+		if (!within (this.allocator) this.breakpoints.reserve(1))
+			return { .status = RESOURCE_LIMIT, .document = document, .line = line };
+		Wstn::RuntimeBreakpoint placed = this.execution.addSourceBreakpoint(source, line);
+		result.identifier = placed.identifier;
+		result.status = placed.status == Wstn::WirRuntimeBreakpointStatus.BOUND ? OK
+			: placed.status == Wstn::WirRuntimeBreakpointStatus.LIMIT_REACHED ? RESOURCE_LIMIT : NOT_FOUND;
+		result.line = placed.line == 0 ? line : placed.line;
+		if (placed.identifier != 0)
+			this.breakpoints.items[this.breakpoints.count++] = { placed.identifier, document };
 		return result;
 	}
 
 	/// Copies the logical path of a source document retained by this session.
-	export OperationStatus copyDocumentPath(const this, DocumentId document, char[] destination, out nuint required)
+	export OperationStatus copyDocumentPath(this, DocumentId document, char[] destination, out nuint required)
 	{
 		required = 0;
+		if (!this.tryEnter())
+			return BUSY;
+		finally this.leave();
 		if ((uint)document == 0)
 			return NOT_FOUND;
 		foreach (DebugDocument item in this.sourceDocuments(this.currentGeneration))
@@ -275,7 +292,21 @@ export escaped class DebugSession
 	}
 
 	/// Removes a previously added breakpoint.
-	export bool removeBreakpoint(this, uint identifier) => this.execution.removeBreakpoint(identifier);
+	export bool removeBreakpoint(this, uint identifier)
+	{
+		if (!this.tryEnter())
+			return false;
+		finally this.leave();
+		if (!this.execution.removeBreakpoint(identifier))
+			return false;
+		for (uint index = 0; index < this.breakpoints.count; index++)
+			if (this.breakpoints.items[index].identifier == identifier)
+			{
+				this.breakpoints.items[index] = this.breakpoints.items[--this.breakpoints.count];
+				break;
+			}
+		return true;
+	}
 
 	/// Requests a cooperative pause at the next safe point.
 	export bool requestPause(this) => this.execution.requestPause();
@@ -283,6 +314,9 @@ export escaped class DebugSession
 	/// Runs the requested segment and streams log output to the provided writer.
 	export DebugStop advance(this, DebugAdvance action, CharWriter writer, within allocator)
 	{
+		if (!this.tryEnter())
+			return { .status = BUSY };
+		finally this.leave();
 		DebugLogOutput output = { writer, IoError.OK };
 		Wstn::RuntimeCallbacks callbacks = { &output, default, (fn bool(void*, const char*, nuint))writeDebugLog };
 		const Wstn::RuntimeCallbacks* callback = writer == default ? null : &callbacks;
@@ -308,6 +342,7 @@ export escaped class DebugSession
 		OperationStatus status = stopped.status == Wstn::WirRuntimeDebugStatus.OK ? OK
 			: stopped.status == Wstn::WirRuntimeDebugStatus.ALLOCATION_FAILED ? RESOURCE_LIMIT : FAILED;
 		DocumentId document = this.sourceDocument(stopped.module, stopped.generation, stopped.sourceFile);
+		this.releaseUnusedGenerations();
 		return { status, projectDebugStopReason(stopped.stopReason), stopped.stopId, stopped.module, stopped.generation,
 			document, stopped.line, stopped.column, stopped.runtime.returnValue, output.error };
 	}
@@ -318,6 +353,9 @@ export escaped class DebugSession
 	{
 		count = 0;
 		total = 0;
+		if (!this.tryEnter())
+			return BUSY;
+		finally this.leave();
 		fixed Wstn::RuntimeFrame[16] page;
 		uint written;
 		do
@@ -341,6 +379,9 @@ export escaped class DebugSession
 	/// @remarks The caller may release the candidate as soon as this operation returns.
 	export DebugReplacement replaceCode(this, const DebugProgram* candidate, DebugReplacementIssue[] issues)
 	{
+		if (!this.tryEnter())
+			return { .status = BUSY };
+		finally this.leave();
 		DebugReplacement result = { .status = INVALID_CANDIDATE,
 			.previousGeneration = this.currentGeneration, .generation = this.currentGeneration };
 		if (candidate == null || candidate.core.lineage != this.core.lineage
@@ -386,9 +427,47 @@ export escaped class DebugSession
 				result.generation = replaced.generation;
 				this.generations.items[this.generations.count++] = { replaced.generation, documents };
 				kept = true;
+				for (uint index = 0; index < this.breakpoints.count; index++)
+				{
+					DebugSourceBreakpoint breakpoint = this.breakpoints.items[index];
+					this.execution.rebindSourceBreakpoint(breakpoint.identifier, this.findSourceFile(breakpoint.document));
+				}
+				this.releaseUnusedGenerations();
 			}
 		}
 		return result;
+	}
+
+	// A log callback may request a pause while the segment owns the session.
+	bool tryEnter() => atomicCompareExchange(&this.busy, (nuint)0, (nuint)1) == 0;
+
+	void leave()
+	{
+		atomicCompareExchange(&this.busy, (nuint)1, (nuint)0);
+	}
+
+	uint findSourceFile(const this, DocumentId document)
+	{
+		const DebugDocument[] documents = this.sourceDocuments(this.currentGeneration);
+		for (uint index = 0; index < documents.length; index++)
+			if (documents[index].document == document)
+				return index + 1;
+		return 0;
+	}
+
+	void releaseUnusedGenerations()
+	{
+		uint kept = 0;
+		for (uint index = 0; index < this.generations.count; index++)
+		{
+			DebugGeneration generation = this.generations.items[index];
+			if (generation.identifier == this.currentGeneration
+				|| this.execution.refersToCodeGeneration(this.entryModule, generation.identifier))
+				this.generations.items[kept++] = generation;
+			else
+				within (this.allocator) releaseProjectDebugDocuments(generation.documents);
+		}
+		this.generations.count = kept;
 	}
 
 	scoped(this) const DebugDocument[] sourceDocuments(const this, uint generation)
