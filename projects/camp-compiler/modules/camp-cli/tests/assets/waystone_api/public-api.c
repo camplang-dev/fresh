@@ -468,9 +468,18 @@ static int check_emission(const char *host, WstnAllocator **allocator)
     uint32_t function = WstnWaystoneWirEmitter_declareFunction(emitter, name, integer, NULL, 0);
     CHECK(integer != 0 && name != 0 && function != 0);
     CHECK(WstnWaystoneWirEmitter_addFunctionExport(emitter, name, function) != 0);
+    uint32_t helper_name = WstnWaystoneWirEmitter_internString(emitter, "helper", 6);
+    WstnWirFunctionId helper = WstnWaystoneWirEmitter_declareFunction(emitter, helper_name, integer, NULL, 0);
     // LDI16 r0, 37 followed by RET r0.
-    uint32_t instructions[] = {0x04u | (37u << 16), 0x95u};
+    uint32_t helper_code[] = {0x04u | (37u << 16), 0x95u};
+    CHECK(helper != 0);
+    WstnWirCallRequest request = {.kind = WstnWirOpcode_CALL_D, .caller = function, .callee = helper,
+        .returnType = integer};
+    WstnWirInstruction call = WstnWaystoneWirEmitter_declareCall(emitter, &request);
+    CHECK((call & 255u) == WstnWirOpcode_CALL_D);
+    uint32_t instructions[] = {call, 0x95u};
     CHECK(WstnWaystoneWirEmitter_emitCode(emitter, function, &integer, 1, instructions, 2));
+    CHECK(WstnWaystoneWirEmitter_emitCode(emitter, helper, &integer, 1, helper_code, 2));
     WstnWirDiagnosticCode diagnostic;
     WstnWirModuleImage *image = WstnWaystoneWirEmitter_finish(emitter, &diagnostic, allocator);
     WstnWaystoneWirEmitter_destroy(emitter);
