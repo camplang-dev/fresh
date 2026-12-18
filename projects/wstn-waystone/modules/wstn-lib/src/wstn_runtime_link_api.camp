@@ -1,0 +1,225 @@
+namespace Wstn;
+
+export WirRuntimeLinkStatus;
+export WirRuntimeOwnershipStatus;
+
+/// The target, catalog and profile identity supplied by the host.
+export struct RuntimeBindingIdentity
+{
+	fixed byte[WIR_CONTENT_HASH_SIZE] target;
+	fixed byte[WIR_CONTENT_HASH_SIZE] catalog;
+	uint profile;
+}
+
+/// Borrowed data for one WIR module in a runtime link request.
+export struct RuntimeModuleInput
+{
+	const char[] name;
+	const byte[] bytes;
+	const char[] declaredName;
+	const char[] interfaceFingerprint;
+	RuntimeBindingIdentity binding;
+	const PublishedWirFactAssignment[] facts;
+	const uint[] providers;
+	uint requestedFunction;
+	bool restrictProviders;
+}
+
+/// Reports the input and diagnostic associated with a completed link request.
+export struct RuntimeLinkSummary
+{
+	WirRuntimeLinkStatus status;
+	uint inputIndex;
+	WirDiagnosticCode diagnostic;
+}
+
+/// Selects one text field of the most recent link failure.
+export enum RuntimeLinkFailureText: byte
+{
+	PROVIDER,
+	SYMBOL,
+	SIGNATURE_DIFFERENCE,
+	REQUIREMENT,
+}
+
+struct RuntimeLinkFacts
+{
+	escaped WirFactAssignment[] values;
+}
+
+/// Owns link descriptors. Keep their borrowed images and text alive until each link returns.
+export escaped class RuntimeLinkRequest
+{
+	escaped List<RuntimeModuleInput>* modules;
+	WirRuntimeLinkDetail lastFailure;
+
+	internal RuntimeLinkRequest(escaped List<RuntimeModuleInput>* modules, within this.allocator)
+	{
+		this.modules = modules;
+	}
+
+	export static RuntimeLinkRequest* begin(within allocator)
+	{
+		List<RuntimeModuleInput>* modules = new List<RuntimeModuleInput>();
+		if (modules == null)
+			return null;
+		RuntimeLinkRequest* request = new RuntimeLinkRequest(modules);
+		if (request == null)
+			delete modules;
+		return request;
+	}
+
+	export ~RuntimeLinkRequest()
+	{
+		delete this.modules;
+	}
+
+	/// Copies one module descriptor and retains its borrowed fields for later links.
+	export WirRuntimeLinkStatus addModule(this, const RuntimeModuleInput* input)
+	{
+		if (input == null)
+			return INVALID_REQUEST;
+		nuint count = this.modules.take().length;
+		if (count >= WIR_RUNTIME_LINK_MODULE_CAPACITY)
+			return CAPACITY_EXCEEDED;
+		this.modules.add((escaped)*input);
+		return this.modules.take().length == count + 1 ? OK : ALLOCATION_FAILED;
+	}
+
+	/// Links all supplied modules for the host and returns an independently owned program.
+	export RuntimeProgram* link(this, const RuntimeBindingIdentity* expected, bool verify,
+		out RuntimeLinkSummary summary, within allocator)
+	{
+		this.lastFailure = default;
+		summary = { INVALID_REQUEST };
+		const RuntimeModuleInput[] modules = this.modules.take();
+		if (modules.length == 0)
+			return null;
+
+		summary.status = WirRuntimeLinkStatus.ALLOCATION_FAILED;
+		RuntimeLinkFacts[] facts = stackalloc RuntimeLinkFacts[modules.length] {};
+		WirRuntimeModuleInput[] inputs = stackalloc WirRuntimeModuleInput[modules.length];
+		finally for (nuint index = 0; index < facts.length; index++) delete facts[index].values;
+		for (nuint index = 0; index < modules.length; index++)
+		{
+			const RuntimeModuleInput* input = &modules[index];
+			WirFactAssignment[] converted = copyPublishedWirFacts(input.facts);
+			if (input.facts.length != 0 && converted.elements == null)
+			{
+				summary.inputIndex = (uint)index;
+				return null;
+			}
+			facts[index].values = converted;
+			inputs[index] = {
+				.name = input.name, .bytes = input.bytes, .inputKind = BUFFERED,
+				.bindingIdentity = lowerRuntimeBinding(&input.binding), .requestedFunction = input.requestedFunction,
+				.facts = converted, .declaredName = input.declaredName,
+				.interfaceFingerprint = input.interfaceFingerprint, .providers = input.providers,
+				.restrictProviders = input.restrictProviders,
+			};
+		}
+		WirRuntimeInstanceCreateResult runtime = WirRuntimeInstance.begin();
+		if (!runtime.succeeded())
+			return null;
+		finally releaseWirRuntimeInstance(runtime.runtime);
+		WirRuntimeLinkRequest request = { .modules = inputs, .expectedBinding = lowerRuntimeBinding(expected),
+			.target = makeWirHostTarget(), .skipVerification = !verify };
+		WirRuntimeLinkResult linked = linkWirRuntimeModules(runtime.runtime, &request);
+		summary = { linked.status, linked.inputIndex, linked.diagnostic };
+		if (!linked.succeeded())
+		{
+			this.lastFailure = linked.detail;
+			return null;
+		}
+		RuntimeProgram* program = new RuntimeProgram(linked.program);
+		if (program == null)
+		{
+			releaseWirRuntimeProgram(linked.program);
+			summary.status = WirRuntimeLinkStatus.ALLOCATION_FAILED;
+		}
+		return program;
+	}
+
+	/// Copies diagnostic text from the most recent failure. A short buffer receives the required length.
+	export bool copyFailureText(const this, RuntimeLinkFailureText kind, char[] destination, out uint required)
+	{
+		required = 0;
+		if (!this.lastFailure.present)
+			return false;
+		const char[] text = default;
+		switch (kind)
+		{
+			case PROVIDER:
+				text = this.lastFailure.providerName[..this.lastFailure.providerNameLength];
+				break;
+			case SYMBOL:
+				text = this.lastFailure.linkName[..this.lastFailure.linkNameLength];
+				break;
+			case SIGNATURE_DIFFERENCE:
+				text = this.lastFailure.difference[..this.lastFailure.differenceLength];
+				break;
+			case REQUIREMENT:
+				text = this.lastFailure.requirement[..this.lastFailure.requirementLength];
+				break;
+			default: return false;
+		}
+		required = (uint)text.length;
+		if (text.length == 0 || destination.length < text.length)
+			return false;
+		text.copyTo<char>(destination);
+		return true;
+	}
+}
+
+/// Owns the linked modules and their initialized state.
+export escaped class RuntimeProgram
+{
+	escaped WirRuntimeProgram* program;
+
+	internal RuntimeProgram(escaped WirRuntimeProgram* program, within this.allocator)
+	{
+		this.program = program;
+	}
+
+	export ~RuntimeProgram()
+	{
+		delete this.program;
+	}
+
+	export uint moduleCount(const this) => this.program.initializationCount();
+
+	/// Resolves an input index to its initialization index.
+	export bool findModule(const this, uint input, out uint index)
+		=> this.program.findInitializationInput(input, out index);
+
+	export bool copyModuleName(const this, uint index, char[] destination, out uint required)
+		=> this.program.copyInitializationModuleName(index, destination, out required);
+
+	/// Opens one module's execution. Keep this program alive while using that execution.
+	export RuntimeExecution* createExecution(this, uint index, out WirRuntimeOwnershipStatus status, within allocator)
+	{
+		WirExecutionCreateResult created = this.program.createExecution(index);
+		status = created.status;
+		if (!created.succeeded())
+			return null;
+		RuntimeExecution* execution = new RuntimeExecution(created.execution);
+		if (execution == null)
+		{
+			releaseWirExecution(created.execution);
+			status = WirRuntimeOwnershipStatus.ALLOCATION_FAILED;
+		}
+		return execution;
+	}
+}
+
+WirRuntimeBindingIdentity lowerRuntimeBinding(const RuntimeBindingIdentity* identity)
+{
+	WirRuntimeBindingIdentity result = default;
+	if (identity != null)
+	{
+		identity.target[..].copyTo<byte>(result.targetIdentity[..]);
+		identity.catalog[..].copyTo<byte>(result.catalogIdentity[..]);
+		result.profileId = identity.profile;
+	}
+	return result;
+}
