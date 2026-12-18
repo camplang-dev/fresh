@@ -359,6 +359,15 @@ static int check_emitter_types(WstnWaystoneWirEmitter *emitter, WstnWirTypeId in
     };
     CHECK(record != 0 && linked != 0 && WstnWaystoneWirEmitter_declareTypeFields(emitter, integer, fields, 2) == 0);
     WstnWirFieldId first_field = WstnWaystoneWirEmitter_declareTypeFields(emitter, record, fields, 2);
+    WstnWirTypeShape type_shapes[2];
+    CHECK(WstnWaystoneWirEmitter_copyTypeShapes(emitter, 0, type_shapes, 2) == 0);
+    CHECK(WstnWaystoneWirEmitter_copyTypeShapes(emitter, record, type_shapes, 2) == 2);
+    CHECK(type_shapes[0].kind == WstnWirTypeKind_STRUCT && type_shapes[0].firstField == first_field);
+    CHECK(type_shapes[1].kind == WstnWirTypeKind_POINTER && type_shapes[1].relatedType == record);
+    WstnWirFieldShape field_shapes[2];
+    CHECK(WstnWaystoneWirEmitter_copyFieldShapes(emitter, first_field, field_shapes, 2) == 2);
+    CHECK(field_shapes[0].owner == record && field_shapes[0].value == integer);
+    CHECK(field_shapes[1].owner == record && field_shapes[1].value == linked);
     CHECK(first_field == 1 && check_emitter_constants(emitter, integer, record, first_field + 1, predicate));
     CHECK(check_emitter_initializers(emitter, integer, record, first_field, pointer_id));
     const WstnWirNamedValueInput values[] = {{WstnWaystoneWirEmitter_internString(emitter, "Seven", 5), 7}};
