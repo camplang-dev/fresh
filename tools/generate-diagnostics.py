@@ -7,6 +7,7 @@ Reads projects/camp-compiler/diagnostics/diagnostics.def, the one table every co
 is declared in (its header describes the format), and writes
   - modules/camp-diagnostics/src/camp_diagnostic_catalog.camp
   - modules/camp-diagnostics/src/camp_diagnostic_frontend_maps.camp
+  - modules/camp-frontend/src/camp_frontend_diagnostic_table.camp
   - modules/camp-service/src/camp_service_diagnostic_table.camp
   - modules/camp-semantics/src/camp_body_diagnostic_codes.camp
   - modules/camp-semantics/src/camp_signature_diagnostic_codes.camp
@@ -32,7 +33,10 @@ SOURCES = {'subject': 'SUBJECT', 'other': 'OTHER_SUBJECT', 'detail': 'DETAIL'}
 SERVICE_FILE = 'camp-service/src/camp_service_diagnostic_table.camp'
 CATALOG_FILE = 'camp-diagnostics/src/camp_diagnostic_catalog.camp'
 FRONTEND_MAPS_FILE = 'camp-diagnostics/src/camp_diagnostic_frontend_maps.camp'
-FRONTEND_DIAGNOSTICS = ('lexer', 'parser', 'configuration', 'request')
+INPUT_DIAGNOSTICS = ('lexer', 'parser', 'configuration', 'request')
+FRONTEND_TABLE = 'camp-frontend/src/camp_frontend_diagnostic_table.camp'
+FRONTEND_DIAGNOSTICS = ('body', 'signature', 'symbol', 'type', 'constant', 'spec', 'iterator')
+SERVICE_DIAGNOSTICS = ('execution', 'session', 'emission', 'lowering')
 
 # One stage enumeration generated from the table. `visibility` is how the enum is declared.
 STAGES = {
@@ -344,12 +348,11 @@ def catalog_file(shared, diagnostics):
     return ''.join(out)
 
 
-def diagnostic_maps_file(diagnostics, members, frontend):
+def diagnostic_maps_file(diagnostics, members, included, visibility):
     out = ['namespace Camp;\n\n', GENERATED]
-    visibility = 'public' if frontend else 'internal'
     for entry in MAPS:
         key, stage, enum, function, default, summary = entry[:6]
-        if (key in FRONTEND_DIAGNOSTICS) != frontend:
+        if key not in included:
             continue
         out.append('\n')
         out.append(doc(summary))
@@ -363,7 +366,7 @@ def diagnostic_maps_file(diagnostics, members, frontend):
             # A failure that falls to the catch-all names the stage code behind it.
             out.append('\n')
             out.append(doc('Names the member of `%s` that `%s` maps to the catch-all diagnostic.' % (enum, function)))
-            out.append('internal const char[] %sName(%s code)\n{\n\tswitch (code)\n\t{\n' % (function[:-len('Code')] if function.endswith('Code') else function, enum))
+            out.append('%s const char[] %sName(%s code)\n{\n\tswitch (code)\n\t{\n' % (visibility, function[:-len('Code')] if function.endswith('Code') else function, enum))
             for name, lines, ordinal in sorted(members[stage], key=lambda e: e[2]):
                 out.append('\t\tcase %s: return %s;\n' % (name, quote(name)))
             out.append('\t\tdefault: return "";\n\t}\n}\n')
@@ -380,8 +383,8 @@ def diagnostic_maps_file(diagnostics, members, frontend):
         if key in SHAPED:
             out.append('\n')
             out.append(doc('Describes how a failure of `%s` reports its related location and arguments.' % enum))
-            out.append('internal CompilerDiagnosticShape %s(%s code)\n{\n\tswitch (code)\n\t{\n'
-                       % (function.replace('DiagnosticCode', 'DiagnosticShape'), enum))
+            out.append('%s CompilerDiagnosticShape %s(%s code)\n{\n\tswitch (code)\n\t{\n'
+                       % (visibility, function.replace('DiagnosticCode', 'DiagnosticShape'), enum))
             for d in diagnostics:
                 for kind, member, shape, _ in d['maps']:
                     if kind == key and shape:
@@ -403,8 +406,9 @@ def main():
     check(shared, members, diagnostics)
     files = {
         CATALOG_FILE: catalog_file(shared, diagnostics),
-        FRONTEND_MAPS_FILE: diagnostic_maps_file(diagnostics, members, frontend=True),
-        SERVICE_FILE: diagnostic_maps_file(diagnostics, members, frontend=False),
+        FRONTEND_MAPS_FILE: diagnostic_maps_file(diagnostics, members, INPUT_DIAGNOSTICS, 'public'),
+        FRONTEND_TABLE: diagnostic_maps_file(diagnostics, members, FRONTEND_DIAGNOSTICS, 'public'),
+        SERVICE_FILE: diagnostic_maps_file(diagnostics, members, SERVICE_DIAGNOSTICS, 'internal'),
     }
     for stage, (path, _, _, _) in STAGES.items():
         files[path] = stage_file(stage, members)

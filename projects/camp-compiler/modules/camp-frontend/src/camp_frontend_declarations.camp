@@ -1,0 +1,855 @@
+namespace Camp;
+
+// How one compile phase ended: it lets the next phase run, or names the failure exit the driver takes.
+public enum CompilationPhaseOutcome
+{
+	CONTINUE,
+	CANCELLED,
+	INVALID_SOURCE,
+	SEMANTIC_FAILED,
+	RESOURCE_FAILED,
+	FAILED,
+}
+
+/// Binds the declared types and constants and reports their diagnostics.
+public CompilationPhaseOutcome bindCompilationDeclarations(
+	SemanticTypeSystem* types,
+	SymbolIndexInput[] inputs,
+	const CompilationCompiledModule[] references,
+	CompilerDiagnosticStore* diagnostics,
+	SymbolIndex* symbols,
+	CancellationToken* cancellation,
+	out escaped SemanticConstantSet* constants,
+	out bool declarationsFailed,
+	within Allocator* allocator)
+{
+	constants = null;
+	declarationsFailed = false;
+	SemanticTypeBindResult typeResult = bindSemanticTypes(types,
+		inputs, symbols);
+	// Types, constants and signatures are independent declaration phases, so a
+	// failure in one does not hide failures in the next; bodies and lowering do
+	// not run on a declaration set that failed.
+	if (!typeResult.succeeded())
+	{
+		declarationsFailed = true;
+		// Every declaration that failed to bind reports its own diagnostic.
+		for (uint failureIndex = 0;
+			failureIndex < types.getBindDiagnosticCount(); failureIndex++)
+			appendTypeFailureDiagnostic(diagnostics, types.getBindDiagnostic(failureIndex),
+				inputs, types, symbols, references);
+		if (types.getBindDiagnosticCount() == 0)
+			appendTypeFailureDiagnostic(diagnostics, typeResult.diagnostic,
+				inputs, types, symbols, references);
+	}
+	constants = (escaped)SemanticConstantSet.begin();
+	if (constants == null)
+		return CompilationPhaseOutcome.RESOURCE_FAILED;
+	SemanticConstantBindResult constantResult = bindSemanticConstants(
+		constants, types,
+		inputs, symbols);
+	if (!constantResult.succeeded())
+	{
+		declarationsFailed = true;
+		// Every constant that failed to evaluate reports its own diagnostic.
+		for (uint failureIndex = 0;
+			failureIndex < constants.getDiagnosticCount(); failureIndex++)
+			appendConstantFailureDiagnostic(diagnostics,
+				constants.getDiagnostic(failureIndex), symbols);
+		if (constants.getDiagnosticCount() == 0)
+			appendConstantFailureDiagnostic(diagnostics, constantResult.diagnostic, symbols);
+	}
+	// A fixed array whose length names a constant could not be bound with the types, so it is rebound now.
+	if (constantResult.succeeded())
+	{
+		uint typeFailuresBefore = types.getBindDiagnosticCount();
+		uint constantFailuresBefore = constants.getDiagnosticCount();
+		SemanticTypeBindResult extentResult = bindSemanticFixedExtents(types,
+			constants, inputs, symbols);
+		if (!extentResult.succeeded())
+		{
+			declarationsFailed = true;
+			for (uint failureIndex = constantFailuresBefore;
+				failureIndex < constants.getDiagnosticCount(); failureIndex++)
+				appendConstantFailureDiagnostic(diagnostics,
+					constants.getDiagnostic(failureIndex), symbols);
+			for (uint failureIndex = typeFailuresBefore;
+				failureIndex < types.getBindDiagnosticCount(); failureIndex++)
+				appendTypeFailureDiagnostic(diagnostics, types.getBindDiagnostic(failureIndex),
+				inputs, types, symbols, references);
+		}
+	}
+	if (cancellation != null && cancellation.getCancelled())
+		return CompilationPhaseOutcome.CANCELLED;
+	return CompilationPhaseOutcome.CONTINUE;
+}
+
+/// Builds the text argument that names the namespace declaring [subject].
+/// @remarks The namespace path is truncated to the argument's capacity.
+public CompilerDiagnosticArgument compilationNamespaceArgument(
+	SymbolIndex* symbols,
+	SymbolId subject,
+	bool includeSubject = false)
+{
+	CompilerDiagnosticArgument result = default;
+	if (symbols == null || (uint)subject == 0 || (uint)subject > symbols.getSymbolCount())
+		return result;
+	fixed SymbolId[16] chain = default;
+	uint depth = 0;
+	if (includeSubject)
+		chain[depth++] = subject;
+	for (SymbolId owner = symbols.getSymbol((uint)subject - 1).owner;
+		(uint)owner != 0 && depth < 16; owner = symbols.getSymbol((uint)owner - 1).owner)
+		chain[depth++] = owner;
+	if (depth == 0)
+		return result;
+	result.kind = CompilerDiagnosticArgumentKind.TEXT;
+	for (uint level = depth; level > 0; level--)
+	{
+		const char[] segment = symbols.getSymbol((uint)chain[level - 1] - 1).getName();
+		if (result.textLength != 0)
+		{
+			if (result.textLength + 2 > COMPILER_DIAGNOSTIC_TEXT_CAPACITY)
+				return result;
+			result.text[result.textLength++] = ':';
+			result.text[result.textLength++] = ':';
+		}
+		for (uint character = 0; character < segment.length; character++)
+		{
+			if (result.textLength >= COMPILER_DIAGNOSTIC_TEXT_CAPACITY)
+				return result;
+			result.text[result.textLength++] = segment[character];
+		}
+	}
+	return result;
+}
+
+/// Appends [text] to a text argument, truncated to the argument's capacity.
+public void compilationAppendArgumentText(CompilerDiagnosticArgument* argument, const char[] text)
+{
+	for (uint character = 0;
+		character < text.length && argument.textLength < COMPILER_DIAGNOSTIC_TEXT_CAPACITY;
+		character++)
+		argument.text[argument.textLength++] = text[character];
+}
+
+/// Builds the text argument that holds the simple name of [subject].
+public CompilerDiagnosticArgument compilationNameArgument(
+	SymbolIndex* symbols,
+	SymbolId subject)
+{
+	CompilerDiagnosticArgument result = default;
+	if (symbols == null || (uint)subject == 0 || (uint)subject > symbols.getSymbolCount())
+		return result;
+	const char[] name = symbols.getSymbol((uint)subject - 1).getName();
+	result.kind = CompilerDiagnosticArgumentKind.TEXT;
+	for (uint character = 0;
+		character < name.length && result.textLength < COMPILER_DIAGNOSTIC_TEXT_CAPACITY;
+		character++)
+		result.text[result.textLength++] = name[character];
+	return result;
+}
+
+/// Maps one inline-constant failure to its service diagnostic.
+public void appendConstantFailureDiagnostic(
+	CompilerDiagnosticStore* diagnostics,
+	SemanticBodyDiagnostic failure,
+	SymbolIndex* symbols = null)
+{
+	appendFrontendShapedDiagnostic(diagnostics, symbols, compilationConstantDiagnosticCode(failure.code),
+		compilationConstantDiagnosticShape(failure.code), failure.location, failure.related,
+		failure.subject, failure.otherSubject, (SymbolId)failure.detail,
+		compilationConstantDiagnosticName(failure.code));
+}
+
+/// Maps one iterator-type error, a SemanticIteratorTypeError, to its service diagnostic.
+public void appendIteratorTypeDiagnostic(
+	CompilerDiagnosticStore* diagnostics,
+	uint detail,
+	SourceLocation location)
+{
+	CompilerDiagnosticCode code = compilationIteratorDiagnosticCode((SemanticIteratorTypeError)detail);
+	if (code != NONE)
+		appendCompilerCatalogDiagnostic(diagnostics, code, location);
+}
+
+/// Maps one specifier failure, classified by a SemanticSpecError, to its service diagnostic.
+public void appendSpecFailureDiagnostic(
+	CompilerDiagnosticStore* diagnostics,
+	uint detail,
+	SourceLocation location)
+{
+	appendCompilerCatalogDiagnostic(diagnostics, compilationSpecDiagnosticCode((SemanticSpecError)detail), location);
+}
+
+/// Maps one type-binding failure to its service diagnostic.
+public void appendTypeFailureDiagnostic(
+	CompilerDiagnosticStore* diagnostics,
+	SemanticDiagnostic failure,
+	SymbolIndexInput[] inputs,
+	SemanticTypeSystem* types = null,
+	SymbolIndex* symbols = null,
+	const CompilationCompiledModule[] references = default)
+{
+	if (failure.code == SemanticDiagnosticCode.SPEC_ERROR)
+		appendSpecFailureDiagnostic(diagnostics, failure.detail, failure.location);
+	else if (failure.code == SemanticDiagnosticCode.INVALID_ITERATOR_TYPE)
+		appendIteratorTypeDiagnostic(diagnostics, failure.detail, failure.location);
+	else if (failure.code == SemanticDiagnosticCode.UNKNOWN_CONFIGURATION_FLAG)
+		appendUnknownConfigurationFlagDiagnostic(diagnostics, inputs, failure.location);
+	else if (failure.code == SemanticDiagnosticCode.CROSS_MODULE_CLASS_BASE && types != null && symbols != null)
+	{
+		SymbolId baseClass = types.getType(failure.relatedType).symbol;
+		SymbolDescriptor declaration = symbols.getSymbol((uint)baseClass - 1);
+		int reference = diagnostics.getDocumentInterface(declaration.document);
+		const char[] provider = reference >= 0 && (uint)reference < references.length ? references[(uint)reference].name : default;
+		appendCompilerCatalogDiagnostic(diagnostics, SEMANTIC_CROSS_MODULE_CLASS_BASE, failure.location,
+			default, compilationNameArgument(symbols, baseClass),
+			compilationTextArgument(provider));
+	}
+	else if (appendCallableLifetimeTypeDiagnostic(diagnostics, inputs, compilationTypeDiagnosticCode(failure.code),
+		failure.location, failure.detail)) { }
+	else if (failure.code == SemanticDiagnosticCode.UNRESOLVED_LIFETIME_ANCHOR
+		|| failure.code == SemanticDiagnosticCode.INVALID_LIFETIME_ANCHOR
+		|| failure.code == SemanticDiagnosticCode.CONSTOF_DUPLICATE
+		|| failure.code == SemanticDiagnosticCode.SCOPED_RESULT_CONSTNESS_AMBIGUOUS)
+		appendCompilerCatalogDiagnostic(diagnostics, compilationTypeDiagnosticCode(failure.code), failure.location,
+			default, compilationSourceTextArgument(inputs, failure.location));
+	else
+		appendCompilerCatalogDiagnostic(diagnostics, compilationTypeDiagnosticCode(failure.code), failure.location,
+			default, default, default, compilationTypeDiagnosticName(failure.code));
+}
+
+/// Copies a diagnostic argument from its source span.
+public CompilerDiagnosticArgument compilationSourceTextArgument(SymbolIndexInput[] inputs, SourceLocation location)
+{
+	for (nuint index = 0; index < inputs.length; index++)
+	{
+		if (inputs[index].document != location.document)
+			continue;
+		const char[] spelling = inputs[index].tree.viewSource(location.span);
+		if (spelling.length != 0)
+			return compilationTextArgument(spelling);
+		break;
+	}
+	return default;
+}
+
+/// Copies the unknown flag's spelling from the source token retained by binding.
+public void appendUnknownConfigurationFlagDiagnostic(
+	CompilerDiagnosticStore* diagnostics,
+	SymbolIndexInput[] inputs,
+	SourceLocation location)
+{
+	appendCompilerCatalogDiagnostic(diagnostics, SEMANTIC_UNKNOWN_CONFIGURATION_FLAG, location,
+		default, compilationSourceTextArgument(inputs, location));
+}
+
+/// Resolves source names only on the error path; successful type binding retains no extra strings.
+public bool appendCallableLifetimeTypeDiagnostic(CompilerDiagnosticStore* diagnostics,
+	SymbolIndexInput[] inputs, CompilerDiagnosticCode code, SourceLocation location, uint context)
+{
+	if (code != SEMANTIC_CALLABLE_THROWN_LIFETIME_ANCHOR
+		&& code != SEMANTIC_CALLABLE_ESCAPED_TYPE_LIFETIME && code != SEMANTIC_CALLABLE_LIFETIME_CYCLE) return false;
+	for (uint index = 0; index < inputs.length; index++)
+	{
+		if (inputs[index].document != location.document) continue;
+		SyntaxTree* tree = inputs[index].tree;
+		SyntaxNodeDescriptor node = default;
+		if (!tree.findNode((SyntaxId)context, out node)) return false;
+		if (code == SEMANTIC_CALLABLE_THROWN_LIFETIME_ANCHOR)
+			return appendCompilerCatalogDiagnostic(diagnostics, code, location, default,
+				compilerLifetimeParameterName(tree, node, 0),
+				compilationTextArgument(tree.viewSource(location.span)));
+		if (code == SEMANTIC_CALLABLE_ESCAPED_TYPE_LIFETIME)
+		{
+			SyntaxNodeDescriptor named = compilerLifetimeNamedType(tree, node, 0);
+			const char[] written = tree.viewSource(location.span);
+			uint length = 0;
+			while (length < written.length && written[length] != '(' && written[length] != ' ') length++;
+			return appendCompilerCatalogDiagnostic(diagnostics, code, location, default,
+				compilationTextArgument(tree.viewSource(named.span)), compilationTextArgument(written[..length]));
+		}
+		if (code == SEMANTIC_CALLABLE_LIFETIME_CYCLE)
+			return appendCompilerLifetimeCycle(diagnostics, tree, node, location);
+		return false;
+	}
+	return false;
+}
+
+public SyntaxNodeDescriptor compilerLifetimeDirectNode(SyntaxTree* tree, SyntaxNodeDescriptor parent, SyntaxNodeKind kind)
+{
+	for (uint index = 0; index < parent.childCount; index++)
+	{
+		SyntaxChildDescriptor child = default;
+		if (tree.getChild(parent.id, index, out child) && child.kind == SyntaxChildKind.NODE && child.node.kind == kind)
+			return child.node;
+	}
+	return default;
+}
+
+SyntaxNodeDescriptor compilerLifetimeNamedType(SyntaxTree* tree, SyntaxNodeDescriptor node, uint depth)
+{
+	if (node.kind == SyntaxNodeKind.QUALIFIED_NAME_TYPE || node.kind == SyntaxNodeKind.QUALIFIED_NAME) return node;
+	if (depth == 64 || node.kind == SyntaxNodeKind.TYPE_DECLARATOR) return default;
+	for (uint index = 0; index < node.childCount; index++)
+	{
+		SyntaxChildDescriptor child = default;
+		if (!tree.getChild(node.id, index, out child) || child.kind != SyntaxChildKind.NODE) continue;
+		SyntaxNodeDescriptor named = compilerLifetimeNamedType(tree, child.node, depth + 1);
+		if ((uint)named.id != 0) return named;
+	}
+	return default;
+}
+
+public TextSpan compilerLifetimeParameterNameSpan(SyntaxTree* tree, SyntaxNodeDescriptor parameter)
+{
+	for (uint index = 0; index < parameter.childCount; index++)
+	{
+		SyntaxChildDescriptor child = default;
+		if (!tree.getChild(parameter.id, index, out child) || child.kind != SyntaxChildKind.TOKEN
+			|| child.token.kind != SyntaxTokenKind.IDENTIFIER) continue;
+		const char[] word = tree.viewSource(child.token.span);
+		if (word.compareTo("thrown") == 0 || word.compareTo("out") == 0 || word.compareTo("in") == 0
+			|| word.compareTo("within") == 0 || word.compareTo("prep") == 0) continue;
+		return child.token.span;
+	}
+	return default;
+}
+
+public CompilerDiagnosticArgument compilerLifetimeParameterName(SyntaxTree* tree, SyntaxNodeDescriptor parameter, uint position)
+{
+	TextSpan name = compilerLifetimeParameterNameSpan(tree, parameter);
+	if (name.length != 0) return compilationTextArgument(tree.viewSource(name));
+	if (tree.nodeContainsWord(parameter.id, SyntaxWord.THROWN)) return compilationTextArgument("error");
+	fixed char[24] generated = $"arg{position}";
+	return compilationTextArgument(generated[..]);
+}
+
+SyntaxNodeDescriptor compilerLifetimeWrittenNode(SyntaxTree* tree, SyntaxNodeDescriptor node, uint depth)
+{
+	if (node.kind == SyntaxNodeKind.TYPE_DECLARATOR
+		&& (tree.nodeContainsWord(node.id, SyntaxWord.SCOPED) || tree.nodeContainsWord(node.id, SyntaxWord.UNSCOPED)))
+		return node;
+	if (depth == 64 || node.kind == SyntaxNodeKind.CALLABLE_TYPE) return default;
+	for (uint index = 0; index < node.childCount; index++)
+	{
+		SyntaxChildDescriptor child = default;
+		if (!tree.getChild(node.id, index, out child) || child.kind != SyntaxChildKind.NODE) continue;
+		SyntaxNodeDescriptor written = compilerLifetimeWrittenNode(tree, child.node, depth + 1);
+		if ((uint)written.id != 0) return written;
+	}
+	return default;
+}
+
+bool appendCompilerLifetimeCycle(CompilerDiagnosticStore* diagnostics, SyntaxTree* tree,
+	SyntaxNodeDescriptor callable, SourceLocation location)
+{
+	SyntaxNodeDescriptor list = compilerLifetimeDirectNode(tree, callable, SyntaxNodeKind.PARAMETER_LIST);
+	if ((uint)list.id == 0) list = compilerLifetimeDirectNode(tree, callable, SyntaxNodeKind.LAMBDA_PARAMETER_LIST);
+	if ((uint)list.id == 0) list = callable;
+	SyntaxNodeDescriptor[] parameters = stackalloc SyntaxNodeDescriptor[list.childCount] {};
+	uint count = 0;
+	for (uint index = 0; index < list.childCount; index++)
+	{
+		SyntaxChildDescriptor child = default;
+		if (!tree.getChild(list.id, index, out child) || child.kind != SyntaxChildKind.NODE) continue;
+		if (child.node.kind == SyntaxNodeKind.LAMBDA_PARAMETER)
+			child.node = compilerLifetimeDirectNode(tree, child.node, SyntaxNodeKind.VALUE_PARAMETER);
+		if (child.node.kind == SyntaxNodeKind.VALUE_PARAMETER || child.node.kind == SyntaxNodeKind.WITHIN_PARAMETER
+			|| child.node.kind == SyntaxNodeKind.SIZEOF_PARAMETER || child.node.kind == SyntaxNodeKind.TYPENAMEOF_PARAMETER
+			|| child.node.kind == SyntaxNodeKind.VTABLEOF_PARAMETER) parameters[count++] = child.node;
+	}
+	uint[] edges = stackalloc uint[count * 4] {};
+	bool contextual = tree.nodeContainsWord(callable.id, SyntaxWord.DELEGATE) || tree.nodeContainsWord(callable.id, SyntaxWord.ONCE);
+	for (uint index = 0; index < count; index++)
+	{
+		SyntaxNodeDescriptor written = compilerLifetimeWrittenNode(tree, parameters[index], 0);
+		const char[] text = tree.viewSource(written.span);
+		uint position = 0;
+		while (position < text.length && text[position] != '(') position++;
+		uint anchor = 0;
+		while (++position < text.length && text[position] != ')' && anchor < 4)
+		{
+			while (position < text.length && (text[position] == ' ' || text[position] == '\t')) position++;
+			uint start = position;
+			while (position < text.length && text[position] != ',' && text[position] != ')') position++;
+			uint end = position;
+			while (end > start && (text[end - 1] == ' ' || text[end - 1] == '\t')) end--;
+			for (uint other = 0; other < count; other++)
+			{
+				CompilerDiagnosticArgument name = compilerLifetimeParameterName(tree, parameters[other], other + (contextual ? 1 : 0));
+				TextSpan span = compilerLifetimeParameterNameSpan(tree, parameters[other]);
+				const char[] candidate = span.length == 0 ? name.text[..name.textLength] : tree.viewSource(span);
+				if (candidate.compareTo(text[start..end]) == 0) edges[index * 4 + anchor] = other + 1;
+			}
+			anchor++;
+			if (position == text.length || text[position] == ')') break;
+		}
+	}
+	uint[] visited = stackalloc uint[count] {};
+	uint[] path = stackalloc uint[count] {};
+	uint length = 0;
+	for (uint start = 0; start < count; start++)
+	{
+		if (!compilerLifetimeCyclePath(edges, start, start, visited, path, 0, out length)) continue;
+		CompilerDiagnosticArgument names = default;
+		names.kind = CompilerDiagnosticArgumentKind.TEXT;
+		for (uint index = 0; index < length; index++)
+		{
+			if (index != 0) compilerLifetimeAppend(&names, index + 1 == length ? " and " : ", ");
+			compilerLifetimeAppend(&names, "'");
+			CompilerDiagnosticArgument name = compilerLifetimeParameterName(tree, parameters[path[index]], path[index] + (contextual ? 1 : 0));
+			compilerLifetimeAppend(&names, name.text[..name.textLength]);
+			compilerLifetimeAppend(&names, "'");
+		}
+		CompilerDiagnosticCode code = length == 1 ? SEMANTIC_CIRCULAR_LIFETIME_ANCHOR
+			: length == 2 ? SEMANTIC_CALLABLE_LIFETIME_CYCLE : SEMANTIC_CALLABLE_LIFETIME_CYCLE_MANY;
+		return appendCompilerCatalogDiagnostic(diagnostics, code, location, default, length == 1 ? default : names);
+	}
+	return false;
+}
+
+bool compilerLifetimeCyclePath(uint[] edges, uint start, uint current, uint[] visited,
+	uint[] path, uint depth, out uint length)
+{
+	length = 0;
+	if (visited[current] == start + 1 || depth >= path.length) return false;
+	visited[current] = start + 1;
+	path[depth] = current;
+	for (uint edge = 0; edge < 4; edge++)
+	{
+		uint next = edges[current * 4 + edge];
+		if (next == start + 1)
+		{
+			length = depth + 1;
+			return true;
+		}
+		if (next != 0 && compilerLifetimeCyclePath(edges, start, next - 1, visited, path, depth + 1, out length)) return true;
+	}
+	return false;
+}
+
+public void compilerLifetimeAppend(CompilerDiagnosticArgument* argument, const char[] text)
+{
+	for (uint index = 0; index < text.length && argument.textLength < argument.text.length; index++)
+		argument.text[argument.textLength++] = text[index];
+}
+
+/// Reports `code` with the related location and the arguments `shape` names for a failure that
+/// carries the symbols `subject`, `otherSubject` and `detail`.
+public bool appendFrontendShapedDiagnostic(
+	CompilerDiagnosticStore* diagnostics,
+	SymbolIndex* symbols,
+	CompilerDiagnosticCode code,
+	CompilerDiagnosticShape shape,
+	SourceLocation location,
+	SourceLocation related,
+	SymbolId subject,
+	SymbolId otherSubject,
+	SymbolId detail,
+	const char[] origin = default)
+{
+	SourceLocation shown = default;
+	if (shape.related)
+		shown = related;
+	return appendCompilerCatalogDiagnostic(diagnostics, code, location, shown,
+		compilationShapeArgument(symbols, shape.firstForm, shape.firstSource, subject, otherSubject, detail),
+		compilationShapeArgument(symbols, shape.secondForm, shape.secondSource, subject, otherSubject, detail),
+		origin);
+}
+
+/// Writes the symbol a diagnostic argument describes, or an empty argument when it has none.
+CompilerDiagnosticArgument compilationShapeArgument(
+	SymbolIndex* symbols,
+	CompilerDiagnosticArgumentForm form,
+	CompilerDiagnosticArgumentSource source,
+	SymbolId subject,
+	SymbolId otherSubject,
+	SymbolId detail)
+{
+	SymbolId symbol = source == CompilerDiagnosticArgumentSource.SUBJECT ? subject
+		: source == CompilerDiagnosticArgumentSource.OTHER_SUBJECT ? otherSubject : detail;
+	if (form == CompilerDiagnosticArgumentForm.NAME)
+		return compilationNameArgument(symbols, symbol);
+	if (form == CompilerDiagnosticArgumentForm.NAMESPACE)
+		return compilationNamespaceArgument(symbols, symbol);
+	if (form == CompilerDiagnosticArgumentForm.QUALIFIED_NAMESPACE)
+		return compilationNamespaceArgument(symbols, symbol, true);
+	return default;
+}
+
+// Records project relationships from the selected static graph, without crossing a shared or API edge.
+bool compilationSetStaticModuleVisibility(SemanticSignatureSet* signatures, BuildGraph* graph,
+	ResolvedConfiguration* configuration,
+	SyntaxConfigurationValue[] availabilityValues, within Allocator* allocator)
+{
+	uint count = graph.getModuleCount();
+	if (count < 2) return true;
+	bool[] visible = new bool[(nuint)count * count] {} finally delete;
+	if (visible.elements == null) return false;
+	fixed ConfigurationAtomValueInput[128] imported = default;
+	uint importedCount = configuration.getImportedAtomCount();
+	if (importedCount > imported.length || importedCount > availabilityValues.length)
+		return false;
+	for (uint atom = 0; atom < importedCount; atom++)
+		imported[atom] = { availabilityValues[atom].name, availabilityValues[atom].enabled };
+	for (uint consumer = 0; consumer < count; consumer++)
+		for (uint edge = 0; edge < graph.getReferenceCount(consumer); edge++)
+		{
+			if (graph.getReferenceMode(consumer, edge) != DependencyLinkMode.STATIC) continue;
+			string condition = graph.getReferenceCondition(consumer, edge);
+			bool selected = false;
+			if (condition != null && (!configuration.evaluateExpression(condition,
+				imported[..importedCount], out selected) || !selected)) continue;
+			const char[] path = graph.getReference(consumer, edge);
+			for (uint provider = 0; provider < count; provider++)
+				if (graph.getModule(provider).buildPath.compareTo(path) == 0)
+				{
+					visible[(nuint)consumer * count + provider] = true;
+					break;
+				}
+		}
+	for (uint through = 0; through < count; through++)
+		for (uint consumer = 0; consumer < count; consumer++)
+		{
+			nuint from = (nuint)consumer * count;
+			if (!visible[from + through]) continue;
+			nuint next = (nuint)through * count;
+			for (uint provider = 0; provider < count; provider++)
+				if (visible[next + provider]) visible[from + provider] = true;
+		}
+	return signatures.setStaticModuleVisibility(count, visible);
+}
+
+/// Binds authored signatures and reports their diagnostics.
+public CompilationPhaseOutcome bindCompilationSignatures(
+	SemanticTypeSystem* types,
+	SemanticConstantSet* constants,
+	SymbolIndexInput[] inputs,
+	CompilerDiagnosticStore* diagnostics,
+	ResolvedConfiguration* configuration,
+	SymbolIndex* symbols,
+	SyntaxConfigurationValue[] availabilityValues,
+	BuildGraph* graph,
+	ModuleId sharedPublication,
+	out escaped SemanticSignatureSet* signatures,
+	out uint authoredSignatureCount,
+	out bool overloadNamesFailed,
+	out bool lifecycleNamesFailed,
+	within Allocator* allocator)
+{
+	signatures = null;
+	uint availabilityValueCount = (uint)availabilityValues.length;
+	authoredSignatureCount = 0;
+	overloadNamesFailed = false;
+	lifecycleNamesFailed = false;
+	signatures = (escaped)SemanticSignatureSet.begin();
+	if (signatures == null || !compilationSetStaticModuleVisibility(signatures, graph, configuration, availabilityValues))
+		return CompilationPhaseOutcome.RESOURCE_FAILED;
+	SemanticSignatureBindResult signatureResult = bindSemanticSignatures(signatures,
+		types, inputs, symbols,
+		availabilityValues[..availabilityValueCount], sharedPublication);
+	appendSignatureWarningDiagnostics(diagnostics, signatures);
+	if (!signatureResult.succeeded())
+	{
+		// Every declaration that failed to bind reports its own diagnostic.
+		uint count = signatures.getDiagnosticCount();
+		overloadNamesFailed = count != 0;
+		bool recoverableNameFailures = count != 0;
+		for (uint failureIndex = 0; failureIndex < count; failureIndex++)
+		{
+			SemanticSignatureDiagnostic failure = signatures.getDiagnostic(failureIndex);
+			appendSignatureFailureDiagnostic(diagnostics,
+				failure, symbols, inputs, signatures);
+			overloadNamesFailed = overloadNamesFailed
+				&& (failure.code == SemanticSignatureDiagnosticCode.OVERLOAD_CALLABLE_NAME_CLASH
+					|| failure.code == SemanticSignatureDiagnosticCode.DUPLICATE_OVERLOAD_SELECTOR);
+			lifecycleNamesFailed = lifecycleNamesFailed
+				|| failure.code == SemanticSignatureDiagnosticCode.LIFECYCLE_HELPER_COLLISION;
+			recoverableNameFailures = recoverableNameFailures
+				&& (failure.code == SemanticSignatureDiagnosticCode.OVERLOAD_CALLABLE_NAME_CLASH
+					|| failure.code == SemanticSignatureDiagnosticCode.DUPLICATE_OVERLOAD_SELECTOR
+					|| failure.code == SemanticSignatureDiagnosticCode.LIFECYCLE_HELPER_COLLISION);
+		}
+		if (count == 0)
+			appendSignatureFailureDiagnostic(diagnostics, signatureResult.diagnostic, symbols,
+				inputs, signatures);
+		// These name errors leave signatures bound. Lifecycle collisions stop after ABI diagnostics;
+		// overload-name errors can still report unrelated bodies.
+		if (!recoverableNameFailures)
+			return CompilationPhaseOutcome.FAILED;
+	}
+	authoredSignatureCount = signatures.getSignatureCount();
+	// A function address in a static initializer selects its function now that signatures exist.
+	uint reportedConstantDiagnostics = constants.getDiagnosticCount();
+	SemanticConstantBindResult functionResult = bindSemanticConstantFunctions(constants,
+		types, symbols, signatures);
+	if (!functionResult.succeeded())
+	{
+		for (uint failureIndex = reportedConstantDiagnostics;
+			failureIndex < constants.getDiagnosticCount(); failureIndex++)
+			appendConstantFailureDiagnostic(diagnostics,
+				constants.getDiagnostic(failureIndex), symbols);
+		return CompilationPhaseOutcome.FAILED;
+	}
+	return CompilationPhaseOutcome.CONTINUE;
+}
+
+/// Expands authored declarations into ABI forms and reports the expansion's diagnostics.
+public CompilationPhaseOutcome expandCompilationAbi(
+	SemanticSignatureSet* signatures,
+	SemanticTypeSystem* types,
+	SymbolIndexInput[] inputs,
+	CompilerDiagnosticStore* diagnostics,
+	SymbolIndex* symbols,
+	ModuleId publicationModule,
+	ModuleId declarationOnlyModule,
+	SyntaxConfigurationValue[] availabilityValues,
+	out escaped AbiExpansion* expansion,
+	within Allocator* allocator)
+{
+	expansion = null;
+	AbiExpansionBuildResult expanded = buildAbiExpansion(signatures,
+		types, inputs, symbols, declarationOnlyModule, availabilityValues,
+		publicationModule);
+	if (!expanded.succeeded())
+	{
+		if (expanded.diagnostic.code == SymbolDiagnosticCode.DECLARATION_ONLY_GENERATED_IMPLEMENTATION)
+		{
+			appendCompilerCatalogDiagnostic(diagnostics, BUILD_DECLARATION_ONLY_GENERATED_IMPLEMENTATION, expanded.diagnostic.location);
+			return CompilationPhaseOutcome.FAILED;
+		}
+		if (expanded.diagnostic.code == SymbolDiagnosticCode.NATIVE_NAME_COLLISION)
+		{
+			appendCompilerCatalogDiagnostic(diagnostics, SEMANTIC_GENERATED_NAME_COLLISION,
+				expanded.diagnostic.location);
+			return CompilationPhaseOutcome.FAILED;
+		}
+		return CompilationPhaseOutcome.SEMANTIC_FAILED;
+	}
+	expansion = expanded.expansion;
+	bool hasFatalExpansionDiagnostics = false;
+	if (!collectCompilationSymbolDiagnostics(diagnostics, expansion,
+		out hasFatalExpansionDiagnostics))
+	{
+		return CompilationPhaseOutcome.RESOURCE_FAILED;
+	}
+	if (hasFatalExpansionDiagnostics)
+		return CompilationPhaseOutcome.FAILED;
+	return CompilationPhaseOutcome.CONTINUE;
+}
+
+/// Reports the warnings signature binding retained; they never fail the compilation.
+void appendSignatureWarningDiagnostics(
+	CompilerDiagnosticStore* diagnostics,
+	SemanticSignatureSet* signatures)
+{
+	for (uint index = 0; index < signatures.getWarningCount(); index++)
+	{
+		SemanticSignatureDiagnostic warning = signatures.getWarning(index);
+		CompilerDiagnosticCode code = compilationSignatureDiagnosticCode(warning.code);
+		if (compilerDiagnosticEntry(code).severity == WARNING)
+			appendCompilerCatalogDiagnostic(diagnostics, code, warning.location);
+	}
+}
+
+/// Maps one signature-binding failure to its service diagnostic.
+public void appendSignatureFailureDiagnostic(
+	CompilerDiagnosticStore* diagnostics,
+	SemanticSignatureDiagnostic failure,
+	SymbolIndex* symbols,
+	SymbolIndexInput[] inputs,
+	SemanticSignatureSet* signatures)
+{
+	SemanticSignatureDiagnosticCode code = failure.code;
+	if (code == SemanticSignatureDiagnosticCode.INVALID_ITERATOR_TYPE)
+		appendIteratorTypeDiagnostic(diagnostics, failure.detail, failure.location);
+	else if (code == SemanticSignatureDiagnosticCode.SPEC_ERROR)
+		appendSpecFailureDiagnostic(diagnostics, failure.detail, failure.location);
+	else if (code == SemanticSignatureDiagnosticCode.UNKNOWN_CONFIGURATION_FLAG)
+		appendUnknownConfigurationFlagDiagnostic(diagnostics, inputs, failure.location);
+	else if (code == SemanticSignatureDiagnosticCode.CONSTOF_DUPLICATE)
+		appendCompilerCatalogDiagnostic(diagnostics, SEMANTIC_CONSTOF_DUPLICATE, failure.location,
+			default, compilationSourceTextArgument(inputs, failure.location));
+	else if (code == SemanticSignatureDiagnosticCode.SCOPED_RESULT_CONSTNESS_AMBIGUOUS)
+		appendCompilerCatalogDiagnostic(diagnostics, SEMANTIC_SCOPED_RESULT_CONSTNESS_AMBIGUOUS, failure.location,
+			default, compilationSourceTextArgument(inputs, failure.location));
+	else if (code == SemanticSignatureDiagnosticCode.OVERRIDE_VISIBILITY_MARKER)
+		appendCompilerCatalogDiagnostic(diagnostics, SEMANTIC_OVERRIDE_VISIBILITY_MARKER, failure.location,
+			default, compilationSourceTextArgument(inputs, failure.location));
+	else if (code == SemanticSignatureDiagnosticCode.RESERVED_CONSTANT_NAME
+		|| code == SemanticSignatureDiagnosticCode.RESERVED_ENUM_NAME)
+		appendCompilerCatalogDiagnostic(diagnostics, compilationSignatureDiagnosticCode(code), failure.location,
+			failure.related, compilationSourceTextArgument(inputs, failure.location),
+			compilationNamespaceArgument(symbols, (SymbolId)failure.detail, true));
+	else if (code == SemanticSignatureDiagnosticCode.UNDERSCORE_NAME)
+	{
+		CompilerDiagnosticArgument name = compilationSourceTextArgument(inputs, failure.location);
+		if (failure.detail != 0 && failure.detail <= symbols.getSymbolCount())
+		{
+			SymbolDescriptor symbol = symbols.getSymbol(failure.detail - 1);
+			const char[] emitted = symbol.getNativeName();
+			if (emitted.length != 0 && emitted[0] == '_') name = compilationTextArgument(emitted);
+		}
+		appendCompilerCatalogDiagnostic(diagnostics, SEMANTIC_UNDERSCORE_NAME, failure.location, default, name);
+	}
+	else if (code == SemanticSignatureDiagnosticCode.UNDERSCORE_LOCAL_NAME)
+		appendCompilerCatalogDiagnostic(diagnostics, SEMANTIC_UNDERSCORE_LOCAL_NAME, failure.location,
+			default, compilationSourceTextArgument(inputs, failure.location));
+	else if (code == SemanticSignatureDiagnosticCode.RESERVED_STANDARD_NAME)
+	{
+		SourceLocation name = failure.location;
+		if (failure.detail == 0 && name.span.length >= 2)
+		{
+			name.span.start++;
+			name.span.length -= 2;
+		}
+		appendCompilerCatalogDiagnostic(diagnostics, SEMANTIC_RESERVED_STANDARD_NAME, failure.location,
+			default, compilationSourceTextArgument(inputs, name));
+	}
+	else if (code == SemanticSignatureDiagnosticCode.RESERVED_NATIVE_WORD)
+		appendCompilerCatalogDiagnostic(diagnostics, SEMANTIC_RESERVED_NATIVE_WORD, failure.location,
+			default, compilationSourceTextArgument(inputs, failure.location));
+	else if (code == SemanticSignatureDiagnosticCode.OVERLOAD_CALLABLE_NAME_CLASH
+		|| code == SemanticSignatureDiagnosticCode.DUPLICATE_OVERLOAD_SELECTOR)
+	{
+		SemanticSignatureDescriptor entry = signatures.getSignature(failure.signature);
+		CompilerDiagnosticArgument name = compilationTextArgument(entry.getCallableName());
+		CompilerDiagnosticArgument detail = default;
+		if (code == SemanticSignatureDiagnosticCode.OVERLOAD_CALLABLE_NAME_CLASH)
+			detail = compilationTextArgument(entry.getSourceName());
+		else
+		{
+			SemanticParameterDescriptor selector = signatures.getParameter(
+				failure.signature, (uint)entry.getOverloadSelectorOrdinal());
+			detail = compilationSourceTextArgument(inputs, { failure.location.document, selector.typeSpan });
+			// The family is named with its owner type when it has one: `Box.from`.
+			name = compilationTextArgument(entry.getSourceName());
+			if (failure.detail != 0)
+			{
+				SymbolKind ownerKind = symbols.getSymbol(failure.detail - 1).kind;
+				if (ownerKind != SymbolKind.NAMESPACE && ownerKind != SymbolKind.NONE)
+				{
+					name = compilationNameArgument(symbols, (SymbolId)failure.detail);
+					compilationAppendArgumentText(&name, ".");
+					compilationAppendArgumentText(&name, entry.getSourceName());
+				}
+			}
+		}
+		appendCompilerCatalogDiagnostic(diagnostics, compilationSignatureDiagnosticCode(code),
+			failure.location, failure.related, name, detail);
+	}
+	else
+		appendFrontendShapedDiagnostic(diagnostics, symbols, compilationSignatureDiagnosticCode(code),
+			compilationSignatureDiagnosticShape(code), failure.location, failure.related,
+			default, default, (SymbolId)failure.detail, compilationSignatureDiagnosticName(code));
+}
+
+// A function or field declared directly in a file or a namespace.
+public bool compilationSymbolIsTopLevel(SymbolIndex* symbols, SymbolDescriptor symbol)
+{
+	return symbol.kind == SymbolKind.MEMBER
+		&& ((uint)symbol.owner == 0 || symbols.getSymbol((uint)symbol.owner - 1).kind == SymbolKind.NAMESPACE);
+}
+
+CompilerDiagnosticCode compilationExpansionCollisionCode(
+	SymbolIndex* symbols,
+	SymbolDiagnostic diagnostic)
+{
+	if (diagnostic.code != SymbolDiagnosticCode.CALLABLE_NAME_COLLISION
+		&& diagnostic.code != SymbolDiagnosticCode.DUPLICATE_NAME)
+		return CompilerDiagnosticCode.NONE;
+	SymbolDescriptor primary = symbols.getSymbol((uint)diagnostic.symbol - 1);
+	SymbolDescriptor related = symbols.getSymbol((uint)diagnostic.relatedSymbol - 1);
+	SymbolDeclarationContract primaryContract = primary.getContract();
+	SymbolDeclarationContract relatedContract = related.getContract();
+	bool primaryGenerated = primaryContract.getOrigin() == SymbolOriginKind.DECLARATION_EXPANSION;
+	bool relatedGenerated = relatedContract.getOrigin() == SymbolOriginKind.DECLARATION_EXPANSION;
+	if (diagnostic.code == SymbolDiagnosticCode.DUPLICATE_NAME && primaryGenerated && relatedGenerated)
+	{
+		SymbolDescriptor generator = symbols.getSymbol((uint)primaryContract.getSourceOrigin() - 1);
+		SymbolDescriptor earlier = symbols.getSymbol((uint)relatedContract.getSourceOrigin() - 1);
+		if (generator.getDeclarationForm() == SymbolDeclarationForm.TOP_LEVEL_RECEIVER
+			&& earlier.getDeclarationForm() == SymbolDeclarationForm.TOP_LEVEL_RECEIVER
+			&& (primary.kind == SymbolKind.STRUCT || primary.kind == SymbolKind.CLASS)
+			&& (related.kind == SymbolKind.STRUCT || related.kind == SymbolKind.CLASS))
+			return SEMANTIC_EXTENSION_ITERATOR_STATE_COLLISION;
+	}
+	if (primaryGenerated == relatedGenerated)
+		return CompilerDiagnosticCode.NONE;
+	SymbolDescriptor generated = primaryGenerated ? primary : related;
+	SymbolDescriptor authored = primaryGenerated ? related : primary;
+	if (authored.getContract().getOrigin() != SymbolOriginKind.AUTHORED)
+		return CompilerDiagnosticCode.NONE;
+	if (diagnostic.code == SymbolDiagnosticCode.CALLABLE_NAME_COLLISION)
+		return SEMANTIC_CALLABLE_NAME_COLLISION;
+	if ((generated.kind == SymbolKind.STRUCT || generated.kind == SymbolKind.CLASS)
+		&& authored.kind != SymbolKind.MEMBER)
+		return SEMANTIC_ITERATOR_STATE_COLLISION;
+	return CompilerDiagnosticCode.NONE;
+}
+
+bool collectCompilationSymbolDiagnostics(
+	CompilerDiagnosticStore* destination,
+	AbiExpansion* expansion,
+	out bool hasFatal)
+{
+	hasFatal = false;
+	SymbolIndex* symbols = expansion == null ? null : expansion.getSemanticSymbols();
+	if (destination == null || symbols == null)
+		return false;
+	for (uint index = 0; index < symbols.getDiagnosticCount(); index++)
+	{
+		SymbolDiagnostic diagnostic = symbols.getDiagnostic(index);
+		CompilerDiagnosticCode code = compilationExpansionCollisionCode(symbols, diagnostic);
+		if (code == CompilerDiagnosticCode.NONE)
+			continue;
+		hasFatal = true;
+		if (code == SEMANTIC_EXTENSION_ITERATOR_STATE_COLLISION)
+		{
+			SymbolDescriptor state = symbols.getSymbol((uint)diagnostic.symbol - 1);
+			SymbolDescriptor generator = symbols.getSymbol((uint)state.getContract().getSourceOrigin() - 1);
+			if (!appendCompilerCatalogDiagnostic(destination, code, diagnostic.location, diagnostic.related,
+				compilationTextArgument(state.getName()), compilationTextArgument(generator.getName())))
+				return false;
+			continue;
+		}
+		if (code == SEMANTIC_CALLABLE_NAME_COLLISION)
+		{
+			// A top-level function that takes the name of a generated lifecycle helper collides on the
+			// native symbol: it is reported at the function, as the bootstrap does.
+			SymbolDescriptor primary = symbols.getSymbol((uint)diagnostic.symbol - 1);
+			SymbolDescriptor related = symbols.getSymbol((uint)diagnostic.relatedSymbol - 1);
+			bool primaryGenerated = primary.getContract().getOrigin() == SymbolOriginKind.DECLARATION_EXPANSION;
+			SymbolDescriptor authored = primaryGenerated ? related : primary;
+			SymbolDescriptor generated = primaryGenerated ? primary : related;
+			if (authored.getContract().getOrigin() == SymbolOriginKind.AUTHORED
+				&& generated.getContract().getOrigin() == SymbolOriginKind.DECLARATION_EXPANSION
+				&& compilationSymbolIsTopLevel(symbols, authored)
+				&& (generated.getName().compareTo("create") == 0 || generated.getName().compareTo("destroy") == 0))
+			{
+				if (!appendCompilerCatalogDiagnostic(destination, SEMANTIC_NATIVE_NAME_COLLISION,
+					{ authored.document, authored.nameSpan }, { generated.document, generated.nameSpan },
+					compilationNamespaceArgument(symbols, authored.id, true),
+					compilationNamespaceArgument(symbols, generated.id, true),
+					thirdArgument: compilationTextArgument(generated.getNativeName())))
+					return false;
+				continue;
+			}
+		}
+		if (!destination.appendDiagnostic({
+			code,
+			diagnostic.severity,
+			compilerDiagnosticEntry(code).message,
+			diagnostic.location,
+			diagnostic.related,
+			default,
+			default,
+			0,
+		}))
+			return false;
+	}
+	return true;
+}
+
