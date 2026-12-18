@@ -61,6 +61,7 @@ int main(void)
 	void *context = NULL;
 	DgCharWriter writer;
 	DgAdder adder;
+	uint32_t (*use_const)(const uint32_t *, const char *, uintptr_t) = Dg_useConst;
 
 	failures += Dg_useNamed(count_bytes, &calls, "abc", 3) != 3;
 	failures += Dg_useInline(count_bytes, &calls, "abcd", 4) != 4;
@@ -85,7 +86,7 @@ int main(void)
 	failures += handle != 42u || tagged.status != DgStatus_BAD || tagged.handle != 42u;
 	Dg_fillStatus(&status);
 	failures += status != DgStatus_BAD;
-	failures += Dg_useConst(data, "lbl", 3) != 13;
+	failures += use_const(data, "lbl", 3) != 13;
 	failures += Dg_useFn(compare_ints, &left, &right) != -1;
 	printf("%s calls=%d failures=%d\n", failures == 0 ? "ok" : "FAILED", calls, failures);
 	return failures;
