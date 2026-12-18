@@ -315,10 +315,40 @@ static int check_emitter_declarations(WstnAllocator **allocator)
     CHECK(WstnWaystoneWirEmitter_emitCode(emitter, function, registers, 1, code, 2));
     WstnWirDebugRow row = {.function = function, .pc = 0, .line = 1, .column = 1};
     CHECK(WstnWaystoneWirEmitter_addDebugRows(emitter, "src/main.camp", 13, &row, 1));
+    const WstnWirMetadataSetData metadata_set[] = {{.id = 1, .schemaName = 1, .schemaMajor = 1, .tableCount = 1}};
+    char schema_name[] = "schema", table_name[] = "table", column_name[] = "value";
+    const WstnWirMetadataStringData strings[] = {
+        {1, schema_name, sizeof schema_name - 1},
+        {2, table_name, sizeof table_name - 1},
+        {3, column_name, sizeof column_name - 1},
+    };
+    uint8_t rows[] = {7, 0, 0, 0};
+    const WstnWirMetadataTableData table[] = {{.id = 1, .setId = 1, .name = 2, .keyWidth = 2,
+        .rowCount = 1, .rowStride = 4, .columnCount = 1, .rows = rows, .rows_length = sizeof rows}};
+    const WstnWirMetadataColumnData column[] = {{.id = 1, .tableId = 1, .name = 3,
+        .type = WstnWirMetadataPhysicalType_U32, .nullBit = 0xff}};
+    CHECK(WstnWaystoneWirEmitter_addMetadata(emitter, metadata_set, 1, table, 1, column, 1, NULL, 0, strings, 3)
+        == WstnWirDiagnosticCode_OK);
+    rows[0] = 91;
+    schema_name[0] = 'X';
+    const WstnWirMetadataIndexData bad_index[] = {{.id = 1, .tableId = 1, .rowIdWidth = 3}};
+    CHECK(WstnWaystoneWirEmitter_addMetadata(emitter, metadata_set, 1, table, 1, column, 1, bad_index, 1, strings, 3)
+        == WstnWirDiagnosticCode_METADATA_SCHEMA_INVALID);
     WstnWirDiagnosticCode diagnostic;
     WstnWirModuleImage *image = WstnWaystoneWirEmitter_finish(emitter, &diagnostic, allocator);
     WstnWaystoneWirEmitter_destroy(emitter);
     CHECK(image != NULL && diagnostic == WstnWirDiagnosticCode_OK && WstnWirModuleImage_getExportCount(image) == 2);
+    uintptr_t byte_count;
+    const uint8_t *bytes = WstnWirModuleImage_getBytes(image, &byte_count);
+    WstnMetadataCatalogView catalog;
+    CHECK(Wstn_readPublishedMetadataCatalog(bytes, byte_count, &catalog) == WstnWirDiagnosticCode_OK);
+    CHECK(catalog.setCount == 1 && catalog.tableCount == 1 && catalog.columnCount == 1);
+    WstnMetadataCatalogSet set;
+    CHECK(Wstn_readPublishedMetadataSet(bytes, &catalog, 0, &set) && set.nameLength == 6
+        && memcmp(bytes + set.nameOffset, "schema", 6) == 0);
+    WstnMetadataCatalogTable emitted_table;
+    CHECK(Wstn_readPublishedMetadataTable(bytes, &catalog, 0, &emitted_table)
+        && emitted_table.rowCount == 1 && emitted_table.nameLength == 5);
     WstnWirModuleImage_destroy(image);
     return 1;
 }
