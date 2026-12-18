@@ -1,0 +1,238 @@
+using Std;
+using Wstn;
+
+escaped byte[] readImage(string path, within Std::Allocator* allocator)
+{
+	IoError error = default;
+	ulong size = FileSystem.getSize(path, catch error);
+	if (error != default || size == 0 || size > uint.MAX)
+		return default;
+	FileHandle file = FileHandle.open(path, FileAccess.READ, FileMode.OPEN_EXISTING, default, catch error);
+	if (error != default)
+		return default;
+	byte[] bytes = new byte[(nuint)size];
+	nuint count;
+	file.read(bytes, out count, catch error);
+	file.close();
+	if (error == default && count == size)
+		return bytes;
+	delete bytes;
+	return default;
+}
+
+bool checkImage(const byte[] bytes, within Std::Allocator* allocator)
+{
+	if (bytes.length < 92)
+		return false;
+	PublishedWirImageIdentity prefix;
+	if (probeWirImage(bytes[..92], bytes.length, default, out prefix) != NEEDS_DIRECTORY
+		|| prefix.directoryOffset < 92 || prefix.directoryOffset > bytes.length
+		|| prefix.directorySize == 0 || prefix.directorySize > bytes.length - prefix.directoryOffset)
+		return false;
+	nuint start = (nuint)prefix.directoryOffset;
+	nuint end = start + (nuint)prefix.directorySize;
+	PublishedWirImageIdentity identity;
+	if (probeWirImage(bytes[..92], bytes.length, bytes[start..end], out identity) != OK
+		|| identity.metadataOnly || identity.buildRecordOffset == 0)
+		return false;
+	WirModuleImage* image = openWirImage(bytes.elements, bytes.length) finally delete;
+	PublishedWirImageExport entry;
+	if (image == null || image.getExportCount() != 1 || !image.getExport(0, out entry) || entry.function == 0)
+		return false;
+	nuint length;
+	const byte* name = image.getStringBytes(entry.linkName, out length);
+	const char[] text = { .elements = (const char*)name, .length = length };
+	return name != null && text.compareTo("member:publishedValue") == 0
+		&& image.getStringBytes(uint.MAX, out length) == null && length == 0;
+}
+
+struct MetadataSink
+{
+	nuint bytes;
+	uint begins;
+	uint commits;
+	uint aborts;
+	bool refuse;
+}
+
+bool beginMetadata(void* context)
+{
+	((MetadataSink*)context).begins++;
+	return true;
+}
+
+bool writeMetadata(void* context, const byte* bytes, nuint length)
+{
+	MetadataSink* sink = (MetadataSink*)context;
+	if (sink.refuse || (bytes == null && length != 0))
+		return false;
+	sink.bytes += length;
+	return true;
+}
+
+bool commitMetadata(void* context)
+{
+	((MetadataSink*)context).commits++;
+	return true;
+}
+
+void abortMetadata(void* context) { ((MetadataSink*)context).aborts++; }
+
+bool checkMetadata(const byte[] bytes, within Std::Allocator* allocator)
+{
+	MetadataSink sink = default;
+	MetadataJsonCallbacks callbacks = { &sink, beginMetadata, writeMetadata, commitMetadata, abortMetadata };
+	MetadataJsonSelection selection = default;
+	MetadataJsonSummary summary = writeMetadataJson(bytes.elements, bytes.length, &callbacks, &selection);
+	if (!summary.succeeded || summary.rowsWritten == 0 || summary.bytesWritten != sink.bytes
+		|| sink.bytes == 0 || sink.begins != 1 || sink.commits != 1 || sink.aborts != 0)
+		return false;
+	sink = { .refuse = true };
+	summary = writeMetadataJson(bytes.elements, bytes.length, &callbacks, &selection);
+	return !summary.succeeded && sink.begins == 1 && sink.commits == 0 && sink.aborts == 1;
+}
+
+struct DeliverySink
+{
+	uint chunks;
+	uint bytes;
+	bool cancel;
+}
+
+TargetAotStatus writeFile(void* context, const char* path, uint pathLength, const byte* bytes, uint length)
+{
+	DeliverySink* sink = (DeliverySink*)context;
+	if (path == null || pathLength == 0 || (bytes == null && length != 0))
+		return SINK_FAILED;
+	sink.chunks++;
+	sink.bytes += length;
+	return OK;
+}
+
+TargetAotStatus pollDelivery(void* context) => ((DeliverySink*)context).cancel ? CANCELLED : OK;
+
+bool checkDelivery(WirModuleImage* image, const char[] host, within Std::Allocator* allocator)
+{
+	uint status;
+	WaystoneTargetCatalogBuilder* builder = WaystoneTargetCatalogBuilder.begin(0, 0, out status);
+	if (builder == null || status != 0)
+		return false;
+	WaystoneTargetCatalog* first = builder.finish(out status) finally delete;
+	if (first == null || status != 0)
+	{
+		delete builder;
+		return false;
+	}
+	WaystoneTargetCatalog* catalog = builder.finish(out status) finally delete;
+	delete builder;
+	if (catalog == null || status != 0 || catalog.targetCount() == 0 || catalog.targetCount() != first.targetCount())
+		return false;
+	fixed char[64] targetName = default;
+	CatalogTarget target;
+	uint required;
+	if (!catalog.readTarget(0, out target, targetName.elements, targetName.length, out required) || required == 0)
+		return false;
+	WaystoneTargetContext* context = catalog.resolve(target.identifier, null, 0, out status) finally delete;
+	if (context == null || status != 0 || context.factCount() == 0)
+		return false;
+
+	AotDeliveryRequest* request = AotDeliveryRequest.begin() finally delete;
+	if (request == null)
+		return false;
+	request.setCatalog(catalog);
+	AotDeliveryText[] targets = { { host.elements, (uint)host.length } };
+	request.setTargets(targets);
+	const char[] name = "delivery_main";
+	AotDeliveryOptions options = { .artifact = EXECUTABLE, .name = { name.elements, (uint)name.length } };
+	request.setOptions(&options);
+	nuint length;
+	const byte* bytes = image.getBytes(out length);
+	if (bytes == null || length == 0 || length > uint.MAX)
+		return false;
+	AotImageInput input = { .bytes = bytes, .length = (uint)length };
+	if (request.addImage(&input) != OK)
+		return false;
+	DeliverySink sink = default;
+	AotDeliveryWriter writer = { &sink, writeFile, pollDelivery };
+	WirDiagnosticCode diagnostic;
+	if (request.stream(&writer, out diagnostic) != OK || diagnostic != WirDiagnosticCode.OK
+		|| sink.bytes == 0 || sink.chunks == 0)
+		return false;
+	sink = { .cancel = true };
+	return request.stream(&writer, out diagnostic) == CANCELLED && sink.chunks == 0;
+}
+
+bool checkEmission(const char[] host, within Std::Allocator* allocator)
+{
+	WaystoneWirEmitter* emitter = WaystoneWirEmitter.begin(true) finally delete;
+	if (emitter == null)
+		return false;
+	uint integer = emitter.addPrimitiveType(C_INT);
+	uint name = emitter.internString("main");
+	uint function = emitter.declareFunction(name, integer, default);
+	if (integer == 0 || name == 0 || function == 0 || emitter.addFunctionExport(name, function) == 0)
+		return false;
+	uint[] registers = { integer };
+	// LDI16 r0, 37 followed by RET r0.
+	uint[] instructions = { 0x04u | (37u << 16), 0x95u };
+	if (!emitter.emitCode(function, registers, instructions))
+		return false;
+	WirDiagnosticCode diagnostic;
+	WirModuleImage* image = emitter.finish(out diagnostic) finally delete;
+	PublishedWirImageExport entry;
+	return image != null && diagnostic == OK && image.getExportCount() == 1
+		&& image.getExport(0, out entry) && entry.function == function && checkDelivery(image, host);
+}
+
+bool checkLink(string appPath, string providerPath, within Std::Allocator* allocator)
+{
+	byte[] app = readImage(appPath) finally delete;
+	byte[] provider = readImage(providerPath) finally delete;
+	if (app.length == 0 || provider.length == 0)
+		return false;
+	RuntimeLinkRequest* request = RuntimeLinkRequest.begin() finally delete;
+	if (request == null)
+		return false;
+	RuntimeModuleInput root = { .name = "app", .bytes = app, .requestedFunction = 2 };
+	if (request.addModule(&root) != OK)
+		return false;
+	RuntimeLinkSummary summary;
+	RuntimeProgram* missing = request.link(null, true, out summary) finally delete;
+	if (missing != null || summary.status != MISSING_IMPORT)
+		return false;
+	fixed char[32] name = default;
+	uint required;
+	if (!request.copyFailureText(PROVIDER, name[..], out required) || name[..required].compareTo("provider") != 0)
+		return false;
+	RuntimeModuleInput dependency = { .name = "provider", .bytes = provider, .requestedFunction = 1 };
+	if (request.addModule(&dependency) != OK)
+		return false;
+	RuntimeProgram* program = request.link(null, true, out summary) finally delete;
+	if (program == null || summary.status != OK || program.moduleCount() != 2)
+		return false;
+	uint index;
+	if (!program.findModule(0, out index) || index != 1)
+		return false;
+	WirRuntimeOwnershipStatus status;
+	RuntimeExecution* execution = program.createExecution(index, out status) finally delete;
+	if (execution == null || status != OK)
+		return false;
+	RuntimeDebugStop stopped = execution.start(2, 0, null);
+	return stopped.runtime.succeeded && stopped.runtime.returnValue == 43;
+}
+
+export int main(string[] args)
+{
+	if (args.length != 5)
+		return 2;
+	byte[] image = readImage(args[2]) finally delete;
+	if (!checkImage(image))
+		return 3;
+	if (!checkMetadata(image))
+		return 4;
+	if (!checkEmission(args[1]))
+		return 5;
+	if (!checkLink(args[3], args[4]))
+		return 6;
+	return 0;
+}
