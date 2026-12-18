@@ -1,0 +1,398 @@
+namespace Camp;
+
+// Owns the documents discovered for one physical open. The graph and project retain
+// their own snapshots after the discovery store has been released.
+escaped class FileProjectInputs
+{
+	fixed escaped string[BUILD_REQUEST_MAX_INPUTS] paths;
+	fixed escaped string[BUILD_REQUEST_MAX_INPUTS] texts;
+	fixed uint[BUILD_REQUEST_MAX_INPUTS] lengths;
+	fixed bool[BUILD_REQUEST_MAX_INPUTS] foundSources;
+	uint count;
+
+	FileProjectInputs(within this.allocator) { }
+
+	~FileProjectInputs()
+	{
+		within (this.allocator)
+			for (uint index = 0; index < this.count; index++)
+			{
+				delete this.paths[index];
+				delete this.texts[index];
+			}
+	}
+
+	int find(const char[] path)
+	{
+		for (uint index = 0; index < this.count; index++)
+			if (this.paths[index].compareTo(path) == 0)
+				return (int)index;
+		return -1;
+	}
+
+	bool append(escaped string path, escaped string text, uint length)
+	{
+		if (this.count == this.paths.length)
+			return false;
+		uint index = this.count++;
+		this.paths[index] = path;
+		this.texts[index] = text;
+		this.lengths[index] = length;
+		return true;
+	}
+
+	void fillViews(BuildModelInput[] views)
+	{
+		for (uint index = 0; index < this.count; index++)
+			views[index] = { this.paths[index], { .elements = this.texts[index], .length = this.lengths[index] } };
+	}
+}
+
+/// Opens a project from its physical manifest and reads the referenced build documents.
+/// @remarks The project retains the path mapping and contents. An options owner may be released after the call.
+/// The caller owns any diagnostic set returned with a failed open.
+export escaped Project* openProject(CompilerService* service, const char[] path, BuildOptions* options,
+	out OperationStatus status, out escaped CompilerDiagnosticSet* diagnostics, within allocator)
+{
+	status = INVALID_ARGUMENT;
+	diagnostics = null;
+	if (service == null || path.length == 0)
+		return null;
+	fixed char[4096] workingDirectory = default;
+	nuint currentLength = Env.getCurrentDirectory(buffer: workingDirectory[..]);
+	if (currentLength == 0 || currentLength > workingDirectory.length)
+		return null;
+	string physical = resolvePhysicalProjectReference(workingDirectory[..currentLength], path,
+		workingDirectory[..currentLength]) finally delete;
+	if (physical == null)
+	{
+		status = NOT_FOUND;
+		return null;
+	}
+
+	fixed Wstn::CatalogFact[128] names = default;
+	fixed ConfigurationImportedAtomInput[128] atoms = default;
+	fixed ConfigurationAtomValueInput[128] values = default;
+	uint factCount;
+	if (!readPortableProjectFacts(service.core.catalog, names[..], atoms[..], values[..], out factCount))
+	{
+		status = RESOURCE_LIMIT;
+		return null;
+	}
+	ConfigurationResolveResult resolved = resolveConfiguration(default, atoms[..factCount]);
+	status = resolved.status;
+	if (!resolved.succeeded())
+		return null;
+	ResolvedConfiguration* portable = resolved.configuration;
+	finally releaseResolvedConfiguration(portable);
+	for (uint climb = 0; climb <= BUILD_FILE_MAX_ROOT_CLIMB; climb++)
+	{
+		BuildFileRoot root = findBuildFileRootClimbing(physical, climb);
+		bool retry;
+		Project* project = openFileProjectAt(service.core, &root, physical, options, portable,
+			atoms[..factCount], values[..factCount], climb < BUILD_FILE_MAX_ROOT_CLIMB,
+			out retry, out status, out diagnostics);
+		if (project != null)
+			return project;
+		disposeBuildFileRoot(&root);
+		if (!retry)
+			return null;
+	}
+	return null;
+}
+
+escaped Project* openFileProjectAt(CompilerServiceCore* core, BuildFileRoot* root, string path, BuildOptions* options,
+	ResolvedConfiguration* portable, ConfigurationImportedAtomInput[] atoms, ConfigurationAtomValueInput[] values,
+	bool mayClimb, out bool retry, out OperationStatus status, out escaped CompilerDiagnosticSet* diagnostics,
+	within allocator)
+{
+	retry = false;
+	diagnostics = null;
+	status = RESOURCE_LIMIT;
+	if (root.logicalUniversePath == null || root.logicalInitialDirectory == null)
+		return null;
+	string logicalRoot = joinBuildFilePath(root.logicalInitialDirectory, buildFileName(path)) finally delete;
+	FileProjectInputs* store = new FileProjectInputs() finally delete;
+	if (logicalRoot == null || store == null)
+		return null;
+	const char[] arguments = options == null ? default : options.arguments();
+	status = collectFileProjectManifest(store, path, logicalRoot, arguments, portable, values, 0);
+	if (status != OK)
+		return null;
+
+	fixed BuildModelInput[BUILD_REQUEST_MAX_INPUTS] views = default;
+	for (uint round = 0; round < BUILD_FILE_MAX_DEPTH; round++)
+	{
+		store.fillViews(views[..store.count]);
+		BuildRequestUniverseResult expanded = expandBuildRequestUniverse(views[..store.count], logicalRoot, portable, values);
+		status = expanded.status;
+		if (!expanded.succeeded())
+		{
+			diagnostics = projectExpansionDiagnostics(expanded, views[..store.count]);
+			releaseBuildRequestFailureTrace(expanded.trace);
+			return null;
+		}
+		BuildRequestUniverse* universe = expanded.universe;
+		finally releaseBuildRequestUniverse(universe);
+
+		uint before = store.count;
+		status = collectFileProjectSources(store, root, universe.getInputs());
+		if (status != OK)
+			return null;
+		if (store.count != before)
+			continue;
+
+		BuildGraphLoadResult loaded = loadBuildGraph(universe.getInputs(), root.logicalUniversePath, null, true);
+		BuildGraph* graph = loaded.graph;
+		status = loaded.status;
+		if (graph == null)
+			return null;
+		if (mayClimb && fileProjectGraphRequiresParent(graph))
+		{
+			retry = true;
+			releaseBuildGraph(graph);
+			return null;
+		}
+
+		fixed ConfigurationDefinitionInput[CONFIGURATION_MAX_DEFINITIONS] definitions = default;
+		uint definitionCount;
+		if (!collectBuildConfigurationDefinitions(graph, definitions[..], out definitionCount))
+		{
+			status = RESOURCE_LIMIT;
+			releaseBuildGraph(graph);
+			return null;
+		}
+		ConfigurationResolveResult configuration = resolveConfiguration(definitions[..definitionCount], atoms);
+		status = collectFileProjectReferences(store, root, graph, configuration.configuration, values);
+		releaseResolvedConfiguration(configuration.configuration);
+		if (status != OK || store.count != before)
+		{
+			releaseBuildGraph(graph);
+			if (status != OK)
+				return null;
+			continue;
+		}
+		if (!loaded.succeeded())
+		{
+			status = loaded.status;
+			diagnostics = projectGraphDiagnostics(graph);
+			releaseBuildGraph(graph);
+			return null;
+		}
+		if (!configuration.succeeded())
+		{
+			status = configuration.status;
+			diagnostics = projectConfigurationDiagnostics(graph, configuration.diagnostic);
+			releaseBuildGraph(graph);
+			return null;
+		}
+		int rootModule = findBuildModule(graph, logicalRoot);
+		const char[] target = options == null ? default : options.requestedTarget();
+		Project* project = rootModule < 0 ? null
+			: captureProject(core, graph, (uint)rootModule, views[..store.count], target, (escaped BuildFileRoot)*root);
+		if (project != null)
+		{
+			status = OK;
+			return project;
+		}
+		status = rootModule < 0 ? INVALID_ARGUMENT : RESOURCE_LIMIT;
+		releaseBuildGraph(graph);
+		return null;
+	}
+	status = RESOURCE_LIMIT;
+	return null;
+}
+
+bool fileProjectGraphRequiresParent(BuildGraph* graph)
+{
+	for (uint index = 0; index < graph.getDiagnosticCount(); index++)
+		if (graph.getDiagnostic(index).code == OUTSIDE_BETA_ROOT)
+			return true;
+	return false;
+}
+
+OperationStatus collectFileProjectManifest(FileProjectInputs* store, string physical, const char[] logical,
+	const char[] arguments, ResolvedConfiguration* configuration, ConfigurationAtomValueInput[] values, uint depth,
+	within allocator)
+{
+	if (store.find(logical) >= 0)
+		return OK;
+	if (depth == BUILD_FILE_MAX_DEPTH)
+		return RESOURCE_LIMIT;
+	uint length;
+	IoError error;
+	string text = readBuildFileText(physical, out length, out error);
+	if (text == null)
+		return fileProjectReadStatus(error);
+	string directory = buildFileParentPath(physical) finally delete;
+	string logicalDirectory = buildFileParentPath(logical) finally delete;
+	if (directory == null || logicalDirectory == null)
+	{
+		delete text;
+		return RESOURCE_LIMIT;
+	}
+	if (arguments.length != 0)
+	{
+		char[] combined = default;
+		if (length < nuint.MAX - 1 && arguments.length <= nuint.MAX - length - 2
+			&& arguments.length <= uint.MAX - length - 1)
+			combined = new char[length + arguments.length + 2];
+		if (combined.elements == null)
+		{
+			delete text;
+			return RESOURCE_LIMIT;
+		}
+		const char[] original = { .elements = text, .length = length };
+		original.copyTo<char>(combined[..length]);
+		combined[length] = '\n';
+		arguments.copyTo<char>(combined[length + 1..length + 1 + arguments.length]);
+		length += (uint)(1 + arguments.length);
+		combined[length] = '\0';
+		delete text;
+		text = (string)combined.elements;
+	}
+	uint rewrittenLength;
+	string rewritten = rewritePhysicalProjectReferences({ .elements = text, .length = length }, directory, out rewrittenLength);
+	if (rewritten != null)
+	{
+		delete text;
+		text = rewritten;
+		length = rewrittenLength;
+	}
+	string retained = normalizeBuildPath(logical);
+	if (retained == null || !store.append(retained, text, length))
+	{
+		delete retained;
+		delete text;
+		return RESOURCE_LIMIT;
+	}
+
+	const char[] view = { .elements = text, .length = length };
+	uint cursor = 0;
+	while (true)
+	{
+		BuildArgumentFileParseResult response;
+		uint next;
+		if (!nextBuildArgumentFile(view, cursor, configuration, values, out response, out next))
+			return OK;
+		cursor = next;
+		if (response.status != OK)
+			continue; // The expander reports the original line with its inclusion trace.
+		string physicalResponse = joinBuildFilePath(directory, response.path) finally delete;
+		string joined = joinBuildFilePath(logicalDirectory, response.path) finally delete;
+		string logicalResponse = joined == null ? null : normalizeBuildPath(joined) finally delete;
+		if (physicalResponse == null || logicalResponse == null)
+			return RESOURCE_LIMIT;
+		OperationStatus collected = collectFileProjectManifest(store, physicalResponse, logicalResponse, default,
+			configuration, values, depth + 1);
+		if (collected != OK && collected != NOT_FOUND)
+			return collected;
+	}
+	return OK;
+}
+
+OperationStatus fileProjectReadStatus(IoError error)
+{
+	if (error == NO_MEMORY)
+		return RESOURCE_LIMIT;
+	return error == NOT_FOUND ? OperationStatus.NOT_FOUND : OperationStatus.FAILED;
+}
+
+OperationStatus collectFileProjectSources(FileProjectInputs* store, BuildFileRoot* root,
+	BuildModelInput[] modules, within allocator)
+{
+	for (uint index = 0; index < modules.length; index++)
+	{
+		BuildModelInput input = modules[index];
+		const char[] path = input.path;
+		if (path.length < 10 || path[path.length - 10..].compareTo(".campbuild") != 0)
+			continue;
+		int slot = store.find(path);
+		if (slot < 0 || store.foundSources[(uint)slot])
+			continue;
+		store.foundSources[(uint)slot] = true;
+		string physical = physicalPathForBuildFile(root, path) finally delete;
+		string physicalDirectory = physical == null ? null : buildFileParentPath(physical) finally delete;
+		string logicalDirectory = buildFileParentPath(path) finally delete;
+		if (physicalDirectory == null || logicalDirectory == null)
+			return RESOURCE_LIMIT;
+		uint cursor = 0;
+		while (true)
+		{
+			string pattern;
+			uint next;
+			if (!nextBuildSourcePattern(input.text, cursor, out pattern, out next))
+				break;
+			finally delete pattern;
+			cursor = next;
+			IoError error;
+			if (!collectBuildFileSourcePattern(pattern, physicalDirectory, logicalDirectory,
+				(source, logical) => appendFileProjectSource(store, source, logical), out error))
+				return fileProjectReadStatus(error);
+		}
+	}
+	return OK;
+}
+
+bool appendFileProjectSource(FileProjectInputs* store, string physical, string logical, within allocator)
+{
+	string path = normalizeBuildPath(logical);
+	if (path == null)
+		return false;
+	if (store.find(path) >= 0)
+	{
+		delete path;
+		return true;
+	}
+	uint length;
+	IoError error;
+	string text = readBuildFileText(physical, out length, out error);
+	if (error != NO_MEMORY && store.append(path, text, length))
+		return true;
+	delete path;
+	delete text;
+	return false;
+}
+
+OperationStatus collectFileProjectReferences(FileProjectInputs* store, BuildFileRoot* root, BuildGraph* graph,
+	ResolvedConfiguration* configuration, ConfigurationAtomValueInput[] values, within allocator)
+{
+	for (uint module = 0; module < graph.getModuleCount(); module++)
+		for (uint index = 0; index < graph.getReferenceCount(module); index++)
+		{
+			string reference = graph.getReference(module, index);
+			if (reference == null || store.find(reference) >= 0)
+				continue;
+			string condition = graph.getReferenceCondition(module, index);
+			if (condition != null)
+			{
+				bool selected;
+				if (configuration == null)
+					continue;
+				if (!configuration.evaluateExpression(condition, values, out selected))
+					return INVALID_ARGUMENT;
+				if (!selected)
+					continue;
+			}
+			string physical = physicalPathForBuildFile(root, reference) finally delete;
+			if (physical == null)
+				continue;
+			OperationStatus status = collectFileProjectManifest(store, physical, reference, default, configuration, values, 0);
+			if (status != OK && status != NOT_FOUND)
+				return status;
+		}
+	return OK;
+}
+
+
+escaped CompilerDiagnosticSet* projectConfigurationDiagnostics(BuildGraph* graph, ConfigurationDiagnostic failure, within allocator)
+{
+	CompilerDiagnosticSet* diagnostics = new CompilerDiagnosticSet();
+	if (diagnostics == null)
+		return null;
+	if (collectCompilerBuildConfigurationDiagnostic(&diagnostics.rows, failure)
+		&& retainProjectDiagnosticPaths(diagnostics, graph))
+		return diagnostics;
+	delete diagnostics;
+	return null;
+}

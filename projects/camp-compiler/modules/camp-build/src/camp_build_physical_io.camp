@@ -1,0 +1,470 @@
+requires (STD_FILE);
+
+namespace Camp;
+
+// The written forms of a `--project-reference` (tix c269, 7705).
+//
+// The bootstrap accepts a path that climbs any number of directories, an absolute path, a directory, a path without
+// `.campbuild`, and a reference with no link kind (dev docs 02, "Project References In Build Files"). The build model
+// reads a relative path to a `.campbuild` file, with `:static`, `:shared` or no link kind. The physical build loader knows the filesystem, so it
+// rewrites every other form to that one as it reads a build file, and the model and everything after it see the
+// canonical text. A reference that cannot be resolved is left as written and the model reports it at its line.
+
+/// Splits a project-reference value into its path and link kind.
+/// @remarks Only a last `:static` or `:shared` is a link kind. A last `:` followed by anything else that is neither a
+/// path nor a drive letter is an invalid kind, which the build model reports, so [valid] is false and the value is not
+/// rewritten.
+/// - value: The value as written.
+/// - path: Receives the path part.
+/// - link: Receives the link kind, empty when none is written.
+/// - valid: Receives false for an invalid link kind.
+internal void splitPhysicalProjectReference(
+	const char[] value,
+	out scoped(value) const char[] path,
+	out scoped(value) const char[] link,
+	out bool valid)
+{
+	path = value;
+	link = default;
+	valid = true;
+	nuint colon = nuint.MAX;
+	for (nuint index = 0; index < value.length; index++)
+		if (value[index] == ':')
+			colon = index;
+	if (colon == nuint.MAX)
+		return;
+	const char[] suffix = value[colon + 1..];
+	if (buildTextEqualsIgnoringCase(suffix, "static") || buildTextEqualsIgnoringCase(suffix, "shared"))
+	{
+		path = value[..colon];
+		link = suffix;
+		return;
+	}
+	// A drive letter's colon, and a colon before a path, belong to the path.
+	if (colon == 1 || suffix.length == 0)
+		return;
+	for (nuint index = 0; index < suffix.length; index++)
+		if (isBuildFilePathSeparator(suffix[index]))
+			return;
+	valid = false;
+}
+
+/// Joins up to four texts into one owned text.
+internal escaped string concatBuildFileText(
+	const char[] first,
+	const char[] second,
+	const char[] third = default,
+	const char[] fourth = default,
+	within allocator)
+{
+	char[] joined = new char[first.length + second.length + third.length + fourth.length + 1];
+	if (joined.elements == null)
+		return null;
+	nuint offset = 0;
+	for (nuint index = 0; index < first.length; index++)
+		joined[offset++] = first[index];
+	for (nuint index = 0; index < second.length; index++)
+		joined[offset++] = second[index];
+	for (nuint index = 0; index < third.length; index++)
+		joined[offset++] = third[index];
+	for (nuint index = 0; index < fourth.length; index++)
+		joined[offset++] = fourth[index];
+	joined[offset] = '\0';
+	return (string)joined.elements;
+}
+
+/// Finds the build file that a project-reference [path] names, as the bootstrap does.
+/// @remarks The path is a file, a path whose `.campbuild` file exists, or a directory. A directory resolves to the
+/// build file named for it, else to its only `.campbuild` file. The result is absolute, with `/` separators.
+/// - directory: The directory of the build file that holds the reference.
+/// - path: The path as written, without a link kind.
+/// - working: The current directory, against which a relative [directory] is taken.
+/// @returns The build file, or null when none is found.
+public escaped string resolvePhysicalProjectReference(
+	const char[] directory,
+	const char[] path,
+	const char[] working,
+	within allocator)
+{
+	string joined = buildFilePathIsRooted(path) ? copyBuildText(path) : joinBuildFilePath(directory, path);
+	string absolute = joined == null ? null : lexicalBuildFilePath(working, joined);
+	delete joined;
+	if (absolute == null)
+		return null;
+	bool isDirectory = FileSystem.isDirectory(absolute);
+	if (!isDirectory && FileSystem.exists(absolute))
+		return absolute;
+	if (!isDirectory)
+	{
+		const char[] name = buildFileName(absolute);
+		bool hasExtension = false;
+		for (nuint index = 0; index < name.length; index++)
+			if (name[index] == '.')
+				hasExtension = true;
+		if (hasExtension)
+		{
+			delete absolute;
+			return null;
+		}
+		string suffixed = concatBuildFileText(absolute, ".campbuild");
+		delete absolute;
+		if (suffixed != null && FileSystem.exists(suffixed))
+			return suffixed;
+		delete suffixed;
+		return null;
+	}
+	const char[] directoryName = buildFileName(absolute);
+	string preferred = concatBuildFileText(absolute, "/", directoryName, ".campbuild");
+	if (preferred != null && FileSystem.exists(preferred))
+	{
+		delete absolute;
+		return preferred;
+	}
+	delete preferred;
+	string only = null;
+	uint count = 0;
+	try
+	{
+		foreach (string entry in FileSystem.iterateDirectory(absolute))
+		{
+			if (!buildTextEndsWith(entry, ".campbuild"))
+				continue;
+			string candidate = joinBuildFilePath(absolute, entry);
+			if (candidate == null || FileSystem.isDirectory(candidate, noFollow: true))
+			{
+				delete candidate;
+				continue;
+			}
+			count++;
+			if (only == null)
+				only = candidate;
+			else
+				delete candidate;
+		}
+	}
+	catch (IoError listError)
+	{
+		delete only;
+		delete absolute;
+		return null;
+	}
+	delete absolute;
+	if (count != 1)
+	{
+		delete only;
+		return null;
+	}
+	return only;
+}
+
+/// The most project references one build document has rewritten.
+inline uint BUILD_MAX_REWRITTEN_REFERENCES = 256;
+
+/// Rewrites the project references of the build document [text] to the form the build model reads.
+/// @remarks A reference that is already a relative `.campbuild` path is left as it is, with or without a link kind
+/// (the build model reads no link kind as `:static`). An absolute path becomes relative to [physicalDirectory], and a
+/// directory or a path without `.campbuild` becomes the build file it resolves to. A reference that cannot be
+/// resolved keeps its path, so the model reports it where it is written.
+/// - text: The document.
+/// - physicalDirectory: The directory of the document on disk.
+/// - rewrittenLength: Receives the length of the returned text.
+/// @returns The new owned text, or null when no reference changes.
+public escaped string rewritePhysicalProjectReferences(
+	const char[] text,
+	const char[] physicalDirectory,
+	out uint rewrittenLength,
+	within allocator)
+{
+	rewrittenLength = 0;
+	fixed char[2048] workingBuffer = default;
+	nuint workingLength = Env.getCurrentDirectory(buffer: workingBuffer[..]);
+	const char[] working = workingBuffer[..workingLength];
+	fixed string[BUILD_MAX_REWRITTEN_REFERENCES] replacements = default;
+	fixed uint[BUILD_MAX_REWRITTEN_REFERENCES] starts = default;
+	fixed uint[BUILD_MAX_REWRITTEN_REFERENCES] lengths = default;
+	uint count = 0;
+	uint cursor = 0;
+	while (count != BUILD_MAX_REWRITTEN_REFERENCES)
+	{
+		string value = null;
+		TextSpan span = default;
+		uint next = 0;
+		if (!nextBuildProjectReference(text, cursor, out value, out span, out next))
+			break;
+		cursor = next;
+		const char[] path = default;
+		const char[] link = default;
+		bool valid = false;
+		splitPhysicalProjectReference(value, out path, out link, out valid);
+		bool rooted = buildFilePathIsRooted(path);
+		bool buildFile = buildTextEndsWith(path, ".campbuild");
+		if (!valid || path.length == 0 || (!rooted && buildFile))
+		{
+			delete value;
+			continue;
+		}
+		string newPath = null;
+		string resolved = resolvePhysicalProjectReference(physicalDirectory, path, working) finally delete;
+		string directory = lexicalBuildFilePath(working, physicalDirectory) finally delete;
+		if (resolved != null && directory != null)
+			newPath = relativeBuildFilePathBetween(directory, resolved);
+		if (newPath == null)
+			newPath = copyBuildText(path);
+		bool spaced = false;
+		if (newPath != null)
+			for (nuint index = 0; index < newPath.Length; index++)
+				if (newPath[index] == ' ' || newPath[index] == '\t' || newPath[index] == '"')
+					spaced = true;
+		string replacement = null;
+		if (newPath != null && !spaced)
+		{
+			if (link.length == 0)
+				replacement = copyBuildText(newPath);
+			else
+				replacement = concatBuildFileText(newPath, ":", link);
+		}
+		delete newPath;
+		delete value;
+		if (replacement == null)
+			continue;
+		replacements[count] = replacement;
+		starts[count] = span.start;
+		lengths[count] = span.length;
+		count++;
+	}
+	nuint total = text.length;
+	bool changed = false;
+	for (uint index = 0; index < count; index++)
+	{
+		const char[] original = text[starts[index]..starts[index] + lengths[index]];
+		if (buildTextEquals(original, replacements[index]))
+			continue;
+		changed = true;
+		total = total - lengths[index] + replacements[index].Length;
+	}
+	if (!changed)
+	{
+		for (uint index = 0; index < count; index++)
+			delete (escaped string)replacements[index];
+		return null;
+	}
+	char[] rewritten = new char[total + 1];
+	if (rewritten.elements == null)
+	{
+		for (uint index = 0; index < count; index++)
+			delete (escaped string)replacements[index];
+		return null;
+	}
+	nuint offset = 0;
+	nuint copied = 0;
+	for (uint index = 0; index < count; index++)
+	{
+		for (nuint character = copied; character < starts[index]; character++)
+			rewritten[offset++] = text[character];
+		for (nuint character = 0; character < replacements[index].Length; character++)
+			rewritten[offset++] = replacements[index][character];
+		copied = starts[index] + lengths[index];
+		delete (escaped string)replacements[index];
+	}
+	for (nuint character = copied; character < text.length; character++)
+		rewritten[offset++] = text[character];
+	rewritten[offset] = '\0';
+	rewrittenLength = (uint)offset;
+	return (string)rewritten.elements;
+}
+
+/// Reads a physical build or source document and returns its exact byte count.
+public escaped string readBuildFileText(
+	string path,
+	out uint textLength,
+	out IoError resultError,
+	within allocator)
+{
+	textLength = 0;
+	resultError = default;
+	IoError openError = default;
+	FileHandle handle = FileHandle.open(path, READ, OPEN_EXISTING, SHARE_READ, catch openError);
+	if (openError != default)
+	{
+		resultError = openError;
+		return null;
+	}
+	ulong length = handle.getLength(catch resultError);
+	if (resultError != default || length > uint.MAX)
+	{
+		if (resultError == default)
+			resultError = PATH_TOO_LONG;
+		handle.close();
+		return null;
+	}
+	byte[] bytes = new byte[(nuint)length];
+	if (length != 0 && bytes.elements == null)
+	{
+		resultError = NO_MEMORY;
+		handle.close();
+		return null;
+	}
+	nuint read = 0;
+	handle.read(bytes, out read, catch resultError);
+	handle.close();
+	if (resultError != default || read != bytes.length)
+	{
+		if (resultError == default)
+			resultError = IO;
+		delete bytes;
+		return null;
+	}
+	char[] text = new char[bytes.length + 1];
+	if (text.elements == null)
+	{
+		resultError = NO_MEMORY;
+		delete bytes;
+		return null;
+	}
+	for (nuint index = 0; index < bytes.length; index++)
+		text[index] = (char)bytes[index];
+	delete bytes;
+	text[(nuint)length] = '\0';
+	textLength = (uint)length;
+	return (string)text.elements;
+}
+
+/// Maximum nesting of a physical build document, directory scan or graph closure.
+public inline uint BUILD_FILE_MAX_DEPTH = 32;
+
+bool buildFileShouldDescend(const char[] name)
+{
+	return !buildTextEquals(name, "bin") &&
+		!buildTextEquals(name, "cache") &&
+		!buildTextEquals(name, "pub") &&
+		!buildTextEquals(name, "tmp") &&
+		!buildTextEquals(name, ".git");
+}
+
+bool collectBuildFileSourceDirectory(
+	scoped delegate bool(string, string) append,
+	escaped string physicalDirectory,
+	escaped string logicalDirectory,
+	uint depth,
+	out IoError error,
+	within allocator)
+{
+	error = default;
+	if (depth == BUILD_FILE_MAX_DEPTH)
+	{
+		error = PATH_TOO_LONG;
+		return false;
+	}
+	try
+	{
+		foreach (string name in FileSystem.iterateDirectory(physicalDirectory))
+		{
+			// The yielded name borrows the iterator buffer; the owned paths below
+			// survive the recursive call and the name is not used after it.
+			string physicalPath = joinBuildFilePath(physicalDirectory, name);
+			string logicalPath = joinBuildFilePath(logicalDirectory, name);
+			if (physicalPath == null || logicalPath == null)
+			{
+				delete physicalPath;
+				delete logicalPath;
+				error = NO_MEMORY;
+				return false;
+			}
+			// Directory links and reparse points are not traversed.
+			if (FileSystem.isDirectory(physicalPath, noFollow: true))
+			{
+				bool descend = buildFileShouldDescend(name);
+				if (descend && !collectBuildFileSourceDirectory(append, physicalPath, logicalPath, depth + 1, out error))
+				{
+					delete physicalPath;
+					delete logicalPath;
+					return false;
+				}
+				delete physicalPath;
+				delete logicalPath;
+				continue;
+			}
+			if (!buildTextEndsWith(name, ".camp"))
+			{
+				delete physicalPath;
+				delete logicalPath;
+				continue;
+			}
+			if (!append(physicalPath, logicalPath))
+			{
+				delete physicalPath;
+				delete logicalPath;
+				error = NO_MEMORY;
+				return false;
+			}
+			delete physicalPath;
+			delete logicalPath;
+		}
+	}
+	catch (IoError iterationError)
+	{
+		error = iterationError;
+		return false;
+	}
+	return true;
+}
+
+/// Visits the physical and logical names proposed by a source pattern.
+/// @remarks A false visitor result stops enumeration with NO_MEMORY. The visitor borrows both paths for the call.
+public bool collectBuildFileSourcePattern(const char[] patternView,
+	const char[] physicalBuildDirectory, const char[] logicalBuildDirectory,
+	scoped delegate bool(string physical, string logical) append, out IoError error, within allocator)
+{
+	error = default;
+	nuint prefixEnd = patternView.length;
+	bool hasWildcard = false;
+	for (nuint wildcardIndex = 0; wildcardIndex < patternView.length; wildcardIndex++)
+		if (patternView[wildcardIndex] == '*' || patternView[wildcardIndex] == '?')
+		{
+			prefixEnd = wildcardIndex;
+			hasWildcard = true;
+			break;
+		}
+	if (!hasWildcard)
+	{
+		string physicalSourcePath = joinBuildFilePath(physicalBuildDirectory, patternView);
+		string logicalSourcePath = joinBuildFilePath(logicalBuildDirectory, patternView);
+		bool appended = physicalSourcePath != null && logicalSourcePath != null;
+		if (appended && FileSystem.exists(physicalSourcePath))
+		{
+			appended = append(physicalSourcePath, logicalSourcePath);
+		}
+		delete physicalSourcePath;
+		delete logicalSourcePath;
+		if (!appended)
+		{
+			error = NO_MEMORY;
+			return false;
+		}
+		return true;
+	}
+	nuint directoryEnd = nuint.MAX;
+	for (nuint directoryIndex = 0; directoryIndex < prefixEnd; directoryIndex++)
+		if (isBuildFilePathSeparator(patternView[directoryIndex]))
+			directoryEnd = directoryIndex;
+	string physicalSourceDirectory = directoryEnd == nuint.MAX
+		? copyBuildText(physicalBuildDirectory)
+		: joinBuildFilePath(physicalBuildDirectory, patternView[..directoryEnd]);
+	string logicalSourceDirectory = directoryEnd == nuint.MAX
+		? copyBuildText(logicalBuildDirectory)
+		: joinBuildFilePath(logicalBuildDirectory, patternView[..directoryEnd]);
+	if (physicalSourceDirectory == null || logicalSourceDirectory == null)
+	{
+		delete physicalSourceDirectory;
+		delete logicalSourceDirectory;
+		error = NO_MEMORY;
+		return false;
+	}
+	bool collected = collectBuildFileSourceDirectory(append, physicalSourceDirectory,
+		logicalSourceDirectory, 0, out error);
+	delete physicalSourceDirectory;
+	delete logicalSourceDirectory;
+	if (!collected)
+		return false;
+	return true;
+}
