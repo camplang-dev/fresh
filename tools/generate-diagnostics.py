@@ -5,6 +5,8 @@ Usage: tools/generate-diagnostics.py [--check]
 
 Reads projects/camp-compiler/diagnostics/diagnostics.def, the one table every compiler diagnostic
 is declared in (its header describes the format), and writes
+  - modules/camp-diagnostics/src/camp_diagnostic_catalog.camp
+  - modules/camp-diagnostics/src/camp_diagnostic_frontend_maps.camp
   - modules/camp-service/src/camp_service_diagnostic_table.camp
   - modules/camp-semantics/src/camp_body_diagnostic_codes.camp
   - modules/camp-semantics/src/camp_signature_diagnostic_codes.camp
@@ -28,6 +30,9 @@ FORMS = {'name': 'NAME', 'namespace': 'NAMESPACE', 'qualified': 'QUALIFIED_NAMES
 SOURCES = {'subject': 'SUBJECT', 'other': 'OTHER_SUBJECT', 'detail': 'DETAIL'}
 
 SERVICE_FILE = 'camp-service/src/camp_service_diagnostic_table.camp'
+CATALOG_FILE = 'camp-diagnostics/src/camp_diagnostic_catalog.camp'
+FRONTEND_MAPS_FILE = 'camp-diagnostics/src/camp_diagnostic_frontend_maps.camp'
+FRONTEND_DIAGNOSTICS = ('lexer', 'parser', 'configuration', 'request')
 
 # One stage enumeration generated from the table. `visibility` is how the enum is declared.
 STAGES = {
@@ -291,7 +296,7 @@ def stage_file(stage, members):
     return ''.join(out)
 
 
-def service_file(shared, diagnostics, members):
+def catalog_file(shared, diagnostics):
     out = ['namespace Camp;\n\n', GENERATED, '\n']
     out.append(doc(SERVICE_CODE_DOC))
     out.append('export enum CompilerDiagnosticCode\n{\n')
@@ -305,17 +310,17 @@ def service_file(shared, diagnostics, members):
         out.append('\t%s = %d,\n' % (name, ordinal))
     out.append('}\n\n')
     out.append('/// The ordinal of the last `CompilerDiagnosticCode`, for the completeness check of the catalog.\n'
-               'internal inline uint LAST_COMPILER_DIAGNOSTIC_CODE = %d;\n\n' % (len(diagnostics) - 1))
+               'public inline uint LAST_COMPILER_DIAGNOSTIC_CODE = %d;\n\n' % (len(diagnostics) - 1))
     # Numbers from 1000 up are the explicit, sparse ranges of parallel bug-fix work, so the dense run ends below them.
     out.append('/// The ordinal of the last dense `CompilerDiagnosticMessage` (those below 1000), for the completeness check of the catalog.\n'
-               'internal inline uint LAST_COMPILER_DIAGNOSTIC_MESSAGE = %d;\n\n' % max(o for o, _ in named if o < 1000))
+               'public inline uint LAST_COMPILER_DIAGNOSTIC_MESSAGE = %d;\n\n' % max(o for o, _ in named if o < 1000))
     out.append('/// Returns the catalog entry of `code`, or an entry with an empty name for a code the catalog\n'
                '/// does not know.\n')
     # Keep each generated entry switch bounded as the catalog grows.
     entries_per_switch = 256
     entry_groups = [diagnostics[start:start + entries_per_switch]
                     for start in range(0, len(diagnostics), entries_per_switch)]
-    out.append('internal CompilerDiagnosticEntry compilerDiagnosticEntry(CompilerDiagnosticCode code)\n{\n')
+    out.append('public CompilerDiagnosticEntry compilerDiagnosticEntry(CompilerDiagnosticCode code)\n{\n')
     for index in range(1, len(entry_groups)):
         out.append('\tif ((uint)code < %du)\n\t\treturn compilerDiagnosticEntryGroup%d(code);\n'
                    % (index * entries_per_switch, index - 1))
@@ -329,18 +334,26 @@ def service_file(shared, diagnostics, members):
         out.append('\t\tdefault: return { NONE, "", "", ERROR };\n\t}\n}\n')
     out.append('\n/// Returns the text of a message template that has one fixed wording, or an empty string for a template\n'
                '/// whose text the caller builds.\n')
-    out.append('internal const char[] compilerMessageText(CompilerDiagnosticMessage message)\n{\n\tswitch (message)\n\t{\n')
+    out.append('public const char[] compilerMessageText(CompilerDiagnosticMessage message)\n{\n\tswitch (message)\n\t{\n')
     texts = [(ordinal, name, text) for (ordinal, name), text in
              [((m[2], m[0]), m[1]) for m in shared] + [((d['messagenum'][1], d['message']), d['text'])
                                                        for d in diagnostics if d['message']] if text]
     for ordinal, name, text in sorted(texts):
         out.append('\t\tcase %s: return %s;\n' % (name, quote(text)))
     out.append('\t\tdefault: return "";\n\t}\n}\n')
+    return ''.join(out)
+
+
+def diagnostic_maps_file(diagnostics, members, frontend):
+    out = ['namespace Camp;\n\n', GENERATED]
+    visibility = 'public' if frontend else 'internal'
     for entry in MAPS:
         key, stage, enum, function, default, summary = entry[:6]
+        if (key in FRONTEND_DIAGNOSTICS) != frontend:
+            continue
         out.append('\n')
         out.append(doc(summary))
-        out.append('internal CompilerDiagnosticCode %s(%s code)\n{\n\tswitch (code)\n\t{\n' % (function, enum))
+        out.append('%s CompilerDiagnosticCode %s(%s code)\n{\n\tswitch (code)\n\t{\n' % (visibility, function, enum))
         for d in diagnostics:
             for kind, member, _, _ in d['maps']:
                 if kind == key:
@@ -358,7 +371,7 @@ def service_file(shared, diagnostics, members):
             messagefn, messagedefault = entry[6]
             out.append('\n')
             out.append(doc(summary.replace('service diagnostic', 'message template')))
-            out.append('internal CompilerDiagnosticMessage %s(%s code)\n{\n\tswitch (code)\n\t{\n' % (messagefn, enum))
+            out.append('%s CompilerDiagnosticMessage %s(%s code)\n{\n\tswitch (code)\n\t{\n' % (visibility, messagefn, enum))
             for d in diagnostics:
                 for kind, member, _, message in d['maps']:
                     if kind == key:
@@ -388,7 +401,11 @@ def main():
         number(entries)
     number(shared + [d['messagenum'] for d in diagnostics if d['messagenum']])
     check(shared, members, diagnostics)
-    files = {SERVICE_FILE: service_file(shared, diagnostics, members)}
+    files = {
+        CATALOG_FILE: catalog_file(shared, diagnostics),
+        FRONTEND_MAPS_FILE: diagnostic_maps_file(diagnostics, members, frontend=True),
+        SERVICE_FILE: diagnostic_maps_file(diagnostics, members, frontend=False),
+    }
     for stage, (path, _, _, _) in STAGES.items():
         files[path] = stage_file(stage, members)
     stale = []

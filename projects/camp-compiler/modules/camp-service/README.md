@@ -317,9 +317,10 @@ documentation) and maps it to the code. The same holds for `signature`, `type`
 and `symbol`; `constant`, `spec` and `iterator` map an existing member.
 
 Run `tools/generate-diagnostics.py` after editing the table. It writes
-`src/camp_service_diagnostic_table.camp` (the `CompilerDiagnosticCode` and
-`CompilerDiagnosticMessage` enumerations, the catalog `compilerDiagnosticEntry`,
-the message texts `compilerMessageText` and the maps from each stage's own codes) and
+the compiler code and message enums, catalog and message text in
+`../camp-diagnostics/src/camp_diagnostic_catalog.camp`, plus maps from each stage's
+own codes in `../camp-diagnostics/src/camp_diagnostic_frontend_maps.camp` and
+`src/camp_service_diagnostic_table.camp`. It also writes
 one `*_diagnostic_codes.camp` file in `camp-semantics`, `camp-symbols`, `camp-syntax`,
 `camp-build`, `camp-wir` or `camp-lowering` for each stage enumeration;
 `--check` fails when a generated file is stale, and `tools/validate.sh` runs it.
