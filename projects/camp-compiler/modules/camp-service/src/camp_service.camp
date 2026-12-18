@@ -23,6 +23,12 @@ export ConfigurationDefinitionKind;
 export ConfigurationProvenance;
 export ModuleId;
 export CampMetadataSharedTypeUse;
+export CompilerDiagnostic;
+export CompilerDiagnosticArgument;
+export CompilerDiagnosticArgumentKind;
+export CompilerDiagnosticCode;
+export CompilerDiagnosticMessage;
+export CompilerDiagnosticLineColumn;
 
 /// Identifies a stable service-layer diagnostic.
 export enum ServiceDiagnosticCode
@@ -116,141 +122,11 @@ export struct SnapshotUpdateResult
 	public bool hasSnapshot() => this.snapshot != null;
 }
 
-nuint serviceAuditRoots;
-nuint serviceAuditWorkspaces;
-nuint serviceAuditSnapshots;
-
-internal struct ServiceLifetimeAudit
-{
-	nuint roots;
-	nuint workspaces;
-	nuint snapshots;
-}
-
-ServicePolicy selectServicePolicy(CompilerServiceOptions options)
-{
-	ServiceProfileLimits limits = selectServiceProfileLimits(options.profile, options.memoryBudget);
-	return { limits.profile, limits.memoryBudget, limits.workerCount, limits.retainedDocumentLimit,
-		limits.nameIndexEntryLimit, limits.editorCaches, limits.backgroundQueries, limits.debuggerCaches };
-}
-
 internal ServiceDiagnostic makeServiceDiagnostic(
 	ServiceDiagnosticCode code,
 	DocumentId document = (DocumentId)0)
 {
 	return { code, ERROR, { document, default } };
-}
-
-internal escaped class CompilerServiceCore
-{
-	nuint referenceCount;
-	ServicePolicy policy;
-	nuint currentBytes;
-	nuint peakBytes;
-	uint nextSourceId;
-	uint nextVersion;
-
-	TargetCatalog* targetCatalog;
-
-	CompilerServiceCore(
-		ServicePolicy policy,
-		escaped TargetCatalog* targetCatalog,
-		within this.allocator)
-	{
-		this.referenceCount = 1;
-		this.policy = policy;
-		this.currentBytes = sizeof(CompilerServiceCore) + sizeof(CompilerService);
-		this.peakBytes = this.currentBytes;
-		this.nextSourceId = 1;
-		this.nextVersion = 1;
-		this.targetCatalog = targetCatalog;
-		serviceAuditRoots++;
-	}
-
-	~CompilerServiceCore()
-	{
-		releaseCampTargetCatalog(this.targetCatalog);
-		serviceAuditRoots--;
-	}
-
-	internal bool tryRetain()
-	{
-		nuint observed = this.referenceCount;
-		while (true)
-		{
-			if (observed == nuint.MAX)
-				return false;
-			nuint actual = atomicCompareExchange(&this.referenceCount, observed, observed + 1);
-			if (actual == observed)
-				return true;
-			observed = actual;
-		}
-		return false;
-	}
-
-	internal void release()
-	{
-		nuint observed = this.referenceCount;
-		while (observed != 0)
-		{
-			nuint replacement = observed - 1;
-			nuint actual = atomicCompareExchange(&this.referenceCount, observed, replacement);
-			if (actual == observed)
-			{
-				if (replacement == 0)
-					within (this.allocator) delete this;
-				return;
-			}
-			observed = actual;
-		}
-	}
-
-	bool tryReserve(nuint bytes)
-	{
-		if (bytes > this.policy.memoryBudget)
-			return false;
-		nuint observed = this.currentBytes;
-		while (true)
-		{
-			if (observed > this.policy.memoryBudget - bytes)
-				return false;
-			nuint replacement = observed + bytes;
-			nuint actual = atomicCompareExchange(&this.currentBytes, observed, replacement);
-			if (actual == observed)
-			{
-				nuint peak = this.peakBytes;
-				while (peak < replacement)
-				{
-					nuint prior = atomicCompareExchange(&this.peakBytes, peak, replacement);
-					if (prior == peak)
-						break;
-					peak = prior;
-				}
-				return true;
-			}
-			observed = actual;
-		}
-		return false;
-	}
-
-	void releaseBytes(nuint bytes)
-	{
-		nuint observed = this.currentBytes;
-		while (observed >= bytes)
-		{
-			nuint actual = atomicCompareExchange(&this.currentBytes, observed, observed - bytes);
-			if (actual == observed)
-				return;
-			observed = actual;
-		}
-	}
-
-	ServiceMemorySnapshot memory() => {
-		this.policy.memoryBudget,
-		this.currentBytes,
-		this.peakBytes,
-	};
-
 }
 
 escaped class WorkspaceCore
@@ -263,12 +139,12 @@ escaped class WorkspaceCore
 	{
 		this.service = service;
 		this.charge = charge;
-		serviceAuditWorkspaces++;
+		this.service.recordWorkspace(true);
 	}
 
 	~WorkspaceCore()
 	{
-		serviceAuditWorkspaces--;
+		this.service.recordWorkspace(false);
 		if (this.semanticCache != null)
 			within (this.allocator) delete this.semanticCache;
 		this.service.releaseBytes(this.charge);
@@ -279,7 +155,7 @@ escaped class WorkspaceCore
 	{
 		if (this.semanticCache != null)
 			return this.semanticCache;
-		uint maximumPartitions = this.service.policy.retainedDocumentLimit;
+		uint maximumPartitions = this.service.policy().retainedDocumentLimit;
 		if (maximumPartitions == 0)
 			maximumPartitions = 1;
 		if (maximumPartitions > 64)
@@ -320,14 +196,14 @@ escaped class SolutionSnapshotCore
 		for (nuint index = 0; index < bytes.length; index++)
 			this.bytes[index] = bytes[index];
 		this.initialized = true;
-		serviceAuditSnapshots++;
+		this.service.recordSnapshot(true);
 	}
 
 	~SolutionSnapshotCore()
 	{
 		within (this.allocator) delete this.bytes;
 		if (this.initialized)
-			serviceAuditSnapshots--;
+			this.service.recordSnapshot(false);
 		this.service.releaseBytes(this.charge);
 		this.service.release();
 	}
@@ -358,15 +234,15 @@ export escaped class CompilerService
 		CompilerServiceOptions options,
 		within allocator)
 	{
-		ServicePolicy policy = selectServicePolicy(options);
-		nuint baseCharge = sizeof(CompilerServiceCore) + sizeof(CompilerService);
-		if (policy.memoryBudget < baseCharge)
+		ServiceProfileLimits limits = selectServiceProfileLimits(options.profile, options.memoryBudget);
+		nuint baseCharge = CompilerServiceCore.storageSize() + sizeof(CompilerService);
+		if (limits.memoryBudget < baseCharge)
 			return { RESOURCE_LIMIT, null, makeServiceDiagnostic(RESOURCE_BUDGET_EXCEEDED) };
 		TargetCatalogCreateResult catalogResult = TargetCatalog.begin(options.targetCatalog);
 		if (!catalogResult.succeeded())
 			return { catalogResult.status, null, makeServiceDiagnostic(TARGET_CATALOG_FAILED) };
-		CompilerServiceCore* core = new CompilerServiceCore(
-			policy, catalogResult.catalog);
+		CompilerServiceCore* core = CompilerServiceCore.begin(
+			limits, default, catalogResult.catalog, baseCharge);
 		if (core == null)
 		{
 			releaseCampTargetCatalog(catalogResult.catalog);
@@ -393,17 +269,23 @@ export escaped class CompilerService
 	/// Returns the selected finite profile policy.
 	public ServicePolicy policy()
 	{
-		return this.core == null ? default : this.core.policy;
+		if (this.core == null)
+			return default;
+		ServiceProfileLimits limits = this.core.policy();
+		return { limits.profile, limits.memoryBudget, limits.workerCount, limits.retainedDocumentLimit,
+			limits.nameIndexEntryLimit, limits.editorCaches, limits.backgroundQueries, limits.debuggerCaches };
 	}
 
 	/// Returns current and peak service-owned memory charges.
 	public ServiceMemorySnapshot memory()
 	{
-		return this.core == null ? default : this.core.memory();
+		if (this.core == null)
+			return default;
+		return { this.core.policy().memoryBudget, this.core.chargedBytes(), this.core.peakChargedBytes() };
 	}
 
 	/// Borrows the immutable catalog used by this service and all its snapshots.
-	public TargetCatalog* getTargetCatalog() => this.core == null ? null : this.core.targetCatalog;
+	public TargetCatalog* getTargetCatalog() => this.core == null ? null : this.core.targetCatalog();
 
 	/// Creates an independently owned workspace.
 	public WorkspaceCreateResult createWorkspace()
@@ -418,17 +300,17 @@ export escaped class CompilerService
 			this.core.releaseBytes(charge);
 			return { FAILED, null, makeServiceDiagnostic(REFERENCE_LIMIT) };
 		}
-		WorkspaceCore* workspaceCore = within (this.core.allocator) new WorkspaceCore(this.core, charge);
+		WorkspaceCore* workspaceCore = within (this.core.ownerAllocator()) new WorkspaceCore(this.core, charge);
 		if (workspaceCore == null)
 		{
 			this.core.releaseBytes(charge);
 			this.core.release();
 			return { FAILED, null, makeServiceDiagnostic(ALLOCATION_FAILED) };
 		}
-		Workspace* workspace = within (this.core.allocator) new Workspace(workspaceCore);
+		Workspace* workspace = within (this.core.ownerAllocator()) new Workspace(workspaceCore);
 		if (workspace == null)
 		{
-			within (this.core.allocator) delete workspaceCore;
+			within (this.core.ownerAllocator()) delete workspaceCore;
 			return { FAILED, null, makeServiceDiagnostic(ALLOCATION_FAILED) };
 		}
 		return { OK, workspace, default };
@@ -499,14 +381,14 @@ export escaped class CompilerService
 	public escaped CompilationResult compile(
 		CompilationOptions options,
 		CancellationToken* cancellation = null,
-		within Allocator* allocator) => compileProject(this, options, cancellation);
+		within Allocator* allocator) => compileProject(this.core, options, cancellation);
 
 	/// Compiles the same closed project as [compile], with synchronous phase-boundary observation.
 	/// @remarks The observer and its context are borrowed for this call only, including both test-harness passes.
 	/// The result transfers owned compilation or diagnostic objects and borrows no observer state.
 	public escaped CompilationResult compileObserved(CompilationOptions options, CompilationObservePhase observer,
 		void* observerContext, CancellationToken* cancellation = null,
-		within Allocator* allocator) => compileProject(this, options, cancellation, observer, observerContext);
+		within Allocator* allocator) => compileProject(this.core, options, cancellation, observer, observerContext);
 
 	/// Compiles a supplied root `.campbuild` and its closed transient universe.
 	/// @remarks The service creates a workspace, loads the graph, and passes the
@@ -757,9 +639,9 @@ export escaped class Workspace
 			service.releaseBytes(charge);
 			return { FAILED, null, makeServiceDiagnostic(REFERENCE_LIMIT, document) };
 		}
-		SourceId source = (SourceId)service.nextSourceId++;
-		VersionStamp version = (VersionStamp)service.nextVersion++;
-		SolutionSnapshotCore* snapshotCore = within (service.allocator) new SolutionSnapshotCore(
+		SourceId source = service.allocateSourceId();
+		VersionStamp version = service.allocateVersion();
+		SolutionSnapshotCore* snapshotCore = within (service.ownerAllocator()) new SolutionSnapshotCore(
 			service,
 			document,
 			source,
@@ -774,13 +656,13 @@ export escaped class Workspace
 		}
 		if (!snapshotCore.initialized)
 		{
-			within (service.allocator) delete snapshotCore;
+			within (service.ownerAllocator()) delete snapshotCore;
 			return { FAILED, null, makeServiceDiagnostic(ALLOCATION_FAILED, document) };
 		}
-		SolutionSnapshot* snapshot = within (service.allocator) new SolutionSnapshot(snapshotCore);
+		SolutionSnapshot* snapshot = within (service.ownerAllocator()) new SolutionSnapshot(snapshotCore);
 		if (snapshot == null)
 		{
-			within (service.allocator) delete snapshotCore;
+			within (service.ownerAllocator()) delete snapshotCore;
 			return { FAILED, null, makeServiceDiagnostic(ALLOCATION_FAILED, document) };
 		}
 		for (nuint index = 0; index < bytes.length; index++)
@@ -986,14 +868,8 @@ export escaped class SolutionSnapshot
 	}
 
 	/// Borrows the immutable catalog retained by this snapshot's service root.
-	public TargetCatalog* getTargetCatalog() => this.core == null ? null : this.core.service.targetCatalog;
+	public TargetCatalog* getTargetCatalog() => this.core == null ? null : this.core.service.targetCatalog();
 }
-
-internal ServiceLifetimeAudit readServiceLifetimeAudit() => {
-	serviceAuditRoots,
-	serviceAuditWorkspaces,
-	serviceAuditSnapshots,
-};
 
 internal bool tryReserveServiceBytesForTest(CompilerService* service, nuint bytes)
 {
