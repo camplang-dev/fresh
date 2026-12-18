@@ -8,6 +8,7 @@
 #   tools/run-tests.sh scenario cli-03-07     one scenario
 #   tools/run-tests.sh module camp-semantics  one module's unit tests
 #   tools/run-tests.sh changed                unit tests of the modules changed since HEAD (never the golden suite)
+#   tools/run-tests.sh shared-consumer        the Camp client of the shared camp-service library, in its own process (Fresh campc)
 #   tools/run-tests.sh bootstrap 12-1-26      the bootstrap-first check of a golden (tools/bootstrap-golden.sh)
 #   tools/run-tests.sh gate                   everything this host runs; only when steering asks
 #
@@ -26,7 +27,7 @@ log="$logdir/LAST.log"
 failed_groups=0
 passed_lines=()
 
-usage() { sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+usage() { sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 need_tool() { [ -x "$tool" ] || { echo "run-tests: no bootstrap compiler (set CAMP_BOOTSTRAP_TOOL, or write its path in local/bootstrap-tool)" >&2; exit 2; }; }
 
 # campc_test DIR BUILDFILE [campc test options...]: runs one module's tests and records its group lines.
@@ -140,6 +141,18 @@ case "$command" in
 		[ "$found" -eq 1 ] || echo "run-tests: no module with unit tests changed since HEAD"
 		echo "(the golden suite is never part of 'changed'; add the groups your change concerns)"
 		summary ;;
+	shared-consumer)
+		# The client of the shared library builds camp-service as a shared library with the Fresh compiler, so it runs in its
+		# own process with its own time limit (tests/shared_consumer/run.sh) and not inside a module's test harness.
+		fresh="$repo_root/projects/camp-compiler/bin/campc"
+		[ -x "$fresh" ] || { echo "run-tests: no Fresh compiler at $fresh (run tools/build-debug.sh)" >&2; exit 2; }
+		echo "+ $modules/camp-service/tests/shared_consumer/run.sh $fresh" | tee -a "$log"
+		if "$repo_root/$modules/camp-service/tests/shared_consumer/run.sh" "$fresh" >> "$log" 2>&1; then
+			passed_lines+=("shared-consumer: passed")
+		else
+			passed_lines+=("shared-consumer: FAILED"); failed_groups=$((failed_groups + 1)); echo "  full output: $log"
+		fi
+		summary ;;
 	bootstrap)
 		[ $# -eq 1 ] || usage
 		exec "$repo_root/tools/bootstrap-golden.sh" "$1" ;;
@@ -168,6 +181,7 @@ case "$command" in
 		done
 		campc_test "$suite" camp-testsuite.campbuild
 		campc_test "$scenarios" camp-scenarios.campbuild
+		step shared-consumer "$repo_root/$modules/camp-service/tests/shared_consumer/run.sh" "$repo_root/projects/camp-compiler/bin/campc"
 		summary ;;
 	*) usage ;;
 esac
