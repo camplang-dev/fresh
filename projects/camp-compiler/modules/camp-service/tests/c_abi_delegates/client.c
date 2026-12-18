@@ -25,11 +25,11 @@ static int32_t compare_ints(const void *left, const void *right)
 	return *(const int32_t *)left - *(const int32_t *)right;
 }
 
-static uintptr_t failing_writer(void *context, const char *text, uintptr_t length, uint32_t *error)
+static uintptr_t failing_writer(void *context, const char *text, uintptr_t length, DgIoError *error)
 {
 	(void)context;
 	(void)text;
-	*error = 1u;
+	*error = DgIoError_FAILED;
 	return length + 1u;
 }
 
@@ -54,8 +54,8 @@ int main(void)
 	DgPlain plain = { 1, 2 };
 	DgPlain made;
 	uint32_t data[1] = { 10 };
-	uint32_t status = 0;
-	uint32_t error = 0;
+	DgStatus status = DgStatus_OK;
+	DgIoError error = DgIoError_NONE;
 	int32_t left = 1;
 	int32_t right = 2;
 	void *context = NULL;
@@ -74,14 +74,17 @@ int main(void)
 	adder = Dg_makeAdder(&context);
 	failures += adder(context, 3, 4) != 7;
 	failures += Dg_callSinkLocal(9) != 3;
-	failures += Dg_callWriter(failing_writer, NULL, "xy", 2, &error) != 3 || error != 1u;
+	failures += Dg_callWriter(failing_writer, NULL, "xy", 2, &error) != 3 || error != DgIoError_FAILED;
 	failures += Dg_callOut(out_value, NULL) != 41;
 	failures += Dg_takeOpt(optional_value, NULL) != 0;
 	failures += Dg_plainByValue(plain, 3) != 6;
 	made = Dg_makePlain(4, 5);
 	failures += made.a != 4 || made.b != 5;
+	DgHandle handle = Dg_nextHandle(41u);
+	DgTagged tagged = Dg_makeTagged(handle);
+	failures += handle != 42u || tagged.status != DgStatus_BAD || tagged.handle != 42u;
 	Dg_fillStatus(&status);
-	failures += status != 1u;
+	failures += status != DgStatus_BAD;
 	failures += Dg_useConst(data, "lbl", 3) != 13;
 	failures += Dg_useFn(compare_ints, &left, &right) != -1;
 	printf("%s calls=%d failures=%d\n", failures == 0 ? "ok" : "FAILED", calls, failures);

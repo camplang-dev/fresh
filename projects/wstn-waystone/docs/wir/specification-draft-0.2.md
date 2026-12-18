@@ -376,6 +376,12 @@ An enumeration type record contains its tag identity and enumerator constant exp
 
 When the profile requires each enumerator to be representable as `int`, the producer attaches a `REPRESENTABLE(value, c_int)` constraint. Duplicate enumerator values are permitted by C and are not a uniqueness error.
 
+### 9.3.1 Named types
+
+A named type gives a primitive or pointer type a C name without changing its representation, so a public C header can declare `typedef uint32_t Mode;` and write `Mode` in a parameter, return, field or `Mode *` slot where the module declares an enumeration or integer newtype. It is one `TYPES` record of kind `NAMED` (11): `relatedType` is the named `PRIMITIVE` or `POINTER` type (never another named type), the primitive slot is `NONE`, the `countExpr` slot holds the name as a `StringId`, and `firstField`/`fieldCount` select a run of the optional `NAMED_VALUES` section (kind 41). Each `NAMED_VALUES` record is 16 bytes: the owning named type's ID (4), the constant's name as a `StringId` (4) and its signed 64-bit value (8). The producer chooses both names; the format carries no source-language name.
+
+Every named type is a distinct record, so two enumerations over the same primitive stay distinct, and a named type is the type it names for every rule except its name: a register, field or function slot of a named type verifies and executes as the underlying type. The verifier reports `NAMED_TYPE_INVALID` for a name that is zero, a named type over anything but a primitive or pointer, or an enumerator run that is out of range or owned by another type. Binding settles a named type to a copy of its underlying bound type, so nothing after binding sees it. Only a public header writer reads the record, from the image as it was written, to emit the typedef, a guarded `#define` per enumerator and the name wherever the type is used.
+
 ## 9.4 Pointer types
 
 A pointer type is:
@@ -3958,6 +3964,10 @@ Both readers accept exactly 0.9; old images must be rebuilt, without a legacy
 fallback that would treat their missing names as unnamed parameters.
 The same format change includes the typed global-subobject source descriptor and address step (kinds 42 and 43),
 defined in Section 15. A 0.8 reader cannot interpret these records.
+
+Format 0.10 adds the `NAMED` type kind (11) and the optional `NAMED_VALUES` section (kind 41) of Section 9.3.1, so a
+generated C header can name an enumeration or integer newtype. Both readers accept exactly 0.10; old images must be
+rebuilt, without a compatibility path.
 
 ## 48.2 Feature declarations
 

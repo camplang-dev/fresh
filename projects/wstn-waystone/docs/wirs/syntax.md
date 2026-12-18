@@ -59,7 +59,10 @@ This makes a released or compatible section inspectable and round-trippable
 before WIRS has a convenient semantic spelling for it. The core container
 reference names the standard kind numbers.
 
-Format 0.9 requires section 40, `PARAMETERS`, including an empty table for an
+A `NAMED` type (format 0.10, specification section 9.3.1) and the `NAMED_VALUES` section (kind 41) select the
+complete-image lossless form, which keeps both exactly as raw records.
+
+Format 0.9 and later require section 40, `PARAMETERS`, including an empty table for an
 image with no fixed parameters. The complete-image form preserves the table's
 20-byte owner/domain/ordinal/type/name records exactly. Named declaration
 parameters use this lossless form so assembly and disassembly cannot drop names.

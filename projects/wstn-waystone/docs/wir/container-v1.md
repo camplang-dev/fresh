@@ -11,7 +11,7 @@ Producer order is the canonical v1 section order. Padding is zero. The 32-byte
 content hash is SHA-256 over the complete image with bytes 60–91 treated as
 zero, together with the payload of the optional fixed-size `BUILD_RECORD` section below.
 The flags field, directory, padding, and all other section bytes remain in the
-hash domain. This producer and both reader paths use format 0.9. Other format versions are rejected;
+hash domain. This producer and both reader paths use format 0.10. Other format versions are rejected;
 there is no compatibility reader for the former inline function-signature records or build-record-free hash domain. An unknown
 required feature or required section, or a record size a section's kind does not
 allow, rejects the image; an unknown optional section is ignored by an
@@ -185,9 +185,16 @@ during selection rejects the binding. Convention zero in an arm selects the
 target default. A zero convention byte in a type with no arm list retains its
 ordinary fixed default meaning. A fixed-only image omits kind 39 and feature 7.
 
+### Named values
+
+`NAMED_VALUES` (kind 41) is a required semantic section of format 0.10, present only when a named type has enumerators, that holds the enumerators of the
+`NAMED` types in `TYPES` (specification section 9.3.1). Each record is 16 bytes, four-byte-aligned: owner TypeId (4),
+constant name StringId (4) and signed 64-bit value (8). A `NAMED` type selects its run with `firstField` (the zero-based
+index of its first record) and `fieldCount`.
+
 ### Physical parameters
 
-`PARAMETERS` (kind 40) is a required semantic section in every format 0.9
+`PARAMETERS` (kind 40) is a required semantic section in every format 0.9 and 0.10
 image, including an empty table when no retained declaration has parameters.
 Each fixed physical parameter has one 20-byte, four-byte-aligned record:
 
