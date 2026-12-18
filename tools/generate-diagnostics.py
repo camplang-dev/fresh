@@ -35,8 +35,8 @@ CATALOG_FILE = 'camp-diagnostics/src/camp_diagnostic_catalog.camp'
 FRONTEND_MAPS_FILE = 'camp-diagnostics/src/camp_diagnostic_frontend_maps.camp'
 INPUT_DIAGNOSTICS = ('lexer', 'parser', 'configuration', 'request')
 FRONTEND_TABLE = 'camp-frontend/src/camp_frontend_diagnostic_table.camp'
-FRONTEND_DIAGNOSTICS = ('body', 'signature', 'symbol', 'type', 'constant', 'spec', 'iterator')
-SERVICE_DIAGNOSTICS = ('execution', 'session', 'emission', 'lowering')
+FRONTEND_DIAGNOSTICS = ('body', 'signature', 'symbol', 'type', 'constant', 'spec', 'iterator', 'lowering', 'emission')
+SERVICE_DIAGNOSTICS = ('execution', 'session')
 
 # One stage enumeration generated from the table. `visibility` is how the enum is declared.
 STAGES = {

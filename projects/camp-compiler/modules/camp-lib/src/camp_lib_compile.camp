@@ -1,0 +1,269 @@
+namespace Camp;
+
+/// Owns the portable compilation of a captured project revision.
+export escaped class Compilation
+{
+	escaped CampWirModule* module;
+	escaped CompilerDiagnosticSet* notices;
+	ProjectRevision compiledRevision;
+	uint entry;
+
+	internal Compilation(escaped CampWirModule* module, escaped CompilerDiagnosticSet* notices,
+		ProjectRevision revision, uint entry, within this.allocator)
+	{
+		this.module = module;
+		this.notices = notices;
+		this.compiledRevision = revision;
+		this.entry = entry;
+	}
+
+	/// Releases the portable module and its retained diagnostics.
+	export ~Compilation()
+	{
+		releaseCampWirModule(this.module);
+		within (this.allocator) delete this.notices;
+	}
+
+	/// Returns the captured revision used for compilation.
+	export ProjectRevision revision(const this) => this.compiledRevision;
+
+	/// Borrows the Waystone program image until this compilation is released.
+	/// @remarks A declaration-only or codeless project can have no program image.
+	export const Wstn::WirModuleImage* programImage(const this) => borrowCampWirModuleImage(this.module);
+
+	/// Returns the program entry function ID, or zero when the compilation has no entry.
+	export uint entryFunction(const this) => this.entry;
+
+	/// Borrows the compilation's diagnostics until the compilation is released.
+	export const CompilerDiagnosticSet* diagnostics(const this) => this.notices;
+}
+
+internal escaped Compilation* compileCapturedProject(const Project* project, out OperationStatus status,
+	out escaped CompilerDiagnosticSet* diagnostics, within allocator)
+{
+	diagnostics = createCompilerDiagnosticSet();
+	status = RESOURCE_LIMIT;
+	if (diagnostics == null)
+		return null;
+	CampWirModule* module;
+	uint entry;
+	status = compileProjectImage(project, &diagnostics.store, out module, out entry);
+	if (status != OK && status != INCOMPLETE && diagnostics.count() == 0)
+		appendCompilerCatalogDiagnostic(&diagnostics.store,
+			status == INVALID_ARGUMENT ? CompilerDiagnosticCode.SERVICE_INVALID_SOURCE
+			: status == RESOURCE_LIMIT ? CompilerDiagnosticCode.SERVICE_RESOURCE_BUDGET_EXCEEDED
+			: CompilerDiagnosticCode.SEMANTIC_INVALID);
+	if (diagnostics.count() != 0 && !diagnostics.retainBuildGraphPaths(project.graph, project.graph.getDocumentCount()))
+		status = RESOURCE_LIMIT;
+	if (status != OK)
+	{
+		releaseCampWirModule(module);
+		return null;
+	}
+	Compilation* result = new Compilation(module, diagnostics, project.currentRevision, entry);
+	if (result == null)
+	{
+		releaseCampWirModule(module);
+		status = RESOURCE_LIMIT;
+		return null;
+	}
+	diagnostics = null;
+	return result;
+}
+
+OperationStatus compilationOperationStatus(CompilationPhaseOutcome phase)
+{
+	if (phase == CompilationPhaseOutcome.RESOURCE_FAILED)
+		return RESOURCE_LIMIT;
+	if (phase == CompilationPhaseOutcome.CANCELLED)
+		return CANCELLED;
+	return phase == CompilationPhaseOutcome.INVALID_SOURCE ? INVALID_ARGUMENT : FAILED;
+}
+
+OperationStatus compileProjectImage(const Project* project, CompilerDiagnosticStore* diagnostics,
+	out escaped CampWirModule* module, out uint entryFunction, within Allocator* allocator)
+{
+	module = null;
+	entryFunction = 0;
+	BuildGraph* graph = project.graph;
+	BuildModuleDescriptor root = graph.getModule(project.rootModule);
+	TargetCatalog* catalog = project.core.targetCatalog();
+	ResolvedConfiguration* configuration = project.configuration;
+	if (projectNeedsCompiledProviders(graph, configuration))
+		return INCOMPLETE;
+	SemanticNaturalRange naturalRange = readCompilationNaturalRange(graph, root.buildPath);
+	if (!naturalRange.isValid())
+	{
+		appendCompilerCatalogDiagnostic(diagnostics, BUILD_NATURAL_RANGE_INVALID);
+		return FAILED;
+	}
+	CompilationSources sources = { .ownerAllocator = allocator };
+	finally sources.release();
+	uint documentCount = graph.getSourceCount() > project.inputs.length ? graph.getSourceCount() : (uint)project.inputs.length;
+	if (!sources.allocateDocuments(documentCount))
+		return RESOURCE_LIMIT;
+	CompilationAvailabilityOptions availability = { graph, root.buildPath };
+	prepareCompilationRequirement(&sources, catalog, &availability);
+	CompilationSourceOptions input = { graph, project.inputs };
+	OperationStatus parsed = parseCompilationSources(&sources, &input, root, diagnostics, null, null);
+	if (parsed != OK)
+		return parsed;
+	SymbolIndexInput[] documents = sources.inputs[..sources.treeCount];
+	SymbolIndexBuildResult indexed = SymbolIndex.build(documents);
+	if (!indexed.succeeded())
+		return FAILED;
+	SymbolIndex* symbols = indexed.index;
+	finally releaseSymbolIndex(symbols);
+	bool invalidExtension;
+	bool nativeNamesFailed;
+	CompilationPhaseOutcome phase = checkCompilationSymbols(diagnostics, documents, symbols, out invalidExtension, out nativeNamesFailed);
+	if (phase != CompilationPhaseOutcome.CONTINUE)
+		return compilationOperationStatus(phase);
+	if (reportUndecidedCompilationRequirement(diagnostics, symbols))
+		return FAILED;
+	uint valueCapacity = configuration.getImportedAtomCount() + configuration.getFlagCount() + 1;
+	SyntaxConfigurationValue[] values = new SyntaxConfigurationValue[valueCapacity] finally delete;
+	SyntaxConfigurationValue[] proof = new SyntaxConfigurationValue[valueCapacity] finally delete;
+	SyntaxConfigurationValue[] production = new SyntaxConfigurationValue[valueCapacity] finally delete;
+	if (values.elements == null || proof.elements == null || production.elements == null)
+		return RESOURCE_LIMIT;
+	uint valueCount;
+	OperationStatus configurationStatus = collectPortableAvailabilityValues(configuration, false, values, out valueCount);
+	if (configurationStatus != OK)
+		return configurationStatus;
+	SemanticTypeSystem* types = SemanticTypeSystem.begin() finally delete;
+	if (types == null)
+		return RESOURCE_LIMIT;
+	configurationStatus = configurePortableTypeSystem(types, configuration, catalog, values[..valueCount],
+		sources.moduleRequirement[..sources.moduleRequirementLength], naturalRange);
+	if (configurationStatus != OK)
+		return configurationStatus;
+	SymbolIndexBuildResult predeclared = predeclareIteratorStates(types, documents, symbols);
+	if (!predeclared.succeeded())
+		return RESOURCE_LIMIT;
+	releaseSymbolIndex(symbols);
+	symbols = predeclared.index;
+	SemanticConstantSet* constants;
+	bool declarationsFailed;
+	phase = bindCompilationDeclarations(types, documents, default, diagnostics, symbols, null,
+		out constants, out declarationsFailed);
+	finally releaseSemanticConstantSet(constants);
+	if (phase != CompilationPhaseOutcome.CONTINUE)
+		return compilationOperationStatus(phase);
+	PublishedModuleRequirement published = default;
+	finally published.release();
+	SemanticAvailabilityAnalysis* analyzed;
+	bool availabilityFailed;
+	phase = analyzeCompilationAvailability(&sources, diagnostics, symbols, &availability, values[..valueCount], proof,
+		&published, out analyzed, out availabilityFailed);
+	finally releaseSemanticAvailabilityAnalysis(analyzed);
+	if (phase != CompilationPhaseOutcome.CONTINUE)
+		return compilationOperationStatus(phase);
+	if (reportUndecidedCompilationRequirement(diagnostics, symbols))
+		return FAILED;
+	SemanticSignatureSet* signatures;
+	uint authoredCount;
+	bool overloadFailed;
+	bool lifecycleFailed;
+	bool shared = project.requestedArtifact == BuildArtifact.SHARED_LIBRARY;
+	phase = bindCompilationSignatures(types, constants, documents, diagnostics, configuration, symbols,
+		values[..valueCount], graph, shared ? root.id : default, out signatures, out authoredCount,
+		out overloadFailed, out lifecycleFailed);
+	finally releaseSemanticSignatureSet(signatures);
+	if (phase != CompilationPhaseOutcome.CONTINUE)
+		return compilationOperationStatus(phase);
+	if (declarationsFailed || availabilityFailed || invalidExtension)
+		return FAILED;
+	AbiExpansion* expansion;
+	phase = expandCompilationAbi(signatures, types, documents, diagnostics, symbols, root.id,
+		root.apiOnly ? root.id : default, values[..valueCount], out expansion);
+	finally releaseAbiExpansion(expansion);
+	if (phase != CompilationPhaseOutcome.CONTINUE)
+		return compilationOperationStatus(phase);
+	if (nativeNamesFailed || lifecycleFailed)
+		return FAILED;
+	if (root.apiOnly)
+		return overloadFailed ? FAILED : OK;
+	SymbolIndex* expanded = expansion.getSemanticSymbols();
+	uint[] omitted = compilationFindOmittedSignatures(&sources, signatures, expanded, false,
+		values[..valueCount], production) finally delete;
+	bool explicitWithin = compilationDefaultsToExplicitWithin(graph, root.buildPath, signatures, authoredCount);
+	CompilerBodyDiagnosticContext bodyContext = { diagnostics, expansion, types, signatures, documents, sources.treeCount };
+	SemanticBodyAnalysis* bodies;
+	bool deferred;
+	phase = bindCompilationBodies(&bodyContext, constants, authoredCount, omitted, explicitWithin,
+		sources.moduleRequirement[..sources.moduleRequirementLength], out bodies, out deferred);
+	finally releaseSemanticBodyAnalysis(bodies);
+	if (phase != CompilationPhaseOutcome.CONTINUE)
+		return compilationOperationStatus(phase);
+	if (overloadFailed)
+		return FAILED;
+	bool library = shared || project.requestedArtifact == BuildArtifact.STATIC_LIBRARY;
+	bool executable = project.requestedArtifact == BuildArtifact.EXECUTABLE;
+	if (project.requestedArtifact == BuildArtifact.DEFAULT)
+	{
+		library = compilationBuildsLibrary(graph, root.buildPath);
+		executable = compilationBuildsExecutable(graph, root.buildPath);
+	}
+	CompilationEntry entry;
+	if (!selectCompilationRootEntry(diagnostics, graph, root, types, signatures, expanded, (uint)project.inputs.length,
+		!executable, library, out entry))
+		return FAILED;
+	SemanticBodyAnalysis* activeBodies;
+	phase = layOutCompilationIterators(&bodyContext, constants, bodies, values[..valueCount], out activeBodies);
+	bodies = activeBodies;
+	if (phase != CompilationPhaseOutcome.CONTINUE)
+		return compilationOperationStatus(phase);
+	bool complete = entry.signature.isNone() || compilationHasConditionalSymbols(expanded);
+	CompilationLoweringOptions lowering = { graph, default, default, 0, complete };
+	CompilationLoweringResult lowered;
+	phase = lowerCompilation(&bodyContext, constants, bodies, &lowering, entry, values[..valueCount], omitted, out lowered);
+	LoweringFragment* fragment = lowered.fragment finally delete;
+	if (phase != CompilationPhaseOutcome.CONTINUE)
+		return compilationOperationStatus(phase);
+	if (deferred)
+		return FAILED;
+	if (lowered.codeless)
+		return OK;
+	CompilationEmissionOptions emission = { graph, root.buildPath, default, naturalRange, complete, false,
+		project.verifyOutput, shared, false };
+	phase = emitCompilationModule(&bodyContext, &sources, configuration, &published, fragment, entry, &emission, null, out module);
+	if (phase != CompilationPhaseOutcome.CONTINUE)
+		return compilationOperationStatus(phase);
+	if (!entry.signature.isNone() && !library)
+		entryFunction = module.getEntryFunctionId();
+	return OK;
+}
+
+// Require the selected interface for edges whose definitions belong to a different image.
+bool projectNeedsCompiledProviders(BuildGraph* graph, ResolvedConfiguration* configuration)
+{
+	fixed ConfigurationAtomValueInput[128] imported = default;
+	uint atomCount = configuration.getImportedAtomCount();
+	if (atomCount > imported.length)
+		return true;
+	for (uint atom = 0; atom < atomCount; atom++)
+		imported[atom] = { configuration.getImportedAtomName(atom), false };
+	for (uint module = 0; module < graph.getModuleCount(); module++)
+	{
+		for (uint edge = 0; edge < graph.getReferenceCount(module); edge++)
+		{
+			if (graph.getReferenceMode(module, edge) == DependencyLinkMode.STATIC)
+				continue;
+			string condition = graph.getReferenceCondition(module, edge);
+			bool selected;
+			if (condition == null || (configuration.evaluateExpression(condition, imported[..atomCount], out selected) && selected))
+				return true;
+		}
+		for (uint directive = 0; directive < graph.getDirectiveCount(module); directive++)
+		{
+			BuildDirectiveDescriptor input = graph.getDirective(module, directive);
+			if (input.kind != BuildDirectiveKind.WIR_REFERENCE && input.kind != BuildDirectiveKind.PACKAGE_REFERENCE)
+				continue;
+			bool selected;
+			if (!input.hasCondition() || (configuration.evaluateExpression(input.condition, imported[..atomCount], out selected) && selected))
+				return true;
+		}
+	}
+	return false;
+}

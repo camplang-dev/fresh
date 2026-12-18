@@ -853,3 +853,244 @@ bool collectCompilationSymbolDiagnostics(
 	return true;
 }
 
+// A member declared inside a struct, class or interface.
+bool compilationSymbolIsTypeMember(SymbolIndex* symbols, SymbolDescriptor symbol)
+{
+	if (symbol.kind != SymbolKind.MEMBER || (uint)symbol.owner == 0)
+		return false;
+	SymbolKind owner = symbols.getSymbol((uint)symbol.owner - 1).kind;
+	return owner == SymbolKind.STRUCT || owner == SymbolKind.CLASS || owner == SymbolKind.INTERFACE;
+}
+
+// The declaration index retains tentative name collisions for lifecycle
+// spelling, explicit overloads, and receiver-qualified static extensions;
+// those are not duplicate source declarations.
+bool compilationSymbolIsDestructor(
+	SymbolDescriptor symbol,
+	SymbolIndexInput[] inputs)
+{
+	if (symbol.kind != SymbolKind.MEMBER || symbol.nameSpan.start == 0)
+		return false;
+	for (uint inputIndex = 0; inputIndex < inputs.length; inputIndex++)
+	{
+		if (inputs[inputIndex].document != symbol.document)
+			continue;
+		fixed char[1] preceding = default;
+		uint required = 0;
+		return inputs[inputIndex].tree.copySource(
+			{ symbol.nameSpan.start - 1, 1 }, preceding[..], out required) == OK
+			&& preceding[0] == '~';
+	}
+	return false;
+}
+
+bool compilationDuplicateIsLifecyclePair(
+	SymbolIndex* symbols,
+	SymbolDiagnostic diagnostic,
+	SymbolIndexInput[] inputs)
+{
+	if ((uint)diagnostic.symbol == 0 || (uint)diagnostic.relatedSymbol == 0)
+		return false;
+	SymbolDescriptor first = symbols.getSymbol((uint)diagnostic.symbol - 1);
+	SymbolDescriptor second = symbols.getSymbol((uint)diagnostic.relatedSymbol - 1);
+	return first.kind == SymbolKind.MEMBER && second.kind == SymbolKind.MEMBER
+		&& first.owner == second.owner
+		&& compilationSymbolIsDestructor(first, inputs)
+			!= compilationSymbolIsDestructor(second, inputs);
+}
+
+/// Reports whether [symbol] is a constructor declared outside its type, which has its own diagnostic
+/// instead of a duplicate-name report against the type's real constructor.
+bool compilationSymbolIsOutOfScopeConstructor(SymbolIndex* symbols, SymbolId symbol)
+{
+	for (uint index = 0; index < symbols.getDiagnosticCount(); index++)
+	{
+		SymbolDiagnostic diagnostic = symbols.getDiagnostic(index);
+		if (diagnostic.symbol == symbol
+			&& diagnostic.code == SymbolDiagnosticCode.OUT_OF_SCOPE_CONSTRUCTOR)
+			return true;
+	}
+	return false;
+}
+
+bool compilationDuplicateIsDistinctStaticExtension(
+	SymbolIndex* symbols,
+	SymbolDiagnostic diagnostic)
+{
+	if ((uint)diagnostic.symbol == 0 || (uint)diagnostic.relatedSymbol == 0)
+		return false;
+	SymbolDescriptor first = symbols.getSymbol((uint)diagnostic.symbol - 1);
+	SymbolDescriptor second = symbols.getSymbol((uint)diagnostic.relatedSymbol - 1);
+	// Extension-style callables are named after their receiver, so the same name on two
+	// receivers is two declarations.
+	return ((first.declarationForm == SymbolDeclarationForm.OUT_OF_SCOPE_STATIC_MEMBER
+			&& second.declarationForm == SymbolDeclarationForm.OUT_OF_SCOPE_STATIC_MEMBER)
+		|| (first.declarationForm == SymbolDeclarationForm.TOP_LEVEL_RECEIVER
+			&& second.declarationForm == SymbolDeclarationForm.TOP_LEVEL_RECEIVER))
+		&& first.nativeName.compareTo(second.nativeName) != 0;
+}
+
+bool compilationDuplicateIsOverloadFamily(
+	SymbolIndex* symbols,
+	SymbolDiagnostic diagnostic)
+{
+	if ((uint)diagnostic.symbol == 0 || (uint)diagnostic.relatedSymbol == 0)
+		return false;
+	SymbolDescriptor first = symbols.getSymbol((uint)diagnostic.symbol - 1);
+	SymbolDescriptor second = symbols.getSymbol((uint)diagnostic.relatedSymbol - 1);
+	// A name shared by an overload member and an ordinary declaration is a mixed family, which
+	// the signature check reports at both declarations.
+	return first.kind == SymbolKind.OVERLOAD || second.kind == SymbolKind.OVERLOAD;
+}
+
+/// Reports a native symbol collision at [location], unless a collision is already reported at that position.
+bool appendCompilationNativeCollision(
+	CompilerDiagnosticStore* diagnostics,
+	SymbolIndex* symbols,
+	SourceLocation location,
+	SourceLocation other,
+	SymbolId first,
+	SymbolId second)
+{
+	if ((uint)location.document == 0)
+		return true;
+	for (uint index = 0; index < diagnostics.count(); index++)
+	{
+		CompilerDiagnostic existing = default;
+		if (diagnostics.read(index, out existing)
+			&& existing.message == CompilerDiagnosticMessage.NATIVE_NAME_COLLISION
+			&& existing.primary.document == location.document
+			&& existing.primary.span.start == location.span.start)
+			return true;
+	}
+	SymbolDescriptor declaration = symbols.getSymbol((uint)first - 1);
+	if (declaration.document != location.document || declaration.nameSpan.start != location.span.start)
+	{
+		SymbolId swap = first;
+		first = second;
+		second = swap;
+		declaration = symbols.getSymbol((uint)first - 1);
+	}
+	return appendCompilerCatalogDiagnostic(diagnostics, SEMANTIC_NATIVE_NAME_COLLISION, location, other,
+		compilationNamespaceArgument(symbols, first, true),
+		compilationNamespaceArgument(symbols, second, true),
+		thirdArgument: compilationTextArgument(symbols.getNativeCollisionName(declaration.id)));
+}
+
+// Turns the declaration index's diagnostics into build diagnostics; duplicates and out-of-scope constructors fail the build.
+public CompilationPhaseOutcome checkCompilationSymbols(
+	CompilerDiagnosticStore* diagnostics,
+	SymbolIndexInput[] inputs,
+	SymbolIndex* symbols,
+	out bool invalidExtensionDeclaration,
+	out bool nativeNamesFailed,
+	within Allocator* allocator)
+{
+	invalidExtensionDeclaration = false;
+	nativeNamesFailed = false;
+	bool duplicateDeclaration = false;
+	bool outOfScopeConstructor = false;
+	for (uint diagnosticIndex = 0; diagnosticIndex < symbols.getDiagnosticCount();
+		diagnosticIndex++)
+	{
+		SymbolDiagnostic diagnostic = symbols.getDiagnostic(diagnosticIndex);
+		if (diagnostic.code == SymbolDiagnosticCode.INVALID_EXTENSION_FIELD
+			|| diagnostic.code == SymbolDiagnosticCode.INVALID_EXTENSION_DECLARATION
+			|| diagnostic.code == SymbolDiagnosticCode.OUT_OF_SCOPE_CONSTRUCTOR)
+		{
+			invalidExtensionDeclaration = true;
+			if (diagnostic.code == SymbolDiagnosticCode.OUT_OF_SCOPE_CONSTRUCTOR)
+				outOfScopeConstructor = true;
+			if (!appendCompilerUniqueDiagnostic(diagnostics,
+				compilationSymbolDiagnosticCode(diagnostic.code),
+				compilerDiagnosticEntry(compilationSymbolDiagnosticCode(diagnostic.code)).message,
+				diagnostic.location))
+			{
+				return CompilationPhaseOutcome.RESOURCE_FAILED;
+			}
+			continue;
+		}
+		if (diagnostic.code == SymbolDiagnosticCode.RESERVED_ATOMIC_NAME)
+		{
+			if (!appendCompilerCatalogDiagnostic(diagnostics, SEMANTIC_INVALID_ATOMIC_DECLARATION, diagnostic.location))
+				return CompilationPhaseOutcome.RESOURCE_FAILED;
+			continue;
+		}
+		if (diagnostic.code == SymbolDiagnosticCode.NATIVE_NAME_COLLISION
+			&& compilationSymbolIsOutOfScopeConstructor(symbols, diagnostic.symbol))
+			continue;
+		if (diagnostic.code == SymbolDiagnosticCode.NATIVE_NAME_COLLISION)
+		{
+			nativeNamesFailed = true;
+			SourceLocation reportAt = diagnostic.location;
+			SourceLocation relatedTo = diagnostic.related;
+			// Top-level declarations are checked before the members of a type: a member that shares a
+			// native symbol with a top-level declaration is reported at the member, whichever comes first.
+			if ((uint)diagnostic.symbol != 0 && (uint)diagnostic.relatedSymbol != 0)
+			{
+				SymbolDescriptor primary = symbols.getSymbol((uint)diagnostic.symbol - 1);
+				SymbolDescriptor other = symbols.getSymbol((uint)diagnostic.relatedSymbol - 1);
+				if (compilationSymbolIsTopLevel(symbols, primary) && compilationSymbolIsTypeMember(symbols, other))
+				{
+					reportAt = diagnostic.related;
+					relatedTo = diagnostic.location;
+				}
+			}
+			// A declaration of a referenced module is only a projected interface: the error belongs to the
+			// declaration of this project that collides with it.
+			if (symbols.isDeclarationOnly(reportAt.document) && !symbols.isDeclarationOnly(relatedTo.document))
+			{
+				SourceLocation swap = reportAt;
+				reportAt = relatedTo;
+				relatedTo = swap;
+			}
+			// A collision is reported at every declaration involved, a referenced module's included: the
+			// declaration of this project first, then the other side.
+			if (!appendCompilationNativeCollision(diagnostics, symbols, reportAt, relatedTo,
+				diagnostic.symbol, diagnostic.relatedSymbol)
+				|| !appendCompilationNativeCollision(diagnostics, symbols, relatedTo, reportAt,
+					diagnostic.symbol, diagnostic.relatedSymbol))
+			{
+				return CompilationPhaseOutcome.RESOURCE_FAILED;
+			}
+			continue;
+		}
+		if (diagnostic.code != SymbolDiagnosticCode.DUPLICATE_NAME
+			|| compilationSymbolIsOutOfScopeConstructor(symbols, diagnostic.symbol)
+			|| compilationDuplicateIsLifecyclePair(symbols, diagnostic,
+				inputs)
+			|| compilationDuplicateIsDistinctStaticExtension(symbols, diagnostic)
+			|| compilationDuplicateIsOverloadFamily(symbols, diagnostic))
+			continue;
+		duplicateDeclaration = true;
+		SourceLocation duplicateAt = diagnostic.location;
+		SourceLocation duplicateOf = diagnostic.related;
+		if (symbols.isDeclarationOnly(duplicateAt.document) && !symbols.isDeclarationOnly(duplicateOf.document))
+		{
+			SourceLocation swap = duplicateAt;
+			duplicateAt = duplicateOf;
+			duplicateOf = swap;
+		}
+		if (!appendCompilerCatalogDiagnostic(diagnostics,
+			SEMANTIC_DUPLICATE_DECLARATION,
+			duplicateAt, duplicateOf))
+		{
+			return CompilationPhaseOutcome.RESOURCE_FAILED;
+		}
+	}
+	if (duplicateDeclaration || outOfScopeConstructor)
+		return CompilationPhaseOutcome.FAILED;
+	return CompilationPhaseOutcome.CONTINUE;
+}
+
+// Reports the declaration whose requirement could not be decided because of the 16-atom limit.
+public bool reportUndecidedCompilationRequirement(CompilerDiagnosticStore* diagnostics, SymbolIndex* symbols)
+{
+	SymbolId undecided = symbols.findUndecidedAvailability();
+	if ((uint)undecided == 0)
+		return false;
+	SymbolDescriptor symbol = symbols.getSymbol((uint)undecided - 1);
+	appendCompilerCatalogDiagnostic(diagnostics, SEMANTIC_REQUIREMENT_TOO_COMPLEX,
+		{ symbol.document, symbol.nameSpan });
+	return true;
+}

@@ -1,0 +1,1248 @@
+namespace Camp;
+
+// How reporting one body diagnostic affects the build.
+public enum BodyDiagnosticOutcome
+{
+	// A warning, or a code that is not reported as a build diagnostic.
+	NONE,
+	// An error that fails the build once every body has been analyzed.
+	ERROR,
+	// An error reported now whose failure waits until lowering has also run.
+	DEFERRED,
+}
+
+/// Binds each authored body and reports its diagnostics before moving to lowering.
+public CompilationPhaseOutcome bindCompilationBodies(
+	CompilerBodyDiagnosticContext* context,
+	SemanticConstantSet* constants,
+	uint authoredSignatureCount,
+	const uint[] omitted,
+	bool explicitWithin,
+	const char[] moduleRequirement,
+	out escaped SemanticBodyAnalysis* bodies,
+	out bool deferredBodyError,
+	within Allocator* allocator)
+{
+	bodies = null;
+	bool reportedAnyBodyError = false;
+	// Reported by body analysis, but later phases still run so one build lists every phase's errors.
+	deferredBodyError = false;
+	// One analysis serves every body, so a body that is a dependency of several callers is bound once; each
+	// pass reports only the diagnostics that its own binding added. The compilation keeps the analysis for
+	// iterator layout and lowering, which find these bodies bound.
+	SemanticBodyAnalysis* body = SemanticBodyAnalysis.begin();
+	if (body == null)
+		return CompilationPhaseOutcome.RESOURCE_FAILED;
+	body.setExplicitWithin(explicitWithin);
+	body.setModuleRequirement(moduleRequirement);
+	uint reportedDiagnosticCount = 0;
+	for (uint signatureIndex = 0; signatureIndex < authoredSignatureCount; signatureIndex++)
+	{
+		SemanticSignatureDescriptor signature = context.signatures.getSignatureAt(signatureIndex);
+		uint flags = (uint)signature.getFlags();
+		if ((flags & ((uint)SemanticCallableFlags.EXTERN
+			| (uint)SemanticCallableFlags.ABSTRACT)) != 0)
+			continue;
+		// A production build leaves out the declarations only a test build has, so their bodies are not bound.
+		if (compilationSignatureOmitted(omitted, signature.getId()))
+			continue;
+		SemanticBodyBindResult bodyResult = bindSemanticBody(body, context.types,
+			context.signatures, context.inputs[..context.treeCount],
+			context.expansion.getSemanticSymbols(), signature.getId(),
+			constants);
+		if (bodyResult.status == RESOURCE_LIMIT)
+		{
+			releaseSemanticBodyAnalysis(body);
+			return CompilationPhaseOutcome.RESOURCE_FAILED;
+		}
+		bool reportedBodyError = false;
+		uint diagnosticEnd = body.getDiagnosticCount();
+		for (uint diagnosticIndex = reportedDiagnosticCount; diagnosticIndex < diagnosticEnd;
+			diagnosticIndex++)
+		{
+			SemanticBodyDiagnostic diagnostic = body.getDiagnostic(diagnosticIndex);
+			BodyDiagnosticOutcome reported = reportCompilerBodyDiagnostic(context, diagnostic);
+			if (reported == BodyDiagnosticOutcome.ERROR)
+				reportedBodyError = true;
+			else if (reported == BodyDiagnosticOutcome.DEFERRED)
+				deferredBodyError = true;
+		}
+		// Bodies are analyzed independently, so keep going to report every function's errors.
+		reportedDiagnosticCount = diagnosticEnd;
+		if (reportedBodyError)
+			reportedAnyBodyError = true;
+	}
+	bodies = (escaped)body;
+	if (reportedAnyBodyError)
+		return CompilationPhaseOutcome.FAILED;
+	return CompilationPhaseOutcome.CONTINUE;
+}
+
+public bool compilationSignatureOmitted(const uint[] omitted, SemanticSignatureId signature)
+{
+	uint raw = signature.raw();
+	return raw / 32 < omitted.length && (omitted[raw / 32] & ((uint)1 << (raw % 32))) != 0;
+}
+
+internal CompilerDiagnosticArgument compilationLifetimeInputNames(SemanticSignatureSet* signatures,
+	SemanticSignatureId signature, uint positions, bool quoteNames = false)
+{
+	CompilerDiagnosticArgument result = default;
+	result.kind = CompilerDiagnosticArgumentKind.TEXT;
+	for (uint slot = 0; slot < 4; slot++)
+	{
+		uint position = (positions >> (slot * 8)) & 255;
+		if (position == 0) break;
+		SemanticParameterDescriptor parameter = signatures.getParameter(signature, position - 1);
+		const char[] name = parameter.getName();
+		if (position == 255) name = "this";
+		if (slot != 0 && (quoteNames || result.textLength + 2 <= result.text.length))
+		{
+			bool last = slot == 3;
+			if (!last) last = ((positions >> ((slot + 1) * 8)) & 255) == 0;
+			compilationAppendDiagnosticText(&result, quoteNames && last ? " and " : ", ");
+		}
+		if (quoteNames) compilationAppendDiagnosticText(&result, "'");
+		for (uint index = 0; index < name.length && result.textLength < result.text.length; index++)
+			result.text[result.textLength++] = name[index];
+		if (quoteNames) compilationAppendDiagnosticText(&result, "'");
+	}
+	return result;
+}
+
+/// Describes the source of a pointer store when no parameter hint can repair it.
+CompilerDiagnosticArgument compilationLifetimeDataDescription(CompilerDiagnosticArgument name)
+{
+	if (name.textLength == 0) return compilationTextArgument("local data");
+	CompilerDiagnosticArgument description = default;
+	description.kind = CompilerDiagnosticArgumentKind.TEXT;
+	const char[] prefix = "data from '";
+	for (uint index = 0; index < prefix.length; index++)
+		description.text[description.textLength++] = prefix[index];
+	for (uint index = 0; index < name.textLength && description.textLength + 1 < description.text.length; index++)
+		description.text[description.textLength++] = name.text[index];
+	description.text[description.textLength++] = '\'';
+	return description;
+}
+
+/// Copies type names only when a rejected conversion needs a diagnostic.
+void compilationAppendDiagnosticType(CompilerDiagnosticArgument* argument,
+	SemanticTypeSystem* types, SemanticTypeId type)
+{
+	uint available = (uint)argument.text.length - argument.textLength;
+	uint required = 0;
+	types.copyDisplay(type, argument.text[argument.textLength..], out required);
+	argument.textLength += required < available ? required : available;
+}
+
+void compilationAppendDiagnosticText(CompilerDiagnosticArgument* argument, const char[] text)
+{
+	for (uint index = 0; index < text.length && argument.textLength < argument.text.length; index++)
+		argument.text[argument.textLength++] = text[index];
+}
+
+SemanticTypeId compilationDiagnosticUnqualifiedType(SemanticTypeSystem* types, SemanticTypeId type)
+{
+	for (uint depth = 0; depth < 16 && types.typeKind(type) == SemanticTypeKind.QUALIFIED; depth++)
+		type = types.getType(type).relatedType;
+	return type;
+}
+
+/// Qualifies an interface pointer whose short name collides with the other argument type.
+CompilerDiagnosticArgument compilationQualifiedInterfacePointer(CompilerBodyDiagnosticContext* compilation,
+	SymbolIndex* symbols, SemanticTypeId type)
+{
+	SemanticTypeSystem* types = compilation.types;
+	SemanticTypeDescriptor pointer = types.getType(compilationDiagnosticUnqualifiedType(types, type));
+	if (pointer.getKind() != SemanticTypeKind.POINTER)
+		return default;
+	SemanticTypeDescriptor pointee = types.getType(compilationDiagnosticUnqualifiedType(types, pointer.relatedType));
+	if (pointee.getKind() != SemanticTypeKind.INTERFACE || (uint)pointee.symbol == 0)
+		return default;
+	CompilerDiagnosticArgument name = compilationTextArgument("global::");
+	name.textLength += copyQualifiedSymbolName(symbols, pointee.symbol, name.text[name.textLength..]);
+	compilationAppendDiagnosticText(&name, "*");
+	return name;
+}
+
+CompilerDiagnosticArgument compilationCallableConventionArgument(SemanticTypeSystem* types,
+	SemanticTypeId type, uint selected)
+{
+	SemanticTypeDescriptor callable = types.getType(semanticCallableCarrier(types,
+		compilationDiagnosticUnqualifiedType(types, types.canonicalType(type).type)));
+	const char[] name = callable.getDeferredCallSpec() == 0 ? callable.getCallSpecName()
+		: selected == 1 ? "_cdecl" : selected == 2 ? "_stdcall" : selected == 3 ? "_pascal" : "";
+	return compilationTextArgument(name.length == 0 ? "_targetcall" : name);
+}
+
+// The target's two values fit into the existing third argument as one localizable clause.
+CompilerDiagnosticArgument compilationCallableConventionClause(CompilerDiagnosticArgument name,
+	CompilerDiagnosticArgument convention)
+{
+	uint limit = (COMPILER_DIAGNOSTIC_TEXT_CAPACITY - 8) / 2;
+	if (name.textLength > limit)
+	{
+		name.textLength = limit;
+		for (uint index = 1; index <= 3; index++) name.text[limit - index] = '.';
+	}
+	if (convention.textLength > limit)
+	{
+		convention.textLength = limit;
+		for (uint index = 1; index <= 3; index++) convention.text[limit - index] = '.';
+	}
+	CompilerDiagnostic clause = default;
+	clause.message = CompilerDiagnosticMessage.CALLABLE_CONVENTION_CLAUSE;
+	clause.firstArgument = name;
+	clause.secondArgument = convention;
+	clause.argumentCount = 2;
+	CompilerDiagnosticArgument result = compilationTextArgument("");
+	uint required = 0;
+	if (renderCompilerDiagnostic(clause, result.text[..], out required) == OperationStatus.OK)
+		result.textLength = required;
+	return result;
+}
+
+void appendCompilerCallableConventionDiagnostic(CompilerBodyDiagnosticContext* compilation,
+	SemanticBodyDiagnostic diagnostic)
+{
+	CompilerDiagnosticArgument source = compilationTextArgument("");
+	if ((uint)diagnostic.subject != 0)
+	{
+		SemanticSignatureId id = compilation.signatures.findBySymbol(diagnostic.subject);
+		SemanticSignatureDescriptor function = compilation.signatures.getSignature(id);
+		source = compilationTextArgument(function.getSourceName());
+	}
+	else
+		compilationAppendDiagnosticType(&source, compilation.types, diagnostic.sourceType);
+	CompilerDiagnosticArgument target = compilationTextArgument("");
+	compilationAppendDiagnosticType(&target, compilation.types, diagnostic.destinationType);
+	CompilerDiagnosticArgument from = compilationCallableConventionArgument(compilation.types,
+		diagnostic.sourceType, diagnostic.detail & 3);
+	CompilerDiagnosticArgument to = compilationCallableConventionArgument(compilation.types,
+		diagnostic.destinationType, (diagnostic.detail >> 2) & 3);
+	appendCompilerCatalogDiagnostic(compilation.diagnostics, SEMANTIC_CALLABLE_CONVENTION_MISMATCH,
+		diagnostic.location, default, source, from,
+		thirdArgument: compilationCallableConventionClause(target, to));
+}
+
+// A borrowed view used while source trees and semantic names are alive; it owns no compilation state.
+public struct CompilerBodyDiagnosticContext
+{
+	CompilerDiagnosticStore* diagnostics;
+	AbiExpansion* expansion;
+	SemanticTypeSystem* types;
+	SemanticSignatureSet* signatures;
+	SymbolIndexInput[] inputs;
+	uint treeCount;
+}
+
+internal CompilerDiagnosticArgument compilationConstofGeneratedName(uint ordinal)
+{
+	fixed char[24] generated = $"arg{ordinal}";
+	uint length = 0;
+	while (length < generated.length && generated[length] != '\0') length++;
+	return compilationTextArgument(generated[..length]);
+}
+
+internal CompilerDiagnosticArgument compilationConstofAnchorRemainder(uint count)
+{
+	fixed char[32] text = $" and {count} more";
+	uint length = 0;
+	while (length < text.length && text[length] != '\0') length++;
+	return compilationTextArgument(text[..length]);
+}
+
+CompilerDiagnosticArgument compilationSavedInputSubject(SemanticTypeSystem* types, SemanticBodyDiagnostic diagnostic)
+{
+	uint count = 0;
+	while (types.getSavedInputAnchorAt(diagnostic.destinationType, diagnostic.detail, count) != 0) count++;
+	uint first = types.getType(diagnostic.destinationType).kind == SemanticTypeKind.FUNCTION ? 0 : 1;
+	CompilerDiagnosticArgument result = compilationTextArgument(count == 1 ? "" : "At least one of ");
+	uint shown = count > 4 ? 4 : count;
+	// Reserve the complete count hint before writing names; never split a name or quote.
+	while (count > shown)
+	{
+		uint required = result.textLength + (shown - 1) * 2
+			+ compilationConstofAnchorRemainder(count - shown).textLength;
+		for (uint index = 0; index < shown; index++)
+		{
+			uint anchor = types.getSavedInputAnchorAt(diagnostic.destinationType, diagnostic.detail, index);
+			required += compilationConstofGeneratedName(anchor - 1 + first).textLength + 2;
+		}
+		if (required <= result.text.length || shown == 1) break;
+		shown--;
+	}
+	for (uint index = 0; index < shown; index++)
+	{
+		if (index != 0) compilationAppendDiagnosticText(&result,
+			count <= 4 && index + 1 == count ? (count == 2 ? " and " : ", and ") : ", ");
+		uint anchor = types.getSavedInputAnchorAt(diagnostic.destinationType, diagnostic.detail, index);
+		CompilerDiagnosticArgument name = compilationConstofGeneratedName(anchor - 1 + first);
+		compilationAppendDiagnosticText(&result, "'");
+		compilationAppendDiagnosticText(&result, name.text[..name.textLength]);
+		compilationAppendDiagnosticText(&result, "'");
+	}
+	if (count > shown)
+	{
+		CompilerDiagnosticArgument remainder = compilationConstofAnchorRemainder(count - shown);
+		compilationAppendDiagnosticText(&result, remainder.text[..remainder.textLength]);
+	}
+	return result;
+}
+
+public BodyDiagnosticOutcome reportCompilerBodyDiagnostic(
+	CompilerBodyDiagnosticContext* compilation,
+	SemanticBodyDiagnostic diagnostic)
+{
+	CompilerDiagnosticStore* diagnostics = compilation.diagnostics;
+	SymbolIndex* symbols = compilation.expansion.getSemanticSymbols();
+	BodyDiagnosticOutcome outcome = BodyDiagnosticOutcome.NONE;
+	if (diagnostic.code == SemanticBodyDiagnosticCode.CONSTOF_ANCHOR_BINDING)
+	{
+		appendCompilerCatalogDiagnostic(diagnostics, diagnostic.detail == 1 ? SEMANTIC_INVALID_CONSTOF_ANCHOR
+			: SEMANTIC_UNRESOLVED_CONSTOF_ANCHOR, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.CONSTOF_DUPLICATE)
+	{
+		appendCompilerCatalogDiagnostic(diagnostics, SEMANTIC_CONSTOF_DUPLICATE, diagnostic.location,
+			default, compilationSourceTextArgument(compilation.inputs[..compilation.treeCount], diagnostic.location));
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.CONSTOF_NOT_DERIVED
+		&& !diagnostic.destinationType.isNone())
+	{
+		appendCompilerUniqueDiagnostic(diagnostics, SEMANTIC_CONSTOF_NOT_DERIVED,
+			CompilerDiagnosticMessage.CONSTOF_RESULT_NOT_DERIVED, diagnostic.location,
+			firstArgument: compilerConstofResultAnchors(compilation, diagnostic));
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.SCOPED_RESULT_CONSTNESS_AMBIGUOUS)
+	{
+		appendCompilerCatalogDiagnostic(diagnostics, SEMANTIC_SCOPED_RESULT_CONSTNESS_AMBIGUOUS, diagnostic.location,
+			default, compilationSourceTextArgument(compilation.inputs[..compilation.treeCount], diagnostic.location));
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if ((diagnostic.code == SemanticBodyDiagnosticCode.NO_APPLICABLE_CALL
+			|| diagnostic.code == SemanticBodyDiagnosticCode.POSTPONE_ESCAPED_ALLOCATOR)
+		&& (uint)diagnostic.subject == 0 && diagnostic.related.span.length != 0)
+	{
+		appendCompilerCatalogDiagnostic(diagnostics, compilationBodyDiagnosticCode(diagnostic.code), diagnostic.location,
+			default, compilationSourceTextArgument(compilation.inputs[..compilation.treeCount], diagnostic.related));
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code
+		== SemanticBodyDiagnosticCode.CHARACTER_LITERAL_OUT_OF_RANGE)
+	{
+		SemanticTypeDescriptor targetType =
+			compilation.types.getType(diagnostic.destinationType);
+		bool bmp = targetType.getPrimitive() == SemanticPrimitiveKind.WCHAR;
+		if (bmp)
+			appendCompilerCatalogDiagnostic(diagnostics,
+				SEMANTIC_CHAR_LITERAL_REQUIRES_BMP,
+				diagnostic.location);
+		else
+			appendCompilerCatalogDiagnostic(diagnostics,
+				SEMANTIC_CHAR_LITERAL_REQUIRES_ASCII,
+				diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.ARGUMENT_CONVERSION)
+	{
+		CompilerDiagnosticArgument context = compilationTextArgument(diagnostic.detail == 2
+			? "Out argument" : diagnostic.detail == 3 ? "Catch argument" : "Argument");
+		CompilerDiagnosticArgument source = compilationTextArgument(diagnostic.sourceType.isNone() ? "null" : "");
+		CompilerDiagnosticArgument destination = compilationTextArgument("");
+		if (!diagnostic.sourceType.isNone())
+			compilationAppendDiagnosticType(&source, compilation.types, diagnostic.sourceType);
+		compilationAppendDiagnosticType(&destination, compilation.types, diagnostic.destinationType);
+		if (diagnostic.sourceType != diagnostic.destinationType
+			&& source.text[..source.textLength].compareTo(destination.text[..destination.textLength]) == 0)
+		{
+			CompilerDiagnosticArgument from = compilationQualifiedInterfacePointer(compilation, symbols, diagnostic.sourceType);
+			CompilerDiagnosticArgument to = compilationQualifiedInterfacePointer(compilation, symbols, diagnostic.destinationType);
+			if (from.textLength != 0 && to.textLength != 0)
+			{
+				source = from;
+				destination = to;
+			}
+		}
+		appendCompilerCatalogDiagnostic(diagnostics, SEMANTIC_ARGUMENT_CONVERSION,
+			diagnostic.location, default, context, source, default, destination);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.CONSTOF_SAVED_INPUT_REQUIREMENT)
+	{
+		appendCompilerCatalogDiagnostic(diagnostics, SEMANTIC_CONSTOF_SAVED_INPUT_REQUIREMENT, diagnostic.location,
+			default, compilationSavedInputSubject(compilation.types, diagnostic));
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.CONSTOF_CAPTURED_INPUT)
+	{
+		uint first = compilation.types.getType(diagnostic.destinationType).kind == SemanticTypeKind.FUNCTION ? 0 : 1;
+		CompilerDiagnosticArgument name = compilationConstofGeneratedName(diagnostic.detail + first);
+		SemanticSignatureId id = compilation.signatures.findBySymbol(diagnostic.subject);
+		uint position = 0;
+		for (uint ordinal = 0; ordinal < compilation.signatures.getSignature(id).getParameterCount(); ordinal++)
+		{
+			SemanticParameterDescriptor parameter = compilation.signatures.getParameter(id, ordinal);
+			if (parameter.getKind() == SemanticParameterKind.THIS) continue;
+			if (position++ == diagnostic.detail && parameter.getName().length != 0)
+			{
+				name = compilationTextArgument(parameter.getName());
+				break;
+			}
+		}
+		appendCompilerCatalogDiagnostic(diagnostics, SEMANTIC_CONSTOF_CAPTURED_INPUT, diagnostic.location, default, name);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.CONSTOF_ARGUMENT_MISMATCH)
+	{
+		uint ordinal = diagnostic.detail / 2;
+		SemanticSignatureId id = compilation.signatures.findBySymbol(diagnostic.subject);
+		SemanticParameterDescriptor parameter = compilation.signatures.getParameter(id, ordinal);
+		bool indirect = (uint)diagnostic.subject == 0;
+		uint first = indirect && compilation.types.getType(diagnostic.destinationType).kind == SemanticTypeKind.FUNCTION
+			? 0 : 1;
+		CompilerDiagnosticArgument name = parameter.getName().length != 0
+			? compilationTextArgument(parameter.getName()) : compilationConstofGeneratedName(ordinal + first);
+		CompilerDiagnosticArgument list = compilationSourceTextArgument(compilation.inputs[..compilation.treeCount], diagnostic.related);
+		if (indirect)
+		{
+			if (diagnostic.sourceType.isNone()) list = compilationTextArgument("this");
+			for (uint input = 0; diagnostic.related.span.length != 0 && input < compilation.treeCount; input++)
+			{
+				if (compilation.inputs[input].document != diagnostic.related.document) continue;
+				SyntaxTree* tree = compilation.inputs[input].tree;
+				uint begin = 0;
+				uint end = 0;
+				tree.nodeIndexWindow(diagnostic.related.span, out begin, out end);
+				for (uint index = begin; index < end; index++)
+				{
+					SyntaxNodeDescriptor node = default;
+					if (!tree.getNode(index, out node) || node.kind != SyntaxNodeKind.IDENTIFIER_LIST
+						|| node.span.start != diagnostic.related.span.start || node.span.length != diagnostic.related.span.length) continue;
+					while (node.id != (SyntaxId)0 && node.kind != SyntaxNodeKind.VALUE_PARAMETER)
+						node = tree.getParent(node.id);
+					TextSpan writtenName = compilerLifetimeParameterNameSpan(tree, node);
+					if (writtenName.length != 0) name = compilationTextArgument(tree.viewSource(writtenName));
+					break;
+				}
+				break;
+			}
+			if (diagnostic.related.span.length == 0)
+				for (uint index = 0; ; index++)
+				{
+					uint anchor = compilation.types.getConstofInputAt(diagnostic.sourceType, index);
+					if (anchor == 0) break;
+					if (index != 0) compilationAppendDiagnosticText(&list, ", ");
+					if (anchor == uint.MAX) compilationAppendDiagnosticText(&list, "this");
+					else
+					{
+						CompilerDiagnosticArgument anchorName = compilationConstofGeneratedName(anchor - 1 + first);
+						compilationAppendDiagnosticText(&list, anchorName.text[..anchorName.textLength]);
+					}
+				}
+		}
+		appendCompilerCatalogDiagnostic(diagnostics, SEMANTIC_CONSTOF_ARGUMENT_MISMATCH, diagnostic.location,
+			default, name, compilationTextArgument((diagnostic.detail & 1) != 0 ? "read-only" : "writable"),
+			default, list);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.GENERIC_POINTER_INTERFACE_CONVERSION)
+	{
+		CompilerDiagnosticArgument source = compilationTextArgument("");
+		CompilerDiagnosticArgument destination = compilationTextArgument("");
+		CompilerDiagnosticArgument witness = compilationTextArgument("vtableof(");
+		compilationAppendDiagnosticType(&source, compilation.types, diagnostic.sourceType);
+		compilationAppendDiagnosticType(&destination, compilation.types, diagnostic.destinationType);
+		SemanticTypeId sourcePointer = compilationDiagnosticUnqualifiedType(compilation.types, diagnostic.sourceType);
+		SemanticTypeId destinationPointer = compilationDiagnosticUnqualifiedType(compilation.types, diagnostic.destinationType);
+		compilationAppendDiagnosticType(&witness, compilation.types, compilationDiagnosticUnqualifiedType(compilation.types,
+			compilation.types.getType(sourcePointer).relatedType));
+		compilationAppendDiagnosticText(&witness, ": ");
+		compilationAppendDiagnosticType(&witness, compilation.types, compilationDiagnosticUnqualifiedType(compilation.types,
+			compilation.types.getType(destinationPointer).relatedType));
+		compilationAppendDiagnosticText(&witness, ")");
+		appendCompilerCatalogDiagnostic(diagnostics, SEMANTIC_GENERIC_POINTER_INTERFACE_CONVERSION,
+			diagnostic.location, default, source, destination, default, witness);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.ERASED_LOCAL_REQUIRES_STACKALLOC)
+	{
+		appendCompilerCatalogDiagnostic(diagnostics, SEMANTIC_ERASED_LOCAL_REQUIRES_STACKALLOC, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.DEFERRED;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.SPEC_ERROR)
+	{
+		appendSpecFailureDiagnostic(diagnostics, diagnostic.detail, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.BASE_CONSTRUCTOR_ARGUMENTS)
+	{
+		appendCompilerUniqueDiagnostic(diagnostics, SEMANTIC_NO_APPLICABLE_CALL,
+			CompilerDiagnosticMessage.NO_APPLICABLE_BASE_CONSTRUCTOR, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.INVALID_ITERATOR_TYPE)
+	{
+		appendIteratorTypeDiagnostic(diagnostics, diagnostic.detail, diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.UNKNOWN_CONFIGURATION_FLAG)
+	{
+		appendUnknownConfigurationFlagDiagnostic(diagnostics, compilation.inputs[..compilation.treeCount],
+			diagnostic.location);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.LIFETIME_RESULT_ANCHOR)
+	{
+		appendCompilerLifetimeResultAnchorDiagnostic(compilation, diagnostic);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.LIFETIME_OUT_ANCHOR)
+	{
+		appendCompilerLifetimeOutAnchorDiagnostic(compilation, diagnostic);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.LIFETIME_POINTER_STORE
+		|| diagnostic.code == SemanticBodyDiagnosticCode.LIFETIME_POINTER_STORE_NO_HINT
+		|| diagnostic.code == SemanticBodyDiagnosticCode.LIFETIME_POINTER_STORE_ELEMENT)
+	{
+		uint source = (diagnostic.detail >> 8) & 255;
+		CompilerDiagnosticArgument name = source == 0
+			? compilationSourceTextArgument(compilation.inputs[..compilation.treeCount], diagnostic.related)
+			: compilationLifetimeInputNames(compilation.signatures, diagnostic.body, source);
+		if (diagnostic.code == SemanticBodyDiagnosticCode.LIFETIME_POINTER_STORE_NO_HINT)
+			name = compilationLifetimeDataDescription(name);
+		appendCompilerCatalogDiagnostic(diagnostics, compilationBodyDiagnosticCode(diagnostic.code), diagnostic.location,
+			default, name, compilationLifetimeInputNames(compilation.signatures, diagnostic.body, diagnostic.detail & 255));
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.LIFETIME_ESCAPED_RESULT_INPUT
+		|| diagnostic.code == SemanticBodyDiagnosticCode.LIFETIME_RESULT_HELD_INPUT)
+	{
+		appendCompilerCatalogDiagnostic(diagnostics, compilationBodyDiagnosticCode(diagnostic.code), diagnostic.location,
+			default, compilationLifetimeInputNames(compilation.signatures, diagnostic.body, diagnostic.detail, true),
+			compilationLifetimeInputNames(compilation.signatures, diagnostic.body, diagnostic.detail));
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.LIFETIME_LAMBDA_RESULT_INPUT)
+	{
+		appendCompilerLifetimeLambdaResultDiagnostic(compilation, diagnostic);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.LIFETIME_OUT_PARAMETER_ADDRESS
+		|| diagnostic.code == SemanticBodyDiagnosticCode.LIFETIME_OUT_PARAMETER_MEMORY)
+	{
+		appendCompilerCatalogDiagnostic(diagnostics, compilationBodyDiagnosticCode(diagnostic.code), diagnostic.location,
+			default, compilationLifetimeInputNames(compilation.signatures, diagnostic.body, diagnostic.detail, true),
+			compilationSourceTextArgument(compilation.inputs[..compilation.treeCount], diagnostic.related), default,
+			compilationLifetimeInputNames(compilation.signatures, diagnostic.body, diagnostic.detail));
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.LIFETIME_OUT_OUTSIDE_INPUTS)
+	{
+		appendCompilerCatalogDiagnostic(diagnostics, compilationBodyDiagnosticCode(diagnostic.code), diagnostic.location,
+			default, compilationSourceTextArgument(compilation.inputs[..compilation.treeCount], diagnostic.related));
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.LIFETIME_RESULT_INPUT
+		|| diagnostic.code == SemanticBodyDiagnosticCode.LIFETIME_OUT_INPUT)
+	{
+		appendCompilerCatalogDiagnostic(diagnostics, compilationBodyDiagnosticCode(diagnostic.code), diagnostic.location,
+			default, compilationLifetimeInputNames(compilation.signatures, diagnostic.body, diagnostic.detail),
+			compilationSourceTextArgument(compilation.inputs[..compilation.treeCount], diagnostic.related));
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.FUNCTION_RESULT_FN
+		|| diagnostic.code == SemanticBodyDiagnosticCode.FUNCTION_RESULT_DELEGATE
+		|| diagnostic.code == SemanticBodyDiagnosticCode.FUNCTION_RESULT_ONCE)
+	{
+		SemanticSignatureId id = compilation.signatures.findBySymbol(diagnostic.subject);
+		SemanticSignatureDescriptor function = compilation.signatures.getSignature(id);
+		appendCompilerCatalogDiagnostic(diagnostics, compilationBodyDiagnosticCode(diagnostic.code), diagnostic.location,
+			default, compilationTextArgument(function.getSourceName()),
+			compilationLifetimeInputNames(compilation.signatures, id, diagnostic.detail), default,
+			compilerLifetimeResultConversionHint(compilation, diagnostic, diagnostic.detail,
+				function.getResultLifetime().getKind()));
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if ((diagnostic.code == SemanticBodyDiagnosticCode.THROWN_LIFETIME_ANCHOR
+		|| diagnostic.code == SemanticBodyDiagnosticCode.CIRCULAR_LIFETIME_ANCHOR
+		|| diagnostic.code == SemanticBodyDiagnosticCode.ESCAPED_TYPE_LIFETIME)
+		&& appendCallableLifetimeTypeDiagnostic(diagnostics, compilation.inputs[..compilation.treeCount],
+			compilationBodyDiagnosticCode(diagnostic.code), diagnostic.location, diagnostic.detail))
+		outcome = BodyDiagnosticOutcome.ERROR;
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.FUNCTION_OUT_DELEGATE_RELATION)
+	{
+		SemanticSignatureId id = compilation.signatures.findBySymbol(diagnostic.subject);
+		SemanticSignatureDescriptor function = compilation.signatures.getSignature(id);
+		SemanticParameterDescriptor input = compilation.signatures.getParameter(id, diagnostic.detail);
+		CompilerDiagnosticArgument output = default;
+		for (uint ordinal = 0; ordinal < function.getParameterCount(); ordinal++)
+		{
+			SemanticParameterDescriptor parameter = compilation.signatures.getParameter(id, ordinal);
+			if (parameter.getSpan().start == diagnostic.related.span.start)
+				output = compilationTextArgument(parameter.getName());
+		}
+		appendCompilerCatalogDiagnostic(diagnostics, SEMANTIC_FUNCTION_OUT_DELEGATE_RELATION,
+			diagnostic.location, diagnostic.related, compilationTextArgument(function.getSourceName()),
+			compilationTextArgument(input.getName()), default, output);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.RESERVED_CONSTANT_NAME
+		|| diagnostic.code == SemanticBodyDiagnosticCode.RESERVED_ENUM_NAME)
+	{
+		appendCompilerCatalogDiagnostic(diagnostics, compilationBodyDiagnosticCode(diagnostic.code), diagnostic.location,
+			default, compilationSourceTextArgument(compilation.inputs[..compilation.treeCount], diagnostic.location),
+			compilationNamespaceArgument(symbols, (SymbolId)diagnostic.detail, true));
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.UNDERSCORE_LOCAL_NAME)
+	{
+		appendCompilerCatalogDiagnostic(diagnostics, SEMANTIC_UNDERSCORE_LOCAL_NAME, diagnostic.location,
+			default, compilationSourceTextArgument(compilation.inputs[..compilation.treeCount], diagnostic.location));
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.CALLABLE_CONVENTION_MISMATCH)
+	{
+		appendCompilerCallableConventionDiagnostic(compilation, diagnostic);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.CALLABLE_LIFETIME_MISMATCH)
+	{
+		appendCompilerLifetimeMismatchDiagnostic(compilation, diagnostic);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.PROPERTY_GETTER_REQUIRED
+		|| diagnostic.code == SemanticBodyDiagnosticCode.UNRESOLVED_LIFETIME_ANCHOR
+		|| diagnostic.code == SemanticBodyDiagnosticCode.INVALID_LIFETIME_ANCHOR)
+	{
+		appendCompilerCatalogDiagnostic(diagnostics, compilationBodyDiagnosticCode(diagnostic.code), diagnostic.location,
+			default, compilationSourceTextArgument(compilation.inputs[..compilation.treeCount], diagnostic.location));
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else if (diagnostic.code == SemanticBodyDiagnosticCode.CALLABLE_OUT_ARGUMENT
+		|| diagnostic.code == SemanticBodyDiagnosticCode.CALLABLE_CONTEXT_OUT_ARGUMENT)
+	{
+		CompilerDiagnosticArgument actual = compilationSourceTextArgument(compilation.inputs[..compilation.treeCount],
+			diagnostic.location);
+		CompilerDiagnosticArgument source = compilationSourceTextArgument(compilation.inputs[..compilation.treeCount],
+			diagnostic.related);
+		appendCompilerCatalogDiagnostic(diagnostics, compilationBodyDiagnosticCode(diagnostic.code), diagnostic.location,
+			default, source, actual);
+		outcome = BodyDiagnosticOutcome.ERROR;
+	}
+	else
+	{
+		CompilerDiagnosticCode mapped = compilationBodyDiagnosticCode(diagnostic.code);
+		if (mapped != NONE)
+		{
+			appendFrontendShapedDiagnostic(diagnostics, symbols, mapped, compilationBodyDiagnosticShape(diagnostic.code),
+				diagnostic.location, diagnostic.related, diagnostic.subject, diagnostic.otherSubject,
+				(SymbolId)diagnostic.detail);
+			if (compilerDiagnosticEntry(mapped).severity == ERROR)
+				outcome = BodyDiagnosticOutcome.ERROR;
+		}
+	}
+	return outcome;
+}
+
+/// Names the contributors of a rejected multi-anchor result, using the lambda's own names when present.
+internal CompilerDiagnosticArgument compilerConstofResultAnchors(CompilerBodyDiagnosticContext* compilation,
+	SemanticBodyDiagnostic diagnostic)
+{
+	SyntaxTree* tree = null;
+	SyntaxNodeDescriptor parameters = default;
+	if (diagnostic.detail != 0)
+		for (uint input = 0; input < compilation.treeCount; input++)
+		{
+			if (compilation.inputs[input].document != diagnostic.location.document) continue;
+			tree = compilation.inputs[input].tree;
+			SyntaxNodeDescriptor lambda = default;
+			if (tree.findNode((SyntaxId)diagnostic.detail, out lambda))
+				parameters = compilerLifetimeDirectNode(tree, lambda, SyntaxNodeKind.LAMBDA_PARAMETER_LIST);
+			break;
+		}
+	uint count = 0;
+	fixed CompilerDiagnosticArgument[4] names = {};
+	for (;; count++)
+	{
+		uint anchor = compilation.types.getConstofInputAt(diagnostic.destinationType, count);
+		if (anchor == 0) break;
+		if (count >= names.length) continue;
+		if (anchor == uint.MAX)
+		{
+			names[count] = compilationTextArgument("this");
+			continue;
+		}
+		const char[] name = "";
+		if (tree == null)
+			name = compilation.signatures.getParameter(diagnostic.body, anchor - 1).getName();
+		else
+		{
+			uint ordinal = 0;
+			for (uint index = 0; index < parameters.childCount; index++)
+			{
+				SyntaxChildDescriptor child = default;
+				if (!tree.getChild(parameters.id, index, out child) || child.kind != SyntaxChildKind.NODE
+					|| child.node.kind != SyntaxNodeKind.LAMBDA_PARAMETER || ++ordinal != anchor) continue;
+				SyntaxNodeDescriptor typed = compilerLifetimeDirectNode(tree, child.node, SyntaxNodeKind.VALUE_PARAMETER);
+				name = tree.viewSource(compilerLifetimeParameterNameSpan(tree, typed.id == (SyntaxId)0 ? child.node : typed));
+				break;
+			}
+		}
+		names[count] = name.length == 0 ? compilationConstofGeneratedName(anchor - 1) : compilationTextArgument(name);
+	}
+	CompilerDiagnosticArgument result = compilationTextArgument("");
+	uint shown = count < names.length ? count : (uint)names.length;
+	while (shown != 0)
+	{
+		uint length = 4 * shown + (count > shown
+			? compilationConstofAnchorRemainder(count - shown).textLength : 3);
+		for (uint index = 0; index < shown; index++) length += names[index].textLength;
+		if (length <= result.text.length) break;
+		shown--;
+	}
+	if (shown == 0) return compilationTextArgument("these inputs");
+	for (uint index = 0; index < shown; index++)
+	{
+		if (index != 0) compilerLifetimeAppend(&result, index + 1 == count ? " and " : ", ");
+		compilerLifetimeAppend(&result, "'");
+		compilerLifetimeAppend(&result, names[index].text[..names[index].textLength]);
+		compilerLifetimeAppend(&result, "'");
+	}
+	if (count > shown)
+	{
+		CompilerDiagnosticArgument remainder = compilationConstofAnchorRemainder(count - shown);
+		compilerLifetimeAppend(&result, remainder.text[..remainder.textLength]);
+	}
+	return result;
+}
+
+/// Names the lambda's input and its written target independently; structural types retain no names.
+internal bool appendCompilerLifetimeLambdaResultDiagnostic(CompilerBodyDiagnosticContext* compilation,
+	SemanticBodyDiagnostic diagnostic)
+{
+	CompilerDiagnosticArgument input = default;
+	CompilerDiagnosticArgument target = default;
+	for (uint index = 0; index < compilation.treeCount; index++)
+	{
+		SyntaxTree* tree = compilation.inputs[index].tree;
+		if (compilation.inputs[index].document == diagnostic.location.document)
+		{
+			SyntaxNodeDescriptor parameter = default;
+			if (tree.findNode((SyntaxId)diagnostic.detail, out parameter))
+			{
+				SyntaxNodeDescriptor typed = compilerLifetimeDirectNode(tree, parameter, SyntaxNodeKind.VALUE_PARAMETER);
+				if (typed.id != (SyntaxId)0) parameter = typed;
+				input = compilationTextArgument(tree.viewSource(compilerLifetimeParameterNameSpan(tree, parameter)));
+			}
+		}
+		if (compilation.inputs[index].document != diagnostic.related.document || diagnostic.related.span.length == 0)
+			continue;
+		uint first = 0;
+		uint end = 0;
+		tree.nodeIndexWindow(diagnostic.related.span, out first, out end);
+		for (uint node = first; node < end; node++)
+		{
+			SyntaxNodeDescriptor parameter = default;
+			if (tree.getNode(node, out parameter) && parameter.kind == SyntaxNodeKind.VALUE_PARAMETER
+				&& parameter.span.start == diagnostic.related.span.start
+				&& parameter.span.length == diagnostic.related.span.length)
+				target = compilationTextArgument(tree.viewSource(compilerLifetimeParameterNameSpan(tree, parameter)));
+		}
+	}
+	CompilerDiagnosticArgument hint = compilationTextArgument(
+		"Name that parameter in the fn type and write 'unscoped(...)'");
+	CompilerDiagnosticArgument owner = compilationTextArgument("its");
+	if (target.textLength != 0)
+	{
+		hint = compilationTextArgument("Write 'unscoped(");
+		compilerLifetimeAppend(&hint, target.text[..target.textLength]);
+		compilerLifetimeAppend(&hint, ")'");
+		owner = compilationTextArgument("the fn type's");
+	}
+	return appendCompilerCatalogDiagnostic(compilation.diagnostics, SEMANTIC_LIFETIME_LAMBDA_RESULT_INPUT,
+		diagnostic.location, default, input, hint, default, owner);
+}
+
+/// Keeps the written anchor order and adds only inputs the declared result omitted.
+internal bool appendCompilerLifetimeResultAnchorDiagnostic(CompilerBodyDiagnosticContext* compilation, SemanticBodyDiagnostic diagnostic)
+{
+	SemanticLifetimeAnnotation written = compilation.signatures.getSignature(diagnostic.body).getResultLifetime();
+	return appendCompilerLifetimeAnchorDiagnostic(compilation, diagnostic, written, false);
+}
+
+internal bool appendCompilerLifetimeOutAnchorDiagnostic(CompilerBodyDiagnosticContext* compilation,
+	SemanticBodyDiagnostic diagnostic)
+{
+	uint count = compilation.signatures.getSignature(diagnostic.body).getParameterCount();
+	for (uint index = 0; index < count; index++)
+	{
+		SemanticParameterDescriptor parameter = compilation.signatures.getParameter(diagnostic.body, index);
+		if (parameter.nameSpan.start == diagnostic.related.span.start
+			&& parameter.nameSpan.length == diagnostic.related.span.length)
+			return appendCompilerLifetimeAnchorDiagnostic(compilation, diagnostic, parameter.getLifetime(), true);
+	}
+	return appendCompilerCatalogDiagnostic(compilation.diagnostics, SEMANTIC_LIFETIME_OUT_PARAMETER_STORE,
+		diagnostic.location);
+}
+
+// Results and out assignments preserve the written order, then add only the missing input names.
+bool appendCompilerLifetimeAnchorDiagnostic(CompilerBodyDiagnosticContext* compilation,
+	SemanticBodyDiagnostic diagnostic, SemanticLifetimeAnnotation written, bool outParameter)
+{
+	fixed uint[8] positions = default;
+	uint count = 0;
+	for (uint index = 0; index < written.getAnchorCount(); index++)
+		positions[count++] = written.getAnchor(index) > 254 ? 255 : written.getAnchor(index);
+	CompilerDiagnosticArgument named = compilationTextArgument("");
+	for (uint index = 0; index < count; index++)
+	{
+		if (index != 0) compilerLifetimeAppend(&named, index + 1 == count ? "' and '" : "', '");
+		CompilerDiagnosticArgument name = compilationLifetimeInputNames(compilation.signatures,
+			diagnostic.body, positions[index]);
+		compilerLifetimeAppend(&named, name.text[..name.textLength]);
+	}
+	uint missing = 0;
+	uint missingCount = 0;
+	for (uint index = 0; index < 4; index++)
+	{
+		uint position = (diagnostic.detail >> (index * 8)) & 255;
+		if (position == 0) break;
+		bool found = false;
+		for (uint prior = 0; prior < count; prior++) found = found || positions[prior] == position;
+		if (found) continue;
+		positions[count++] = position;
+		missing |= position << (missingCount++ * 8);
+	}
+	CompilerDiagnosticArgument fix = compilationTextArgument(outParameter ? "out " : "");
+	compilerLifetimeAppend(&fix, written.getKind() == SemanticLifetimeKind.UNSCOPED ? "unscoped" : "scoped");
+	if (count <= 4)
+	{
+		compilerLifetimeAppend(&fix, "(");
+		for (uint index = 0; index < count; index++)
+		{
+			if (index != 0) compilerLifetimeAppend(&fix, ", ");
+			CompilerDiagnosticArgument name = compilationLifetimeInputNames(compilation.signatures,
+				diagnostic.body, positions[index]);
+			compilerLifetimeAppend(&fix, name.text[..name.textLength]);
+		}
+		compilerLifetimeAppend(&fix, ")");
+	}
+	if (outParameter)
+		return appendCompilerCatalogDiagnostic(compilation.diagnostics, SEMANTIC_LIFETIME_OUT_ANCHOR,
+			diagnostic.location, default,
+			compilationLifetimeInputNames(compilation.signatures, diagnostic.body, missing),
+			compilationSourceTextArgument(compilation.inputs[..compilation.treeCount], diagnostic.related), default, fix);
+	return appendCompilerCatalogDiagnostic(compilation.diagnostics, SEMANTIC_LIFETIME_RESULT_ANCHOR,
+		diagnostic.location, default,
+		compilationLifetimeInputNames(compilation.signatures, diagnostic.body, missing), named, default, fix);
+}
+
+SyntaxNodeDescriptor compilerLifetimeCallableSource(CompilerBodyDiagnosticContext* compilation, SourceLocation location,
+	out SyntaxTree* source)
+{
+	source = null;
+	SyntaxNodeDescriptor callable = default;
+	for (uint input = 0; input < compilation.treeCount; input++)
+	{
+		if (compilation.inputs[input].document != location.document) continue;
+		source = compilation.inputs[input].tree;
+		uint first = 0;
+		uint end = 0;
+		source.nodeIndexWindow(location.span, out first, out end);
+		for (uint index = first; index < end; index++)
+		{
+			SyntaxNodeDescriptor node = default;
+			if (source.getNode(index, out node) && node.kind == SyntaxNodeKind.CALLABLE_TYPE
+				&& node.span.start >= location.span.start
+				&& node.span.start + node.span.length <= location.span.start + location.span.length
+				&& node.span.length > callable.span.length) callable = node;
+		}
+		break;
+	}
+	return callable;
+}
+
+SyntaxNodeDescriptor compilerLifetimeParameterNode(SyntaxTree* tree, SyntaxNodeDescriptor callable, uint ordinal)
+{
+	if (tree == null) return default;
+	SyntaxNodeDescriptor list = compilerLifetimeDirectNode(tree, callable, SyntaxNodeKind.PARAMETER_LIST);
+	for (uint index = 0; index < list.childCount; index++)
+	{
+		SyntaxChildDescriptor child = default;
+		if (tree.getChild(list.id, index, out child) && child.kind == SyntaxChildKind.NODE
+			&& (child.node.kind == SyntaxNodeKind.VALUE_PARAMETER || child.node.kind == SyntaxNodeKind.WITHIN_PARAMETER
+				|| child.node.kind == SyntaxNodeKind.SIZEOF_PARAMETER || child.node.kind == SyntaxNodeKind.TYPENAMEOF_PARAMETER
+				|| child.node.kind == SyntaxNodeKind.VTABLEOF_PARAMETER))
+		{
+			if (ordinal == 0) return child.node;
+			ordinal--;
+		}
+	}
+	return default;
+}
+
+CompilerDiagnosticArgument compilerLifetimeCallableName(CompilerBodyDiagnosticContext* compilation, SemanticBodyDiagnostic diagnostic,
+	SyntaxTree* tree, SyntaxNodeDescriptor callable, uint position, bool contextual)
+{
+	if (position > 254) return compilationTextArgument("this");
+	SemanticSignatureId signature = compilation.signatures.findBySymbol(diagnostic.subject);
+	if (!signature.isNone())
+	{
+		uint ordinal = 0;
+		uint count = compilation.signatures.getSignature(signature).getParameterCount();
+		for (uint index = 0; index < count; index++)
+		{
+			SemanticParameterDescriptor parameter = compilation.signatures.getParameter(signature, index);
+			if (parameter.getKind() == SemanticParameterKind.THIS) continue;
+			if (++ordinal == position) return compilationTextArgument(parameter.getName());
+		}
+	}
+	SyntaxNodeDescriptor parameter = compilerLifetimeParameterNode(tree, callable, position - 1);
+	if ((uint)parameter.id != 0) return compilerLifetimeParameterName(tree, parameter,
+		position - (contextual ? 0 : 1));
+	fixed char[24] generated = $"arg{position - (contextual ? 0 : 1)}";
+	return compilationTextArgument(generated[..]);
+}
+
+SemanticTypeId compilerLifetimeCallableCarrier(SemanticTypeSystem* types, SemanticTypeId type)
+{
+	for (uint depth = 0; depth < 32; depth++)
+	{
+		SemanticTypeDescriptor descriptor = types.getType(type);
+		if (descriptor.kind != SemanticTypeKind.QUALIFIED && descriptor.kind != SemanticTypeKind.ALIAS
+			&& descriptor.kind != SemanticTypeKind.NEWTYPE && descriptor.kind != SemanticTypeKind.OPTIONAL) return type;
+		type = descriptor.relatedType;
+	}
+	return type;
+}
+
+/// Uses a local's written target names, never the source callable's names, in a result fix.
+/// Other conversion contexts keep the hint independent of names they did not retain.
+internal CompilerDiagnosticArgument compilerLifetimeResultConversionHint(CompilerBodyDiagnosticContext* compilation,
+	SemanticBodyDiagnostic diagnostic, uint anchors, SemanticLifetimeKind relationKind = SemanticLifetimeKind.SCOPED)
+{
+	SyntaxTree* tree = null;
+	SyntaxNodeDescriptor declaration = default;
+	TextSpan target = default;
+	for (uint input = 0; input < compilation.treeCount; input++)
+	{
+		if (compilation.inputs[input].document != diagnostic.location.document) continue;
+		tree = compilation.inputs[input].tree;
+		for (uint index = 0; index < tree.getNodeCount(); index++)
+		{
+			if (tree.getNodeKindAt(index) != SyntaxNodeKind.DECLARATION_STATEMENT) continue;
+			SyntaxNodeDescriptor node = default;
+			if (!tree.getNode(index, out node) || node.span.start > diagnostic.location.span.start
+				|| node.span.start + node.span.length < diagnostic.location.span.start + diagnostic.location.span.length
+				|| declaration.id != (SyntaxId)0 && node.span.length >= declaration.span.length) continue;
+			SyntaxNodeDescriptor assignment = compilerLifetimeDirectNode(tree, node, SyntaxNodeKind.ASSIGNMENT);
+			if (assignment.id == (SyntaxId)0 || assignment.span.start < node.span.start) continue;
+			SyntaxNodeDescriptor value = default;
+			for (uint part = 0; part < assignment.childCount; part++)
+			{
+				SyntaxChildDescriptor child = default;
+				if (tree.getChild(assignment.id, part, out child) && child.kind == SyntaxChildKind.NODE)
+					value = child.node;
+			}
+			if ((value.kind != SyntaxNodeKind.QUALIFIED_NAME_EXPRESSION
+					&& value.kind != SyntaxNodeKind.POSTFIX_EXPRESSION
+					&& value.kind != SyntaxNodeKind.PARENTHESIZED_EXPRESSION)
+				|| value.span.start > diagnostic.location.span.start
+				|| value.span.start + value.span.length != diagnostic.location.span.start + diagnostic.location.span.length)
+				continue;
+			declaration = node;
+			target = { node.span.start, assignment.span.start - node.span.start };
+		}
+		break;
+	}
+	SyntaxTree* namesTree = null;
+	SyntaxNodeDescriptor callable = compilerLifetimeCallableSource(compilation,
+		{ diagnostic.location.document, target }, out namesTree);
+	const char[] fallback = relationKind == SemanticLifetimeKind.UNSCOPED
+		? "Write the same 'unscoped(...)' on the target's result."
+		: "Write the same 'scoped(...)' on the target's result.";
+	CompilerDiagnosticArgument hint = compilationTextArgument(relationKind == SemanticLifetimeKind.UNSCOPED
+		? "Write 'unscoped(" : "Write 'scoped(");
+	for (uint index = 0; index < 4; index++)
+	{
+		uint position = (anchors >> (index * 8)) & 255;
+		if (position == 0) break;
+		SyntaxNodeDescriptor parameter = compilerLifetimeParameterNode(namesTree, callable, position - 1);
+		TextSpan name = namesTree == null ? default : compilerLifetimeParameterNameSpan(namesTree, parameter);
+		if (name.length == 0)
+			return compilationTextArgument(fallback);
+		if (hint.textLength + name.length + 32 > hint.text.length)
+			return compilationTextArgument(fallback);
+		if (index != 0) compilerLifetimeAppend(&hint, ", ");
+		compilerLifetimeAppend(&hint, namesTree.viewSource(name));
+	}
+	compilerLifetimeAppend(&hint, ")' on the type's result.");
+	return hint;
+}
+
+bool compilerLifetimeCompatibleAnnotations(SemanticTypeSystem* types, SemanticTypeId left,
+	SemanticTypeId right, uint depth = 0)
+{
+	if (depth == 32) return true;
+	left = compilerLifetimeCallableCarrier(types, left);
+	right = compilerLifetimeCallableCarrier(types, right);
+	SemanticTypeDescriptor a = types.getType(left);
+	SemanticTypeDescriptor b = types.getType(right);
+	if (a.kind != b.kind || (b.kind != SemanticTypeKind.FUNCTION && b.kind != SemanticTypeKind.DELEGATE
+		&& b.kind != SemanticTypeKind.ONCE)) return true;
+	for (uint slot = 0; slot <= b.componentCount; slot++)
+	{
+		if (!types.callableLifetimesMatchAt(left, right, slot)) return false;
+		SemanticTypeId fromType = slot == 0 ? a.relatedType : types.getComponent(a.componentStart + slot - 1);
+		SemanticTypeId toType = slot == 0 ? b.relatedType : types.getComponent(b.componentStart + slot - 1);
+		if (!compilerLifetimeCompatibleAnnotations(types, fromType, toType, depth + 1)) return false;
+	}
+	return true;
+}
+
+/// Names the first differing part of the callable contract.
+internal bool appendCompilerLifetimeMismatchDiagnostic(CompilerBodyDiagnosticContext* compilation, SemanticBodyDiagnostic diagnostic)
+{
+	SemanticTypeId sourceType = diagnostic.sourceType;
+	SemanticTypeId targetType = diagnostic.destinationType;
+	uint slot = diagnostic.detail;
+	SyntaxTree* tree = null;
+	SyntaxNodeDescriptor callable = compilerLifetimeCallableSource(compilation, diagnostic.related, out tree);
+	for (uint depth = 0; depth < 32; depth++)
+	{
+		SemanticTypeDescriptor source = compilation.types.getType(sourceType);
+		SemanticTypeDescriptor target = compilation.types.getType(targetType);
+		SemanticLifetimeAnnotation actual = slot == 0 ? compilation.types.getCallableResultLifetime(sourceType)
+			: compilation.types.getCallableParameterLifetime(sourceType, slot - 1);
+		SemanticLifetimeAnnotation required = slot == 0 ? compilation.types.getCallableResultLifetime(targetType)
+			: compilation.types.getCallableParameterLifetime(targetType, slot - 1);
+		if (compilation.types.callableLifetimesMatchAt(sourceType, targetType, slot))
+		{
+			SemanticTypeId from = slot == 0 ? source.relatedType
+				: compilation.types.getComponent(source.componentStart + slot - 1);
+			SemanticTypeId to = slot == 0 ? target.relatedType
+				: compilation.types.getComponent(target.componentStart + slot - 1);
+			from = compilerLifetimeCallableCarrier(compilation.types, from);
+			to = compilerLifetimeCallableCarrier(compilation.types, to);
+			SemanticTypeDescriptor nestedFrom = compilation.types.getType(from);
+			SemanticTypeDescriptor nestedTo = compilation.types.getType(to);
+			bool nested = (nestedTo.kind == SemanticTypeKind.FUNCTION || nestedTo.kind == SemanticTypeKind.DELEGATE
+				|| nestedTo.kind == SemanticTypeKind.ONCE) && nestedFrom.kind == nestedTo.kind;
+			if (nested)
+			{
+				SyntaxNodeDescriptor parameter = slot == 0 ? default : compilerLifetimeParameterNode(tree, callable, slot - 1);
+				if ((uint)parameter.id != 0)
+				{
+					diagnostic.related.span = parameter.span;
+					callable = compilerLifetimeCallableSource(compilation, diagnostic.related, out tree);
+				}
+				else callable = default;
+				diagnostic.subject = default;
+				sourceType = from;
+				targetType = to;
+				for (slot = 0; slot <= nestedTo.componentCount; slot++)
+				{
+					if (!compilation.types.callableLifetimesMatchAt(from, to, slot)) break;
+					SemanticTypeId at = slot == 0 ? nestedFrom.relatedType
+						: compilation.types.getComponent(nestedFrom.componentStart + slot - 1);
+					SemanticTypeId bt = slot == 0 ? nestedTo.relatedType
+						: compilation.types.getComponent(nestedTo.componentStart + slot - 1);
+					if (!compilerLifetimeCompatibleAnnotations(compilation.types, at, bt)) break;
+				}
+				if (slot <= nestedTo.componentCount) continue;
+			}
+		}
+		bool hasScopedAnchors = actual.getAnchorCount() != 0;
+		if (actual.getKind() == SemanticLifetimeKind.SCOPED && !hasScopedAnchors)
+			for (uint input = 0; input <= source.componentCount && !hasScopedAnchors; input++)
+				hasScopedAnchors = compilation.types.callableLifetimeHasAnchor(sourceType, slot,
+					input == source.componentCount ? uint.MAX : input + 1);
+		if ((actual.getKind() == SemanticLifetimeKind.SCOPED
+				|| slot == 0 && actual.getKind() == SemanticLifetimeKind.UNSCOPED) && hasScopedAnchors
+			&& (slot == 0 || source.isOutParameter(slot - 1)))
+		{
+			CompilerDiagnosticArgument inputs = default;
+			inputs.kind = CompilerDiagnosticArgumentKind.TEXT;
+			uint anchors = 0;
+			uint written = 0;
+			bool hintFits = true;
+			bool bare = actual.getAnchorCount() == 0;
+			uint count = bare ? source.componentCount + 1 : actual.getAnchorCount();
+			for (uint index = 0; index < count; index++)
+			{
+				uint anchor = bare ? index == source.componentCount ? uint.MAX : index + 1
+					: actual.getAnchor(index);
+				if (bare && !compilation.types.callableLifetimeHasAnchor(sourceType, slot, anchor)) continue;
+				if (written != 0) compilerLifetimeAppend(&inputs, ", ");
+				CompilerDiagnosticArgument input = compilerLifetimeCallableName(compilation, diagnostic,
+					tree, callable, anchor, source.kind != SemanticTypeKind.FUNCTION);
+				compilerLifetimeAppend(&inputs, input.text[..input.textLength]);
+				if (written < 4 && anchor < 256) anchors |= anchor << (written * 8);
+				else hintFits = false;
+				written++;
+			}
+			CompilerDiagnosticArgument sourceName = compilationSourceTextArgument(
+				compilation.inputs[..compilation.treeCount], diagnostic.location);
+			if (slot != 0)
+				return appendCompilerCatalogDiagnostic(compilation.diagnostics, SEMANTIC_CALLABLE_OUT_RELATION_NOT_PRESERVED,
+					diagnostic.location, default, sourceName, inputs, default,
+					compilerLifetimeCallableName(compilation, diagnostic, tree, callable, slot,
+						source.kind != SemanticTypeKind.FUNCTION));
+			CompilerDiagnosticCode resultCode = target.kind == SemanticTypeKind.DELEGATE
+				? SEMANTIC_FUNCTION_RESULT_DELEGATE : target.kind == SemanticTypeKind.ONCE
+					? SEMANTIC_FUNCTION_RESULT_ONCE : SEMANTIC_FUNCTION_RESULT_FN;
+			return appendCompilerCatalogDiagnostic(compilation.diagnostics, resultCode, diagnostic.location,
+				default, sourceName, inputs, default,
+				depth == 0 && hintFits ? compilerLifetimeResultConversionHint(compilation, diagnostic, anchors, actual.getKind())
+					: compilationTextArgument(actual.getKind() == SemanticLifetimeKind.UNSCOPED
+						? "Write the same 'unscoped(...)' on the target's result."
+						: "Write the same 'scoped(...)' on the target's result."));
+		}
+		CompilerDiagnosticArgument annotation = default;
+		annotation.kind = CompilerDiagnosticArgumentKind.TEXT;
+		SemanticLifetimeKind kind = required.getKind();
+		if (kind == SemanticLifetimeKind.NONE)
+			kind = slot == 0 && target.kind == SemanticTypeKind.FUNCTION ? SemanticLifetimeKind.ESCAPED
+				: slot == 0 || target.isOutParameter(slot - 1) ? SemanticLifetimeKind.UNSCOPED : SemanticLifetimeKind.SCOPED;
+		compilerLifetimeAppend(&annotation, kind == SemanticLifetimeKind.ESCAPED ? "escaped"
+			: kind == SemanticLifetimeKind.UNSCOPED ? "unscoped" : "scoped");
+		if (required.getAnchorCount() != 0)
+		{
+			compilerLifetimeAppend(&annotation, "(");
+			for (uint index = 0; index < required.getAnchorCount(); index++)
+			{
+				if (index != 0) compilerLifetimeAppend(&annotation, ", ");
+				CompilerDiagnosticArgument name = compilerLifetimeCallableName(compilation, diagnostic, tree,
+					callable, required.getAnchor(index), target.kind != SemanticTypeKind.FUNCTION);
+				compilerLifetimeAppend(&annotation, name.text[..name.textLength]);
+			}
+			compilerLifetimeAppend(&annotation, ")");
+		}
+		CompilerDiagnosticCode code = target.kind == SemanticTypeKind.DELEGATE
+			? (slot == 0 ? SEMANTIC_CALLABLE_LIFETIME_MISMATCH_DELEGATE_RESULT : SEMANTIC_CALLABLE_LIFETIME_MISMATCH_DELEGATE)
+			: target.kind == SemanticTypeKind.ONCE
+				? (slot == 0 ? SEMANTIC_CALLABLE_LIFETIME_MISMATCH_ONCE_RESULT : SEMANTIC_CALLABLE_LIFETIME_MISMATCH_ONCE)
+				: (slot == 0 ? SEMANTIC_CALLABLE_LIFETIME_MISMATCH_FN_RESULT : SEMANTIC_CALLABLE_LIFETIME_MISMATCH);
+		CompilerDiagnosticArgument name = slot == 0 ? annotation : compilerLifetimeCallableName(compilation,
+			diagnostic, tree, callable, slot, target.kind != SemanticTypeKind.FUNCTION);
+		if (code == SEMANTIC_CALLABLE_LIFETIME_MISMATCH)
+		{
+			CompilerDiagnosticArgument sourceName = compilationSourceTextArgument(
+				compilation.inputs[..compilation.treeCount], diagnostic.location);
+			return appendCompilerCatalogDiagnostic(compilation.diagnostics, code, diagnostic.location, default,
+				sourceName, name, default, annotation);
+		}
+		return appendCompilerCatalogDiagnostic(compilation.diagnostics, code, diagnostic.location, default,
+			name, slot == 0 ? default : annotation);
+	}
+	return false;
+}
+
+// Writes the qualified name of [symbol] into [name]: its enclosing namespaces and types, then its own name.
+public uint copyQualifiedSymbolName(const SymbolIndex* symbols, SymbolId symbol, char[] name, bool destructor = false)
+{
+	fixed SymbolDescriptor[8] chain = default;
+	uint depth = 0;
+	SymbolId current = symbol;
+	while ((uint)current != 0 && (uint)current <= symbols.getSymbolCount() && depth < chain.length)
+	{
+		chain[depth] = symbols.getSymbol((uint)current - 1);
+		current = chain[depth].owner;
+		depth++;
+	}
+	uint length = 0;
+	for (uint index = depth; index != 0; index--)
+	{
+		if (length != 0)
+			length = appendCompilerDisplayText(name, length, "::");
+		if (index == 1 && destructor)
+			length = appendCompilerDisplayText(name, length, "~");
+		length = appendCompilerDisplayText(name, length, chain[index - 1].name);
+	}
+	return length;
+}
+
+public uint appendCompilerDisplayText(char[] destination, uint length, const char[] text)
+{
+	for (nuint index = 0; index < text.length && length < destination.length; index++)
+		destination[length++] = text[index];
+	return length;
+}
+
+// Marks, in a bit set indexed by signature, every signature a production build leaves out: those declared with
+// a test attribute or under a requirement that `TEST_MODULE` alone makes false. The set is empty when no
+// document names `TEST_MODULE`.
+public uint[] compilationFindOmittedSignatures(
+	CompilationSources* sources,
+	SemanticSignatureSet* signatures,
+	SymbolIndex* symbols,
+	bool testMode,
+	unscoped(productionValues) SyntaxConfigurationValue[] availabilityValues,
+	SyntaxConfigurationValue[] productionValues,
+	within Allocator* allocator)
+{
+	uint productionValueCount = 0;
+	for (uint valueIndex = 0; valueIndex < availabilityValues.length; valueIndex++)
+		if (compilationUsesAvailabilityAtom(
+			sources.inputs[..sources.treeCount], availabilityValues[valueIndex].name))
+			productionValues[productionValueCount++] = availabilityValues[valueIndex];
+	// A test build runs the root module with `TEST_MODULE` true; every other module stays a production build.
+	for (uint valueIndex = 0; testMode && valueIndex < productionValueCount; valueIndex++)
+		if (productionValues[valueIndex].name.compareTo("TEST_MODULE") == 0)
+			productionValues[valueIndex].enabled = false;
+	if (productionValueCount == 0)
+		return default;
+	uint signatureCount = signatures.getSignatureCount();
+	uint[] omitted = new uint[signatureCount / 32 + 2];
+	if (omitted.elements == null)
+		return default;
+	DocumentId cachedDocument = default;
+	bool cachedMayBeTestOnly = false;
+	for (uint signatureIndex = 0; signatureIndex < signatureCount; signatureIndex++)
+	{
+		SemanticSignatureDescriptor signature = signatures.getSignatureAt(signatureIndex);
+		bool inRootModule = false;
+		for (uint rootIndex = 0; testMode && rootIndex < sources.rootDocumentCount
+			&& !inRootModule; rootIndex++)
+			inRootModule = sources.rootDocuments[rootIndex] == (uint)signature.getDocument();
+		if ((uint)signature.getSymbol() == 0 || inRootModule
+			|| !compilationDocumentMayBeTestOnly(sources, signature.getDocument(),
+				&cachedDocument, &cachedMayBeTestOnly)
+			|| !semanticDeclarationOmittedInProduction(
+				sources.inputs[..sources.treeCount],
+				symbols.getSymbol((uint)signature.getSymbol() - 1),
+				productionValues[..productionValueCount]))
+			continue;
+		uint raw = signature.getId().raw();
+		omitted[raw / 32] |= (uint)1 << (raw % 32);
+	}
+	return omitted;
+}
+
+// Reports whether [document] names `TEST_MODULE`, remembering the answer for the last document asked.
+bool compilationDocumentMayBeTestOnly(
+	CompilationSources* sources,
+	DocumentId document,
+	DocumentId* cachedDocument,
+	bool* cachedAnswer)
+{
+	if (*cachedDocument == document && (uint)document != 0)
+		return *cachedAnswer;
+	bool answer = false;
+	for (uint inputIndex = 0; inputIndex < sources.treeCount; inputIndex++)
+	{
+		if (sources.inputs[inputIndex].document != document)
+			continue;
+		SymbolIndexInput[] one = sources.inputs[inputIndex..inputIndex + 1];
+		answer = compilationUsesAvailabilityAtom(one, "TEST_MODULE");
+		break;
+	}
+	*cachedDocument = document;
+	*cachedAnswer = answer;
+	return answer;
+}

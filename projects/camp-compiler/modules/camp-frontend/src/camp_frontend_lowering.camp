@@ -1,0 +1,312 @@
+namespace Camp;
+
+// The function a compilation enters, and where its failures are reported.
+public struct CompilationEntry
+{
+	SemanticSignatureId signature;
+	SourceId source;
+	byte argumentCount;
+	SourceLocation failure;
+}
+
+/// Selects the graph, references and requested demand for portable lowering.
+public struct CompilationLoweringOptions
+{
+	BuildGraph* graph;
+	const CompilationCompiledModule[] references;
+	LoweringFactoryTest[] factoryTests;
+	uint demandLimit;
+	bool sourceCompleteConditions;
+}
+
+/// Transfers the lowered module and reports whether it has any executable code.
+public struct CompilationLoweringResult
+{
+	escaped LoweringFragment* fragment;
+	uint passes;
+	bool codeless;
+}
+
+public bool compilationHasConditionalSymbols(SymbolIndex* symbols)
+{
+	if (symbols == null)
+		return false;
+	for (uint index = 0; index < symbols.getSymbolCount(); index++)
+	{
+		uint availability = symbols.getAvailability(symbols.getSymbol(index).id);
+		if (availability == 0 || availability > symbols.getAvailabilityFormulaCount())
+			continue;
+		if (symbols.getAvailabilityFormula(availability).getKind()
+			!= ConditionalFormulaKind.TRUE)
+			return true;
+	}
+	return false;
+}
+
+/// Completes iterator layout from kept bodies, replacing the analysis only when it contains a failed bind.
+public CompilationPhaseOutcome layOutCompilationIterators(
+	CompilerBodyDiagnosticContext* context,
+	SemanticConstantSet* constants,
+	SemanticBodyAnalysis* bodies,
+	SyntaxConfigurationValue[] availabilityValues,
+	out escaped SemanticBodyAnalysis* activeBodies,
+	within Allocator* allocator)
+{
+	activeBodies = (escaped)bodies;
+	// The bodies bound by the first pass are kept unless one of them failed to bind. A body that fails to bind
+	// is reported only when it was the first body asked for, and lowering asks in its own order, so lowering
+	// binds every body again in that case.
+	if (activeBodies != null && activeBodies.hasBindFailures())
+	{
+		fixed char[SEMANTIC_MODULE_REQUIREMENT_CAPACITY] moduleRequirement = default;
+		const char[] kept = activeBodies.getModuleRequirement();
+		for (nuint index = 0; index < kept.length; index++)
+			moduleRequirement[index] = kept[index];
+		releaseSemanticBodyAnalysis(activeBodies);
+		activeBodies = (escaped)SemanticBodyAnalysis.begin();
+		if (activeBodies != null)
+			activeBodies.setModuleRequirement(moduleRequirement[..kept.length]);
+	}
+	if (activeBodies == null)
+		return CompilationPhaseOutcome.RESOURCE_FAILED;
+	// The bodies bound so far are kept; the bodies bound from here on follow the implicit within policy.
+	activeBodies.setExplicitWithin(false);
+	// A generator state's lifted locals are typed once bodies are bound, before anything lays it out.
+	if (!completeIteratorLayouts(context.expansion, activeBodies, context.types,
+		context.signatures, context.inputs[..context.treeCount],
+		constants, (escaped)availabilityValues))
+	{
+		return CompilationPhaseOutcome.SEMANTIC_FAILED;
+	}
+	return CompilationPhaseOutcome.CONTINUE;
+}
+
+// Lists the referenced projects that were compiled apart, by the module identity their documents carry.
+LoweringCompiledModule[] compilationLoweringModules(BuildGraph* graph, const CompilationCompiledModule[] references, within allocator)
+{
+	LoweringCompiledModule[] modules = new LoweringCompiledModule[references.length + 1];
+	if (modules.elements == null)
+		return modules;
+	uint count = 0;
+	for (uint index = 0; index < (uint)references.length; index++)
+		if (!references[index].producerApiOnly && !compilationSourceReferenceInGraph(graph, references, index))
+		{
+			LoweringCompiledModule entry = { compilationReferenceModule(index), references[index].name };
+			modules[count++] = (escaped)entry;
+		}
+	for (uint moduleIndex = 0; moduleIndex < graph.getModuleCount(); moduleIndex++)
+	{
+		BuildModuleDescriptor candidate = graph.getModule(moduleIndex);
+		int index = findCompilationSourceReference(graph, references, candidate.id);
+		if (index >= 0 && !references[index].producerApiOnly)
+		{
+			LoweringCompiledModule entry = { candidate.id, references[index].name };
+			modules[count++] = (escaped)entry;
+		}
+	}
+	return modules[..count];
+}
+
+/// Lowers a program or library with the same availability retries as the compiler service.
+public CompilationPhaseOutcome lowerCompilation(
+	CompilerBodyDiagnosticContext* context,
+	SemanticConstantSet* constants,
+	SemanticBodyAnalysis* bodies,
+	const CompilationLoweringOptions* options,
+	CompilationEntry entry,
+	SyntaxConfigurationValue[] availabilityValues,
+	const uint[] omitted,
+	out CompilationLoweringResult result,
+	within Allocator* allocator)
+{
+	result = default;
+	CompilerDiagnosticStore* diagnostics = context.diagnostics;
+	uint availabilityValueCount = (uint)availabilityValues.length;
+	SymbolIndex* expandedSymbols = context.expansion.getSemanticSymbols();
+	LoweringFailureSet* loweringFailures = LoweringFailureSet.begin();
+	LoweringCompiledModule[] compiledModules = compilationLoweringModules(options.graph, options.references) finally delete;
+	SemanticScalarLoweringOptions loweringOptions = {
+		.expansion = context.expansion,
+		.constants = constants,
+		.buildValues = (escaped)availabilityValues[..availabilityValueCount],
+		.failures = loweringFailures,
+		.factoryTests = (escaped)options.factoryTests,
+		.compiledModules = (escaped)compiledModules,
+	};
+	result.passes++;
+	SemanticLoweringResult lowered = options.sourceCompleteConditions
+		? lowerSemanticScalarModule(bodies, context.types,
+			context.signatures, context.inputs[..context.treeCount],
+			expandedSymbols, libraryRoots: entry.signature.isNone(), omitted: omitted,
+			options: loweringOptions)
+		: lowerSemanticScalarBody(bodies, context.types,
+			context.signatures, context.inputs[..context.treeCount],
+			expandedSymbols, entry.signature, demandLimit: options.demandLimit,
+			options: loweringOptions);
+	// Retry an unavailable body when a member it needs was intentionally excluded from this build's layout.
+	uint[] retryOmitted = new uint[context.signatures.getSignatureCount() / 32 + 2] finally delete;
+	if (retryOmitted.elements != null)
+		for (uint wordIndex = 0; wordIndex < omitted.length && wordIndex < retryOmitted.length; wordIndex++)
+			retryOmitted[wordIndex] = omitted[wordIndex];
+	for (uint attempt = 0; attempt < context.signatures.getSignatureCount()
+		&& !lowered.succeeded() && options.sourceCompleteConditions && loweringFailures != null
+		&& retryOmitted.elements != null; attempt++)
+	{
+		if (!compilationOmitFailedUnavailable(context.signatures, expandedSymbols,
+			availabilityValues[..availabilityValueCount], retryOmitted, loweringFailures))
+			break;
+		releaseLoweringFailureSet(loweringFailures);
+		loweringFailures = LoweringFailureSet.begin();
+		loweringOptions.failures = loweringFailures;
+		result.passes++;
+		lowered = lowerSemanticScalarModule(bodies, context.types,
+			context.signatures, context.inputs[..context.treeCount],
+			expandedSymbols, libraryRoots: entry.signature.isNone(),
+			omitted: retryOmitted, options: loweringOptions);
+	}
+	if (lowered.isCodeless())
+	{
+		// A library with no function has no code image; its module holds its metadata alone.
+		if (loweringFailures != null)
+			releaseLoweringFailureSet(loweringFailures);
+		result.codeless = true;
+		return CompilationPhaseOutcome.CONTINUE;
+	}
+	if (!lowered.succeeded())
+	{
+		if (loweringFailures != null && loweringFailures.getFailureCount() != 0)
+		{
+			for (uint failureIndex = 0; failureIndex < loweringFailures.getFailureCount();
+				failureIndex++)
+			{
+				LoweringFailure failure = loweringFailures.getFailure(failureIndex);
+				if (options.sourceCompleteConditions && retryOmitted.elements != null
+					&& compilationCanOmitFailedBody(context.signatures, expandedSymbols,
+						availabilityValues, retryOmitted, failure))
+					continue;
+				// A failure that lowering could not pin to a statement still belongs to one
+				// body: name that body's declaration rather than reporting it without a place.
+				SourceLocation failedAt = failure.getLocation();
+				SymbolId body = default;
+				if (!failure.getBody().isNone())
+				{
+					SemanticSignatureDescriptor failedSignature =
+						context.signatures.getSignature(failure.getBody());
+					if ((uint)failedAt.document == 0)
+						failedAt = { failedSignature.getDocument(), failedSignature.getSpan() };
+					if (entry.signature.isNone() && options.sourceCompleteConditions
+						&& !expandedSymbols.isAvailable(failedSignature.getSymbol(), availabilityValues))
+						body = failedSignature.getSymbol();
+				}
+				SemanticBodyDiagnostic conversion = failure.getArgumentConversion();
+				if (conversion.code == SemanticBodyDiagnosticCode.ARGUMENT_CONVERSION)
+					reportCompilerBodyDiagnostic(context, conversion);
+				else
+					appendLoweringFailureDiagnostic(diagnostics, options.references, expandedSymbols, failure.getCode(),
+						failedAt, failure.getDetail(), failure.getSubject(), options.demandLimit,
+						entry.failure, body);
+			}
+		}
+		else if (lowered.getArgumentConversion().code == SemanticBodyDiagnosticCode.ARGUMENT_CONVERSION)
+			reportCompilerBodyDiagnostic(context, lowered.getArgumentConversion());
+		else
+			appendLoweringFailureDiagnostic(diagnostics, options.references, expandedSymbols, lowered.getDiagnostic(),
+				lowered.getFailedLocation(), lowered.getFailedDetail(), lowered.getFailedSubject(),
+				options.demandLimit, entry.failure);
+		if (loweringFailures != null)
+			releaseLoweringFailureSet(loweringFailures);
+		return CompilationPhaseOutcome.FAILED;
+	}
+	if (loweringFailures != null)
+		releaseLoweringFailureSet(loweringFailures);
+	result.fragment = lowered.getFragment();
+	return CompilationPhaseOutcome.CONTINUE;
+}
+
+// A false requirement on a body alone says nothing about the cause of its failure. The field lookup
+// marks the missing reference only when the layout excluded that field under the build's fixed flags.
+bool compilationCanOmitFailedBody(
+	SemanticSignatureSet* signatures,
+	SymbolIndex* symbols,
+	SyntaxConfigurationValue[] availabilityValues,
+	const uint[] retryOmitted,
+	LoweringFailure failure)
+{
+	if (failure.getCode() != LoweringDiagnosticCode.INVALID_REFERENCE || (uint)failure.getSubject() == 0)
+		return false;
+	SemanticSignatureId body = failure.getBody();
+	if (body.isNone() || compilationSignatureOmitted(retryOmitted, body))
+		return false;
+	SymbolId symbol = signatures.getSignature(body).getSymbol();
+	return (uint)symbol != 0 && !symbols.isAvailable(symbol, availabilityValues);
+}
+
+// Marks the failed bodies for a retry only when every failure was caused by build availability.
+bool compilationOmitFailedUnavailable(
+	SemanticSignatureSet* signatures,
+	SymbolIndex* symbols,
+	SyntaxConfigurationValue[] availabilityValues,
+	uint[] retryOmitted,
+	LoweringFailureSet* failures)
+{
+	uint failureCount = failures.getFailureCount();
+	if (failureCount == 0)
+		return false;
+	for (uint failureIndex = 0; failureIndex < failureCount; failureIndex++)
+		if (!compilationCanOmitFailedBody(signatures, symbols, availabilityValues, retryOmitted,
+			failures.getFailure(failureIndex)))
+			return false;
+	for (uint failureIndex = 0; failureIndex < failureCount; failureIndex++)
+	{
+		uint raw = failures.getFailure(failureIndex).getBody().raw();
+		retryOmitted[raw / 32] |= (uint)1 << (raw % 32);
+	}
+	return true;
+}
+
+/// Maps one lowering failure to its service diagnostic. The lowering pass
+/// identifies the actual failing construct's location whenever it can; the
+/// entry point's own location is used only when it could not attribute the
+/// failure to a specific place.
+void appendLoweringFailureDiagnostic(
+	CompilerDiagnosticStore* diagnostics,
+	const CompilationCompiledModule[] references,
+	SymbolIndex* symbols,
+	LoweringDiagnosticCode code,
+	SourceLocation failedLocation,
+	LoweringDiagnosticDetail detail,
+	SymbolId subject,
+	uint loweringDemandLimit,
+	SourceLocation entryFailure,
+	SymbolId body = default)
+{
+	SourceLocation location = (uint)failedLocation.document != 0 ? failedLocation : entryFailure;
+	CompilerDiagnosticArgument bodyName = compilationNamespaceArgument(symbols, body, true);
+	if (bodyName.textLength != 0)
+		bodyName.kind = CompilerDiagnosticArgumentKind.LOWERING_BODY;
+	if (code == CAPACITY_EXCEEDED && loweringDemandLimit != 0)
+		appendCompilerCatalogDiagnostic(diagnostics, LOWERING_DEMAND_LIMIT_EXCEEDED, location, thirdArgument: bodyName);
+	else if (code == CAPACITY_EXCEEDED)
+		appendCompilerUniqueDiagnostic(diagnostics, SERVICE_RESOURCE_BUDGET_EXCEEDED,
+			RESOURCE_LIMIT, location, thirdArgument: bodyName);
+	else
+	{
+		CompilerDiagnosticCode failureCode = compilationLoweringDiagnosticCode(code);
+		if (failureCode == CompilerDiagnosticCode.UNSUPPORTED_LOWERING)
+			appendCompilerCatalogDiagnostic(diagnostics, failureCode, location, default,
+				{ CompilerDiagnosticArgumentKind.UNSIGNED_VALUE, (uint)detail, default }, thirdArgument: bodyName);
+		else if (failureCode == CompilerDiagnosticCode.SEMANTIC_IMPORTED_DELETE_ALLOCATOR_UNAVAILABLE)
+		{
+			SymbolDescriptor declaration = symbols.getSymbol((uint)subject - 1);
+			int reference = diagnostics.getDocumentInterface(declaration.document);
+			const char[] provider = reference >= 0 && (uint)reference < references.length ? references[(uint)reference].name : default;
+			appendCompilerCatalogDiagnostic(diagnostics, failureCode, location, default,
+				compilationNamespaceArgument(symbols, subject, true),
+				compilationTextArgument(provider), thirdArgument: bodyName);
+		}
+		else
+			appendCompilerCatalogDiagnostic(diagnostics, failureCode, location, default, default, default,
+				compilationLoweringDiagnosticName(code), bodyName);
+	}
+}
+

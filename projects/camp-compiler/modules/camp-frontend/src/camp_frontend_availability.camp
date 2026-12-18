@@ -1,0 +1,503 @@
+namespace Camp;
+
+/// Supplied build graph, target and policy used to prove a compilation's availability.
+public struct CompilationAvailabilityOptions
+{
+	BuildGraph* graph;
+	const char[] rootBuildPath;
+	ConfigurationDefinitionInput[] definitions;
+	uint requirePolicy;
+	uint withinPolicy;
+	TargetSelectionOptions target;
+	const char[] defaultTargetName;
+	bool recordTargetFacts;
+}
+
+/// Retains the written root requirement and any target-selection or size failure for the availability phase.
+public void prepareCompilationRequirement(CompilationSources* sources, TargetCatalog* catalog,
+	const CompilationAvailabilityOptions* options)
+{
+	sources.moduleRequirementTooLong = false;
+	sources.targetResolutionFailed = false;
+	sources.moduleRequirementLength = within (sources.ownerAllocator) compilationModuleRequirement(catalog, options,
+		sources.moduleRequirement[..], &sources.moduleRequirementTooLong, &sources.targetResolutionFailed);
+}
+
+/// The result of reading a policy of a root: [explicitMode] is the mode in force, and [conflict] is set, with
+/// [location], when the command line and the root's build file give different modes.
+struct CompilationPolicyMode
+{
+	bool explicitMode;
+	bool conflict;
+	SourceLocation location;
+}
+
+/// Reads one explicit/implicit policy of the root. An option wins: the command line and a build file
+/// named on it are one precedence level, so two different modes are a conflict; a `#build` line of a source is below
+/// them and counts only when neither gives a mode. Without an option, `--artifact static`
+/// or `shared` is explicit and `exec` implicit; with no `--artifact`, a root that declares `main` is implicit and any
+/// other root is explicit.
+CompilationPolicyMode compilationPolicyMode(
+	BuildGraph* graph,
+	const char[] rootBuildPath,
+	uint commandLinePolicy,
+	bool rootDeclaresMain,
+	BuildDirectiveKind explicitKind = BuildDirectiveKind.EXPLICIT_REQUIRES,
+	BuildDirectiveKind implicitKind = BuildDirectiveKind.IMPLICIT_REQUIRES)
+{
+	CompilationPolicyMode result = { true };
+	uint filePolicy = 0;
+	bool artifactNamed = false;
+	bool artifactExplicit = false;
+	for (uint moduleIndex = 0; graph != null && moduleIndex < graph.getModuleCount(); moduleIndex++)
+	{
+		BuildModuleDescriptor module = graph.getModule(moduleIndex);
+		if (module.buildPath.compareTo(rootBuildPath) != 0)
+			continue;
+		for (uint directiveIndex = 0; directiveIndex < graph.getDirectiveCount(moduleIndex); directiveIndex++)
+		{
+			BuildDirectiveDescriptor directive = graph.getDirective(moduleIndex, directiveIndex);
+			if (directive.hasCondition())
+				continue;
+			if (directive.kind == explicitKind || directive.kind == implicitKind)
+			{
+				uint policy = directive.kind == explicitKind ? 1 : 2;
+				// A `#build` line is below the command line, which overrides it.
+				if (commandLinePolicy != 0 && policy != commandLinePolicy && !result.conflict
+					&& directive.provenance != ConfigurationProvenance.SOURCE_DIRECTIVE)
+				{
+					result.conflict = true;
+					result.location = directive.location;
+				}
+				if (filePolicy == 0)
+					filePolicy = policy;
+			}
+			if (directive.kind == BuildDirectiveKind.ARTIFACT && directive.value != null)
+			{
+				artifactNamed = true;
+				artifactExplicit = directive.value.compareTo("static") == 0
+					|| directive.value.compareTo("shared") == 0;
+			}
+		}
+		break;
+	}
+	uint policy = commandLinePolicy != 0 ? commandLinePolicy : filePolicy;
+	if (policy != 0)
+		result.explicitMode = policy == 1;
+	else if (artifactNamed)
+		result.explicitMode = artifactExplicit;
+	else
+		result.explicitMode = !rootDeclaresMain;
+	return result;
+}
+
+/// Reports whether a source document of the root declares a function named `main`.
+bool compilationRootDeclaresMain(const CompilationSources* sources, SymbolIndex* symbols)
+{
+	for (uint index = 0; index < symbols.getSymbolCount(); index++)
+	{
+		SymbolDescriptor symbol = symbols.getSymbol(index);
+		if (symbol.kind != SymbolKind.MEMBER || symbol.name.compareTo("main") != 0)
+			continue;
+		if ((uint)symbol.owner != 0 && symbols.getSymbol((uint)symbol.owner - 1).kind != SymbolKind.NAMESPACE)
+			continue;
+		for (uint rootIndex = 0; rootIndex < sources.rootDocumentCount; rootIndex++)
+			if (sources.rootDocuments[rootIndex] == (uint)symbol.document)
+				return true;
+	}
+	return false;
+}
+
+/// Reports whether sources default to the explicit within policy: the root's `--explicit-within`
+/// or `--implicit-within` decides, then its `--artifact` (a library is explicit, an executable
+/// implicit), and a root that names neither is an executable when it declares `main`.
+public bool compilationDefaultsToExplicitWithin(
+	BuildGraph* graph,
+	const char[] rootBuildPath,
+	SemanticSignatureSet* signatures,
+	uint signatureCount)
+{
+	for (uint moduleIndex = 0; graph != null && moduleIndex < graph.getModuleCount(); moduleIndex++)
+	{
+		BuildModuleDescriptor module = graph.getModule(moduleIndex);
+		if (module.buildPath.compareTo(rootBuildPath) != 0)
+			continue;
+		bool artifactExplicit = false;
+		bool artifactNamed = false;
+		for (uint directiveIndex = 0; directiveIndex < graph.getDirectiveCount(moduleIndex); directiveIndex++)
+		{
+			BuildDirectiveDescriptor directive = graph.getDirective(moduleIndex, directiveIndex);
+			if (directive.hasCondition())
+				continue;
+			if (directive.kind == BuildDirectiveKind.EXPLICIT_WITHIN)
+				return true;
+			if (directive.kind == BuildDirectiveKind.IMPLICIT_WITHIN)
+				return false;
+			if (directive.kind == BuildDirectiveKind.ARTIFACT && directive.value != null)
+			{
+				artifactNamed = true;
+				artifactExplicit = directive.value.compareTo("static") == 0
+					|| directive.value.compareTo("shared") == 0;
+			}
+		}
+		if (artifactNamed)
+			return artifactExplicit;
+		break;
+	}
+	for (uint index = 0; index < signatureCount; index++)
+	{
+		SemanticSignatureDescriptor candidate = signatures.getSignatureAt(index);
+		if (candidate.getKind() == SemanticCallableKind.FUNCTION
+			&& candidate.getSourceName().compareTo("main") == 0)
+			return false;
+	}
+	return true;
+}
+
+/// Reads the root's unconditional `--natural-min` and `--natural-max`, the assumed natural-width range of
+/// the compilation (design note 4.8). A root that names neither gets the default, 4 to 8 bytes. A command-line
+/// option is a root directive too, so it needs no separate path.
+/// Writes the root's written module requirement into [destination]: every unconditional `--requires` expression, each
+/// in parentheses and joined by `&&`. A command-line option is a root directive too, so it needs no separate path.
+/// Returns the length written, zero when the root has none. Sets [tooLong] and returns zero when the text does not fit
+/// [destination]; it is reported, never cut.
+uint compilationModuleRequirement(TargetCatalog* catalog, const CompilationAvailabilityOptions* options,
+	char[] destination, bool* tooLong, bool* targetFailed, within allocator)
+{
+	BuildGraph* graph = options.graph;
+	uint length = 0;
+	for (uint moduleIndex = 0; graph != null && moduleIndex < graph.getModuleCount(); moduleIndex++)
+	{
+		BuildModuleDescriptor module = graph.getModule(moduleIndex);
+		if (module.buildPath.compareTo(options.rootBuildPath) != 0)
+			continue;
+		for (uint directiveIndex = 0; directiveIndex < graph.getDirectiveCount(moduleIndex); directiveIndex++)
+		{
+			BuildDirectiveDescriptor directive = graph.getDirective(moduleIndex, directiveIndex);
+			if (directive.kind != BuildDirectiveKind.REQUIRES || directive.hasCondition() || directive.value == null)
+				continue;
+			if (!appendModuleRequirement(destination, &length, directive.value))
+			{
+				*tooLong = true;
+				return 0;
+			}
+		}
+		break;
+	}
+	// A `--requires` on the command line is a definition of the root, not a directive of its build file.
+	for (nuint index = 0; index < options.definitions.length; index++)
+	{
+		ConfigurationDefinitionInput definition = options.definitions[index];
+		if (definition.kind != ConfigurationDefinitionKind.REQUIRE
+			|| definition.provenance != ConfigurationProvenance.COMMAND_LINE)
+			continue;
+		if (!appendModuleRequirement(destination, &length, definition.value))
+		{
+			*tooLong = true;
+			return 0;
+		}
+	}
+	if (options.recordTargetFacts)
+	{
+		bool unresolved = false;
+		if (!appendNativeTargetFacts(catalog, options.target, options.defaultTargetName, destination, &length, &unresolved))
+		{
+			if (unresolved)
+				*targetFailed = true;
+			else
+				*tooLong = true;
+			return 0;
+		}
+	}
+	return length;
+}
+
+/// Reports whether the written module requirement [requirement] spells the flag [name].
+bool compilationRequirementNamesAtom(const char[] requirement, const char[] name)
+{
+	for (nuint start = 0; start + name.length <= requirement.length; start++)
+	{
+		bool before = start == 0 || !compilationIsAtomCharacter(requirement[start - 1]);
+		bool after = start + name.length == requirement.length
+			|| !compilationIsAtomCharacter(requirement[start + name.length]);
+		if (!before || !after)
+			continue;
+		bool equal = true;
+		for (nuint index = 0; index < name.length && equal; index++)
+			equal = requirement[start + index] == name[index];
+		if (equal)
+			return true;
+	}
+	return false;
+}
+
+bool compilationIsAtomCharacter(char value) =>
+	value == '_' || value >= 'A' && value <= 'Z' || value >= 'a' && value <= 'z' || value >= '0' && value <= '9';
+
+public bool compilationUsesAvailabilityAtom(SymbolIndexInput[] inputs, const char[] name)
+{
+	for (uint inputIndex = 0; inputIndex < inputs.length; inputIndex++)
+	{
+		SyntaxTree* tree = inputs[inputIndex].tree;
+		LexedDocument* document = tree.getLexedDocument();
+		for (uint tokenIndex = 0; tokenIndex < document.getTokenCount(); tokenIndex++)
+		{
+			SyntaxToken token = default;
+			if (!document.getToken(tokenIndex, out token)
+				|| token.kind != SyntaxTokenKind.IDENTIFIER
+				|| token.span.length != name.length)
+				continue;
+			fixed char[128] spelling = default;
+			if (name.length > spelling.length)
+				return true;
+			uint required = 0;
+			if (tree.copySource(token.span, spelling[..], out required) != OK)
+				return true;
+			if (spelling[..required].compareTo(name) == 0)
+				return true;
+		}
+	}
+	return false;
+}
+
+/// Proves each use of a conditionally available declaration, reporting the unproven ones.
+public CompilationPhaseOutcome analyzeCompilationAvailability(
+	CompilationSources* sources,
+	CompilerDiagnosticStore* diagnostics,
+	SymbolIndex* symbols,
+	const CompilationAvailabilityOptions* options,
+	unscoped(proofValues) SyntaxConfigurationValue[] availabilityValues,
+	SyntaxConfigurationValue[] proofValues,
+	PublishedModuleRequirement* published,
+	out escaped SemanticAvailabilityAnalysis* requirements,
+	out bool availabilityFailed,
+	within Allocator* allocator)
+{
+	requirements = null;
+	uint availabilityValueCount = (uint)availabilityValues.length;
+	availabilityFailed = false;
+	uint proofValueCount = 0;
+	// The written requirement supplies proof vocabulary even when its atoms do not appear in source.
+	const char[] moduleRequirement = sources.moduleRequirement[..sources.moduleRequirementLength];
+	if (sources.targetResolutionFailed)
+	{
+		appendCompilerCatalogDiagnostic(diagnostics, TARGET_RESOLUTION_FAILED, default);
+		availabilityFailed = true;
+		return CompilationPhaseOutcome.CONTINUE;
+	}
+	if (sources.moduleRequirementTooLong)
+	{
+		appendCompilerCatalogDiagnostic(diagnostics, SEMANTIC_REQUIREMENT_TOO_LONG, default);
+		availabilityFailed = true;
+		return CompilationPhaseOutcome.CONTINUE;
+	}
+	for (uint valueIndex = 0; valueIndex < availabilityValueCount; valueIndex++)
+		if (compilationUsesAvailabilityAtom(
+			sources.inputs[..sources.treeCount], availabilityValues[valueIndex].name)
+			|| compilationRequirementNamesAtom(moduleRequirement,
+				availabilityValues[valueIndex].name))
+			proofValues[proofValueCount++] = availabilityValues[valueIndex];
+	CompilationPolicyMode mode = compilationPolicyMode(options.graph, options.rootBuildPath,
+		options.requirePolicy, compilationRootDeclaresMain(sources, symbols));
+	CompilationPolicyMode withinMode = default;
+	if (options.withinPolicy != 0)
+		withinMode = compilationPolicyMode(options.graph, options.rootBuildPath, options.withinPolicy, false,
+			BuildDirectiveKind.EXPLICIT_WITHIN, BuildDirectiveKind.IMPLICIT_WITHIN);
+	if (mode.conflict || withinMode.conflict)
+	{
+		appendCompilerCatalogDiagnostic(diagnostics, BUILD_CONFLICTING_OPTION, mode.conflict ? mode.location : withinMode.location);
+		availabilityFailed = true;
+		return CompilationPhaseOutcome.CONTINUE;
+	}
+	SemanticAvailabilityAnalysis* availability = SemanticAvailabilityAnalysis.begin();
+	if (availability == null)
+		return CompilationPhaseOutcome.RESOURCE_FAILED;
+	// The compilation keeps the analysis: its contributions are what an implicit-mode module publishes.
+	requirements = (escaped)availability;
+	availability.setModuleRequirement(moduleRequirement);
+	availability.setImplicitMode(!mode.explicitMode);
+	SemanticAvailabilityResult availabilityResult = analyzeSemanticAvailability(
+		availability, sources.inputs[..sources.treeCount], symbols,
+		proofValues[..proofValueCount]);
+	// An unproven use does not prevent signature binding, so a build reports the availability
+	// failures together with the signature contracts that are independent of them.
+	availabilityFailed = !availabilityResult.succeeded();
+	if (availabilityFailed)
+	{
+		if (availabilityResult.status == RESOURCE_LIMIT)
+			return CompilationPhaseOutcome.RESOURCE_FAILED;
+		for (uint diagnosticIndex = 0;
+			diagnosticIndex < availability.getDiagnosticCount(); diagnosticIndex++)
+		{
+			SemanticBodyDiagnostic diagnostic = availability.getDiagnostic(diagnosticIndex);
+			bool unguarded = diagnostic.code
+				== SemanticBodyDiagnosticCode.AVAILABILITY_UNGUARDED_USE;
+			if (unguarded)
+				appendCompilerCatalogDiagnostic(diagnostics,
+					SEMANTIC_UNAVAILABLE_REFERENCE,
+					diagnostic.location);
+			else if (diagnostic.code == SemanticBodyDiagnosticCode.AVAILABILITY_TOO_COMPLEX)
+				appendCompilerCatalogDiagnostic(diagnostics, SEMANTIC_REQUIREMENT_TOO_COMPLEX,
+					diagnostic.location);
+			else if (diagnostic.code == SemanticBodyDiagnosticCode.DECLARATION_ONLY_IMPLEMENTATION)
+				appendCompilerCatalogDiagnostic(diagnostics, BUILD_DECLARATION_ONLY_IMPLEMENTATION, diagnostic.location);
+			else if (diagnostic.code == SemanticBodyDiagnosticCode.AVAILABILITY_UNKNOWN_FLAG)
+			appendUnknownConfigurationFlagDiagnostic(diagnostics,
+				sources.inputs[..sources.treeCount], diagnostic.location);
+			else
+				appendCompilerCatalogDiagnostic(diagnostics, SEMANTIC_INVALID,
+					diagnostic.location);
+		}
+		if (availability.getDiagnosticCount() == 0)
+			appendCompilerCatalogDiagnostic(diagnostics, SEMANTIC_INVALID,
+				availabilityResult.diagnostic.location);
+	}
+	else if (!publishCompilationRequirement(sources, availability, published))
+		return CompilationPhaseOutcome.RESOURCE_FAILED;
+	return CompilationPhaseOutcome.CONTINUE;
+}
+
+/// One implicit-mode contribution in its published form: its canonical requirement and where the use that needs it is.
+public struct CompilationRequirementEntry
+{
+	/// The canonical requirement, never empty.
+	escaped char[] text;
+	/// `path(line,column)` of the first use that needs the requirement.
+	escaped char[] origin;
+}
+
+/// Owns the requirement text and its source-attributed contributions for one compiled module.
+public struct PublishedModuleRequirement
+{
+	escaped char[] text;
+	escaped CompilationRequirementEntry[] contributions;
+	uint count;
+
+	/// Releases the text and its contributions using the allocation context that published them.
+	public void release(within allocator)
+	{
+		delete this.text;
+		for (uint index = 0; index < this.count; index++)
+		{
+			delete this.contributions[index].text;
+			delete this.contributions[index].origin;
+		}
+		delete this.contributions;
+	}
+}
+
+/// The most characters the published module requirement text may take before it is kept as written.
+internal inline uint COMPILATION_PUBLISHED_REQUIREMENT_CAPACITY = 131072;
+
+/// Copies [text] into storage owned by [allocator]; an empty text is an empty array.
+escaped char[] compilationCopyRequirementText(const char[] text, within Allocator* allocator)
+{
+	char[] copy = new char[text.length];
+	if (text.length != 0 && copy.elements == null)
+		return default;
+	for (nuint index = 0; index < text.length; index++)
+		copy[index] = text[index];
+	return (escaped char[])copy;
+}
+
+/// Writes the canonical form of [text] into [buffer]; when it cannot be read or does not fit, [text] is kept as written.
+uint compilationCanonicalRequirement(const char[] text, char[] buffer, within Allocator* allocator)
+{
+	nuint length = 0;
+	if (canonicalRequirementText(text, buffer, out length))
+		return (uint)length;
+	if (text.length > buffer.length)
+		return 0;
+	for (nuint index = 0; index < text.length; index++)
+		buffer[index] = text[index];
+	return (uint)text.length;
+}
+
+/// Computes the form the compilation publishes for its module requirement (BUG-638 rule 9): the written requirement and,
+/// in implicit mode, every contribution, simplified together, with each contribution simplified on its own.
+/// @remarks A computed clause the written requirement implies is dropped by the simplification itself. Runs once the
+/// availability phase proved the sources; it returns false only on a resource failure.
+bool publishCompilationRequirement(CompilationSources* sources, SemanticAvailabilityAnalysis* requirements,
+	PublishedModuleRequirement* published, within Allocator* allocator)
+{
+	uint contributionCount = requirements.getContributionCount();
+	char[] combined = new char[COMPILATION_PUBLISHED_REQUIREMENT_CAPACITY] finally delete;
+	char[] canonical = new char[COMPILATION_PUBLISHED_REQUIREMENT_CAPACITY] finally delete;
+	if (combined.elements == null || canonical.elements == null)
+		return false;
+	uint combinedLength = 0;
+	bool fits = true;
+	if (sources.moduleRequirementLength != 0)
+	{
+		const char[] written = sources.moduleRequirement[..sources.moduleRequirementLength];
+		fits = appendModuleRequirement(combined, &combinedLength, written);
+	}
+	uint entryCount = 0;
+	CompilationRequirementEntry[] entries = within (sources.ownerAllocator)
+		new CompilationRequirementEntry[contributionCount];
+	if (contributionCount != 0 && entries.elements == null)
+		return false;
+	for (uint index = 0; index < contributionCount; index++)
+	{
+		SemanticRequirementContribution contribution = requirements.getContribution(index);
+		if (fits)
+			fits = appendModuleRequirement(combined, &combinedLength, contribution.text);
+		uint length = within (allocator) compilationCanonicalRequirement(contribution.text, canonical);
+		if (length == 0)
+			continue;
+		char[] text = within (sources.ownerAllocator) compilationCopyRequirementText(canonical[..length]);
+		fixed char[1024] origin = default;
+		uint originLength = 0;
+		for (uint inputIndex = 0; inputIndex < sources.treeCount; inputIndex++)
+		{
+			SymbolIndexInput input = sources.inputs[inputIndex];
+			if (input.document != contribution.document || input.tree == null)
+				continue;
+			CompilerDiagnosticLineColumn position = findCompilerDiagnosticLineColumn(
+				input.tree.viewSource({ 0, input.tree.getSourceLength() }), contribution.span.start);
+			originLength = compilationFormatRequirementOrigin(input.logicalPath, position, origin[..]);
+			break;
+		}
+		char[] originText = within (sources.ownerAllocator) compilationCopyRequirementText(origin[..originLength]);
+		entries[entryCount++] = { (escaped char[])text, (escaped char[])originText };
+	}
+	uint publishedLength = 0;
+	if (combinedLength != 0)
+		publishedLength = fits
+			? within (allocator) compilationCanonicalRequirement(combined[..combinedLength], canonical)
+			: 0;
+	published.text = within (sources.ownerAllocator)
+		compilationCopyRequirementText(canonical[..publishedLength]);
+	published.contributions = (escaped CompilationRequirementEntry[])entries;
+	published.count = entryCount;
+	return true;
+}
+
+/// Writes `path(line,column)` into [destination]; the path is cut when it does not fit.
+uint compilationFormatRequirementOrigin(const char[] path, CompilerDiagnosticLineColumn position, char[] destination)
+{
+	uint length = 0;
+	for (nuint index = 0; index < path.length && length + 32 < destination.length; index++)
+		destination[length++] = path[index];
+	destination[length++] = '(';
+	length = compilationAppendRequirementNumber(destination, length, position.line);
+	destination[length++] = ',';
+	length = compilationAppendRequirementNumber(destination, length, position.column);
+	destination[length++] = ')';
+	return length;
+}
+
+uint compilationAppendRequirementNumber(char[] destination, uint length, uint value)
+{
+	fixed char[10] digits = default;
+	uint count = 0;
+	do
+	{
+		digits[count++] = (char)('0' + (value % 10));
+		value /= 10;
+	}
+	while (value != 0);
+	while (count != 0)
+		destination[length++] = digits[--count];
+	return length;
+}

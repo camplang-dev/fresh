@@ -1,0 +1,279 @@
+namespace Camp;
+
+/// Selects the publication view and portable image assumptions for one compiled module.
+public struct CompilationEmissionOptions
+{
+	BuildGraph* graph;
+	const char[] rootBuildPath;
+	const CompilationCompiledModule[] references;
+	SemanticNaturalRange naturalRange;
+	bool sourceCompleteConditions;
+	bool testMode;
+	bool verifyOutput;
+	bool sharedPublication;
+	bool nativePublication;
+}
+
+// Writes the canonical text of the formula whose root is node [root] into [text] from [cursor], stopping short of
+// [limit]: `true`, `false`, an atom, `!x`, `(a && b)`, `(a || b)` and `(a ^ b)`. Node zero writes nothing. False when
+// the text does not fit.
+public bool compilationWriteFormula(
+	ResolvedConfiguration* configuration,
+	uint root,
+	char[] text,
+	uint* cursor,
+	uint limit,
+	uint depth = 0)
+{
+	if (root == 0)
+		return true;
+	if (depth > 64)
+		return false;
+	ConfigurationFormulaDescriptor node = configuration.getFormula(root);
+	const char[] word = node.kind == ConfigurationFormulaKind.TRUE ? "true"
+		: node.kind == ConfigurationFormulaKind.FALSE ? "false" : node.atom[..node.atomLength];
+	if (node.kind == ConfigurationFormulaKind.TRUE || node.kind == ConfigurationFormulaKind.FALSE
+		|| node.kind == ConfigurationFormulaKind.ATOM)
+		return compilationWriteFormulaText(text, cursor, limit, word);
+	if (node.kind == ConfigurationFormulaKind.NOT)
+		return compilationWriteFormulaText(text, cursor, limit, "!")
+			&& compilationWriteFormula(configuration, node.first, text, cursor, limit, depth + 1);
+	const char[] join = node.kind == ConfigurationFormulaKind.AND ? " && "
+		: node.kind == ConfigurationFormulaKind.OR ? " || " : " ^ ";
+	return compilationWriteFormulaText(text, cursor, limit, "(")
+		&& compilationWriteFormula(configuration, node.first, text, cursor, limit, depth + 1)
+		&& compilationWriteFormulaText(text, cursor, limit, join)
+		&& compilationWriteFormula(configuration, node.second, text, cursor, limit, depth + 1)
+		&& compilationWriteFormulaText(text, cursor, limit, ")");
+}
+
+public bool compilationWriteFormulaText(char[] text, uint* cursor, uint limit, const char[] value)
+{
+	if (*cursor + value.length > limit)
+		return false;
+	for (nuint index = 0; index < value.length; index++)
+		text[*cursor + (uint)index] = value[index];
+	*cursor += (uint)value.length;
+	return true;
+}
+
+// Copies the flag expressions into [nodes] and [entries]; `TEST_MODULE` is the build's own constant.
+public bool compilationFillFlagTable(
+	ResolvedConfiguration* configuration,
+	bool testMode,
+	CampWirFlagNode[] nodes,
+	CampWirFlagEntry[] entries)
+{
+	if (nodes.length != configuration.getFormulaCount()
+		|| entries.length != configuration.getFlagCount() + 1)
+		return false;
+	for (uint index = 0; index < configuration.getFormulaCount(); index++)
+	{
+		ConfigurationFormulaDescriptor formula = configuration.getFormula(index + 1);
+		nodes[index].kind = (uint)formula.kind;
+		nodes[index].first = formula.first;
+		nodes[index].second = formula.second;
+		nodes[index].atomLength = formula.atomLength;
+		for (uint character = 0; character < formula.atomLength; character++)
+			nodes[index].atom[character] = formula.atom[character];
+	}
+	for (uint flagIndex = 0; flagIndex < configuration.getFlagCount(); flagIndex++)
+	{
+		ConfigurationFlagDescriptor flag = configuration.getFlag(flagIndex);
+		entries[flagIndex] = { configuration.getFlagName(flagIndex), flag.activeFormula, false };
+	}
+	entries[configuration.getFlagCount()] = { "TEST_MODULE", 0, testMode };
+	return true;
+}
+
+LoweringBodyId compilationFindLoweredEntry(
+	LoweringFragment* fragment,
+	SemanticSignatureId entry)
+{
+	if (fragment == null)
+		return (LoweringBodyId)0;
+	for (uint index = 0; index < fragment.getBodyCount(); index++)
+		if (fragment.getBody(index).getSemanticBody() == entry
+			&& fragment.getBody(index).getKind() == LoweringBodyKind.SOURCE)
+			return fragment.getBody(index).getId();
+	return (LoweringBodyId)0;
+}
+
+/// Publishes portable WIR with the compilation's flags, origins, location map and requirements.
+public CompilationPhaseOutcome emitCompilationModule(
+	CompilerBodyDiagnosticContext* context,
+	CompilationSources* sources,
+	ResolvedConfiguration* configuration,
+	const PublishedModuleRequirement* published,
+	LoweringFragment* lowering,
+	CompilationEntry entry,
+	const CompilationEmissionOptions* options,
+	CancellationToken* cancellation,
+	out escaped CampWirModule* module,
+	within Allocator* allocator)
+{
+	module = null;
+	CompilerDiagnosticStore* diagnostics = context.diagnostics;
+	SymbolIndex* expandedSymbols = context.expansion.getSemanticSymbols();
+	bool hasEntry = !entry.signature.isNone();
+	LoweringBodyId entryBody = options.sourceCompleteConditions && hasEntry
+		? compilationFindLoweredEntry(lowering, entry.signature)
+		: (LoweringBodyId)0;
+	if (options.sourceCompleteConditions && hasEntry && (uint)entryBody == 0)
+	{
+		// The entry was selected but no body was lowered for it: say so at its declaration.
+		appendCompilerCatalogDiagnostic(diagnostics, ENTRY_INVALID, entry.failure);
+		return CompilationPhaseOutcome.SEMANTIC_FAILED;
+	}
+	if (cancellation != null && cancellation.getCancelled())
+		return CompilationPhaseOutcome.CANCELLED;
+	// Every flag atom of a condition is replaced by the flag's expression, so conditions name target facts only.
+	CampWirFlagNode[] flagNodes = new CampWirFlagNode[configuration.getFormulaCount()] finally delete;
+	CampWirFlagEntry[] flagEntries = new CampWirFlagEntry[configuration.getFlagCount() + 1] finally delete;
+	// A `configured(...)` query binds its branch even in a program with no conditional declaration, so the
+	// conditions are always emitted and name the flags' expressions.
+	if (!compilationFillFlagTable(configuration, options.testMode, flagNodes, flagEntries))
+		return CompilationPhaseOutcome.SEMANTIC_FAILED;
+	CampWirFlagTable flagTable = { flagEntries, flagNodes };
+	// The image records the natural-width range the diagnostics assumed; the binder refuses a target outside it.
+	SemanticNaturalRange naturalRange = options.naturalRange;
+	if (context.types.getSpecWidthAssumptionsFull())
+		return CompilationPhaseOutcome.RESOURCE_FAILED;
+	fixed CampWirSpecWidth[SEMANTIC_SPEC_WIDTH_CAPACITY] specWidths = default;
+	uint specWidthCount = context.types.getSpecWidthAssumptionCount();
+	for (uint specIndex = 0; specIndex < specWidthCount; specIndex++)
+	{
+		SemanticSpecWidthAssumption spec = context.types.getSpecWidthAssumption(specIndex);
+		specWidths[specIndex] = { spec.getName(), spec.getMinimumBytes(), spec.getMaximumBytes() };
+	}
+	// Each import of a module compiled apart records that module's interface fingerprint (contract 5.3).
+	CampWirModuleVersion[] moduleVersions = new CampWirModuleVersion[options.references.length] finally delete;
+	uint moduleVersionCount = 0;
+	for (nuint versionIndex = 0; moduleVersions.elements != null && versionIndex < options.references.length; versionIndex++)
+		if (options.references[versionIndex].interfaceFingerprint.length != 0)
+		{
+			CampWirModuleVersion moduleVersion = {
+				options.references[versionIndex].name, options.references[versionIndex].interfaceFingerprint };
+			moduleVersions[moduleVersionCount++] = (escaped)moduleVersion;
+		}
+	// The module requirement and each contribution to it are recorded so that binding can check them (BETA-029).
+	CampWirRequirementContribution[] contributions = new CampWirRequirementContribution[
+		published.count] finally delete;
+	if (published.count != 0 && contributions.elements == null)
+		return CompilationPhaseOutcome.RESOURCE_FAILED;
+	for (uint contributionIndex = 0; contributionIndex < published.count; contributionIndex++)
+		contributions[contributionIndex] = { published.contributions[contributionIndex].text,
+			published.contributions[contributionIndex].origin };
+	// The image names each source file relative to the directory of the root build file, never by where the checkout
+	// lives (origins-v1.md), and each module by its name.
+	CampWirModuleName[] moduleNames = new CampWirModuleName[options.graph.getModuleCount()] finally delete;
+	uint moduleNameCount = 0;
+	for (uint moduleIndex = 0; moduleNames.elements != null && moduleIndex < options.graph.getModuleCount(); moduleIndex++)
+	{
+		BuildModuleDescriptor named = options.graph.getModule(moduleIndex);
+		moduleNames[moduleNameCount++] = { named.id, named.name };
+	}
+	uint directoryLength = (uint)options.rootBuildPath.length;
+	while (directoryLength != 0 && options.rootBuildPath[directoryLength - 1] != '/')
+		directoryLength--;
+	CompilationWirLineIndex[] lineIndexes = new CompilationWirLineIndex[sources.treeCount];
+	if (sources.treeCount != 0 && lineIndexes.elements == null)
+		return CompilationPhaseOutcome.RESOURCE_FAILED;
+	finally
+	{
+		for (uint index = 0; index < lineIndexes.length; index++)
+			lineIndexes[index].index.releaseStorage();
+		delete lineIndexes;
+	}
+	CompilationWirSourceLines sourceLines = { sources.inputs[..sources.treeCount],
+		lineIndexes, allocator, sources.generatedDocument, 0 };
+	const char[] projectDirectory = directoryLength == 0 ? "." : options.rootBuildPath[..directoryLength];
+	CampWirAssumptions assumptions = {
+		naturalRange.minimumBytes(), naturalRange.maximumBytes(), specWidths[..specWidthCount],
+		moduleVersions[..moduleVersionCount], published.text,
+		contributions, projectDirectory, moduleNames[..moduleNameCount],
+		(CampWirLocateSourceLine)(fn*)compilationLocateWirSourceLine, &sourceLines };
+	assumptions.verifyOutput = options.verifyOutput;
+	assumptions.exportView = options.sharedPublication ? CampWirExportView.EXPORTED
+		: options.nativePublication ? CampWirExportView.SOURCE : CampWirExportView.PORTABLE;
+	CampWirLoweringResult emitted = emitCampWirWithAvailability(lowering, expandedSymbols,
+		entryBody, &flagTable, assumptions, context.signatures, context.types);
+	if (!emitted.succeeded())
+	{
+		CampWirDiagnostic failure = emitted.getDiagnostic();
+		CompilerDiagnosticCode failureCode = compilationEmissionDiagnostic(failure.getCode());
+		SourceLocation failureLocation = failure.getLocation();
+		// A failure on a declaration with no source operation, such as a static field, shows that declaration's name.
+		if ((uint)failureLocation.document == 0 && (uint)failure.getCauseSymbol() != 0)
+		{
+			SymbolDescriptor cause = expandedSymbols.getSymbol((uint)failure.getCauseSymbol() - 1);
+			if ((uint)cause.document != 0)
+				failureLocation = { cause.document, cause.nameSpan };
+		}
+		if (failure.getCode() == CampWirDiagnosticCode.VERIFICATION_FAILED)
+			// The function whose generated code did not verify is named, with its location.
+			appendCompilerCatalogDiagnostic(diagnostics, failureCode, failureLocation, default,
+				compilationNameArgument(context.expansion.getSemanticSymbols(), failure.getCauseSymbol()));
+		else
+			appendCompilerCatalogDiagnostic(diagnostics, failureCode, failureLocation);
+		return CompilationPhaseOutcome.FAILED;
+	}
+	if (cancellation != null && cancellation.getCancelled())
+	{
+		releaseCampWirModule(emitted.getModule());
+		return CompilationPhaseOutcome.CANCELLED;
+	}
+	module = emitted.getModule();
+	return CompilationPhaseOutcome.CONTINUE;
+}
+
+internal struct CompilationWirLineIndex
+{
+	SourceLineMap index;
+	bool attempted;
+}
+
+// The emission walks instructions in function order, so successive rows usually name the same document.
+internal struct CompilationWirSourceLines
+{
+	const SymbolIndexInput[] documents;
+	CompilationWirLineIndex[] indexes;
+	Allocator* allocator;
+	DocumentId generatedDocument;
+	uint last;
+}
+
+internal _campwircall bool compilationLocateWirSourceLine(void* context, uint document, uint offset,
+	uint* line, uint* column)
+{
+	CompilationWirSourceLines* sourceLines = (CompilationWirSourceLines*)context;
+	if ((DocumentId)document == sourceLines.generatedDocument)
+		return false;
+	uint index = sourceLines.last;
+	if (index >= sourceLines.documents.length
+		|| (uint)sourceLines.documents[index].document != document)
+	{
+		for (index = 0; index < sourceLines.documents.length; index++)
+			if ((uint)sourceLines.documents[index].document == document)
+				break;
+		if (index >= sourceLines.documents.length)
+			return false;
+		sourceLines.last = index;
+	}
+	SymbolIndexInput input = sourceLines.documents[index];
+	if (input.declarationOnly || input.tree == null || offset > input.tree.getSourceLength())
+		return false;
+	const char[] source = input.tree.viewSource({ 0, input.tree.getSourceLength() });
+	CompilationWirLineIndex* lineIndex = &sourceLines.indexes[index];
+	if (!lineIndex.attempted)
+	{
+		lineIndex.attempted = true;
+		within (sourceLines.allocator) lineIndex.index.allocateStorage(source);
+	}
+	if (!lineIndex.index.isValid())
+		return false;
+	SourcePosition position = lineIndex.index.positionAt(source, offset);
+	*line = position.line + 1;
+	*column = position.character + 1;
+	return true;
+}
