@@ -288,6 +288,10 @@ static int check_emitter_constants(WstnWaystoneWirEmitter *emitter, WstnWirTypeI
     WstnWirConstExprId count = WstnWaystoneWirEmitter_declareConstant(emitter, &request);
     WstnWirTypeRequest array = {.kind = WstnWirTypeKind_ARRAY, .relatedType = integer, .count = count};
     CHECK(offset != 0 && sum != 0 && condition != 0 && count != 0 && WstnWaystoneWirEmitter_internType(emitter, &array) != 0);
+    WstnWirPositiveRequirement requirement = {.value = count, .line = 1, .column = 1,
+        .file = WstnWaystoneWirEmitter_internString(emitter, "src/sizes.camp", 14),
+        .text = WstnWaystoneWirEmitter_internString(emitter, "array length", 12)};
+    CHECK(WstnWaystoneWirEmitter_requirePositive(emitter, &requirement) != 0);
     return 1;
 }
 
