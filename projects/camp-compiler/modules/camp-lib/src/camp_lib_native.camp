@@ -1,0 +1,271 @@
+namespace Camp;
+
+/// Owns a project build's outcome and, on success, its published native product.
+export escaped class BuildResult
+{
+	escaped Compilation* compilation;
+	escaped CompilerDiagnosticSet* errors;
+	escaped string product;
+	OperationStatus outcome;
+	BuildArtifact artifact;
+	fixed char[1024] detail;
+	uint detailLength;
+
+	internal BuildResult(within this.allocator)
+	{
+	}
+
+	/// Releases the retained compiler result, diagnostics and product path.
+	export ~BuildResult()
+	{
+		within (this.allocator)
+		{
+			delete this.compilation;
+			delete this.errors;
+			delete this.product;
+		}
+	}
+
+	/// Reports whether this request published its product.
+	export bool succeeded(const this) => this.outcome == OK;
+
+	/// Borrows the output's absolute path until this result is released.
+	export scoped(this) const char* outputPath(const this, out nuint length)
+	{
+		const char[] path = this.product;
+		length = path.length;
+		return path.elements;
+	}
+
+	/// Borrows the compiled root image until this result is released.
+	export const Wstn::WirModuleImage* getRootImage(const this)
+		=> this.compilation == null ? null : this.compilation.programImage();
+
+	/// Borrows the project's diagnostic set until this result is released.
+	export const CompilerDiagnosticSet* diagnostics(const this)
+		=> this.compilation == null ? this.errors : this.compilation.diagnostics();
+
+	/// Borrows the native toolchain's diagnostic text until this result is released.
+	export scoped(this) const char* toolchainDetail(const this, out nuint length)
+	{
+		length = this.detailLength;
+		return this.detail[..length].elements;
+	}
+
+	/// Runs a published executable with these arguments and inherited standard streams.
+	/// @remarks A nonzero exit is a successful launch and is returned separately.
+	export OperationStatus run(const this, string[] arguments, out int exitCode, within allocator)
+	{
+		exitCode = 0;
+		if (!this.succeeded() || this.artifact != BuildArtifact.EXECUTABLE)
+			return INVALID_ARGUMENT;
+		Wstn::AotDeliveryText[] command = new Wstn::AotDeliveryText[arguments.length] finally delete;
+		if (arguments.length != 0 && command.elements == null)
+			return RESOURCE_LIMIT;
+		for (nuint index = 0; index < arguments.length; index++)
+		{
+			if (arguments[index] == null)
+				return INVALID_ARGUMENT;
+			command[index] = (escaped)campNativeDeliveryText(arguments[index]);
+		}
+		return campNativeDeliveryStatus(Wstn::runAotNativeProgram(campNativeDeliveryText(this.product), command, out exitCode));
+	}
+}
+
+internal escaped BuildResult* buildCapturedProject(const Project* project, const BuildOptions* options,
+	out OperationStatus status, within allocator)
+{
+	BuildResult* result = new BuildResult();
+	status = RESOURCE_LIMIT;
+	if (result == null)
+		return null;
+	status = publishCapturedProject(project, options, result);
+	result.outcome = status;
+	if (status != OK)
+	{
+		delete result.product;
+		result.product = null;
+	}
+	return result;
+}
+
+OperationStatus publishCapturedProject(const Project* project, const BuildOptions* options, BuildResult* result,
+	within Allocator* allocator)
+{
+	BuildModuleDescriptor root = project.graph.getModule(project.rootModule);
+	ProjectDescription description = project.describe();
+	const char[] requested = options != null && options.target.length != 0 ? options.target : description.target;
+	fixed char[128] platform = default;
+	uint platformLength = Wstn::copyAotNativePlatform(requested, platform[..]);
+	if (platformLength == 0)
+		return INCOMPATIBLE;
+	if (description.variant.length != 0)
+		return INCOMPLETE;
+	const char[] platformName = platform[..platformLength];
+	TargetCatalog* catalog = project.core.targetCatalog();
+	ResolvedTargetCreateResult resolved = catalog.resolveTarget(platformName, default);
+	if (!resolved.succeeded())
+		return resolved.status;
+	ResolvedTarget* selected = resolved.target;
+	finally releaseResolvedTarget(selected);
+	BuildArtifact artifact = options != null && options.artifact != BuildArtifact.DEFAULT
+		? options.artifact : project.requestedArtifact;
+	if (artifact == BuildArtifact.DEFAULT)
+	{
+		artifact = BuildArtifact.EXECUTABLE;
+		for (uint index = 0; index < project.graph.getDirectiveCount(project.rootModule); index++)
+		{
+			BuildDirectiveDescriptor directive = project.graph.getDirective(project.rootModule, index);
+			if (directive.kind == ARTIFACT && !directive.hasCondition() && directive.value != null)
+			{
+				const char[] name = directive.value;
+				artifact = name.compareTo("shared") == 0 ? BuildArtifact.SHARED_LIBRARY
+					: name.compareTo("static") == 0 ? BuildArtifact.STATIC_LIBRARY : BuildArtifact.EXECUTABLE;
+			}
+		}
+	}
+	if (root.apiOnly || artifact == BuildArtifact.SHARED_LIBRARY)
+		return INCOMPLETE;
+	result.artifact = artifact;
+	BuildProfile profile = options == null ? BuildProfile.DEFAULT : options.profile;
+	if (profile == BuildProfile.DEFAULT)
+		profile = BuildProfile.DEBUG;
+	OperationStatus status;
+	CompilerDiagnosticSet* diagnostics;
+	ProjectCompilationOptions compilation = { artifact, project.verifyOutput || (options != null && options.verify),
+		true, { platformName } };
+	result.compilation = compileCapturedProject(project, out status, out diagnostics, compilation);
+	result.errors = diagnostics;
+	if (status != OK)
+		return status;
+	const Wstn::WirModuleImage* image = result.compilation.programImage();
+	if (image == null)
+		return INCOMPLETE;
+	const char[] requestedOutput = options == null ? default : options.output;
+	status = resolveCampNativeOutput(project, selected, root.name, platformName, profile, artifact, requestedOutput, out result.product);
+	if (status != OK)
+		return status;
+
+	Wstn::AotDeliveryRequest* delivery = Wstn::AotDeliveryRequest.begin() finally delete;
+	if (delivery == null)
+		return RESOURCE_LIMIT;
+	nuint length;
+	const byte* bytes = image.getBytes(out length);
+	if (length > uint.MAX)
+		return RESOURCE_LIMIT;
+	Wstn::AotImageInput input = { campNativeDeliveryText(root.name), bytes, (uint)length, true };
+	status = campNativeDeliveryStatus(delivery.addImage(&input));
+	if (status != OK)
+		return status;
+	fixed Wstn::AotDeliveryText[1] targets = { campNativeDeliveryText(platformName) };
+	delivery.setCatalog(project.core.borrowWaystoneCatalog());
+	delivery.setTargets(targets[..]);
+	Wstn::AotDeliveryOptions deliveryOptions = { .entryFunction = result.compilation.entryFunction(),
+		.artifact = artifact == BuildArtifact.EXECUTABLE ? Wstn::TargetAotArtifactKind.EXECUTABLE
+			: Wstn::TargetAotArtifactKind.STATIC_LIBRARY,
+		.name = campNativeDeliveryText(root.name) };
+	delivery.setOptions(&deliveryOptions);
+	const Wstn::WaystoneTargetContext* context = (const Wstn::WaystoneTargetContext*)borrowResolvedTargetWaystoneContext(selected);
+	return publishCampNativeProduct(delivery, context, result, profile);
+}
+
+OperationStatus resolveCampNativeOutput(const Project* project, ResolvedTarget* target, const char[] name,
+	const char[] platform, BuildProfile profile, BuildArtifact artifact, const char[] requested,
+	out escaped string path, within allocator)
+{
+	path = null;
+	fixed char[4096] current = default;
+	nuint length = Env.getCurrentDirectory(buffer: current[..]);
+	if (length == 0 || length > current.length)
+		return FAILED;
+	const char[] cwd = current[..length];
+	if (requested.length != 0)
+	{
+		foreach (char character in requested)
+			if (character == '\0')
+				return INVALID_ARGUMENT;
+		path = lexicalBuildFilePath(cwd, requested);
+		return path == null ? INVALID_ARGUMENT : OK;
+	}
+	if (project.physicalRoot.physicalInitialDirectory == null)
+		return INVALID_ARGUMENT;
+	const char[] relativeOutput = "bin";
+	for (uint index = 0; index < project.graph.getDirectiveCount(project.rootModule); index++)
+	{
+		BuildDirectiveDescriptor directive = project.graph.getDirective(project.rootModule, index);
+		if (directive.kind == OUTPUT_DIRECTORY && !directive.hasCondition() && directive.value != null)
+			relativeOutput = directive.value;
+	}
+	string directory = lexicalBuildFilePath(project.physicalRoot.physicalInitialDirectory, relativeOutput) finally delete;
+	if (directory == null)
+		return INVALID_ARGUMENT;
+	bool windows = target.isFactEnabled("OS_WINDOWS");
+	const char[] prefix = artifact == BuildArtifact.STATIC_LIBRARY && !windows ? "lib" : "";
+	const char[] extension = artifact == BuildArtifact.STATIC_LIBRARY ? (windows ? ".lib" : ".a") : (windows ? ".exe" : "");
+	const char[] profileName = profile == BuildProfile.RELEASE ? "RELEASE" : "DEBUG";
+	string relative = new $"{directory}/{platform}_{profileName}/{prefix}{name}{extension}" finally delete;
+	if (relative == null)
+		return RESOURCE_LIMIT;
+	path = lexicalBuildFilePath(cwd, relative);
+	return path == null ? INVALID_ARGUMENT : OK;
+}
+
+OperationStatus publishCampNativeProduct(Wstn::AotDeliveryRequest* delivery, const Wstn::WaystoneTargetContext* target,
+	BuildResult* result, BuildProfile profile, within Allocator* allocator)
+{
+	string parent = buildFileParentPath(result.product) finally delete;
+	if (parent == null)
+		return RESOURCE_LIMIT;
+	IoError error = default;
+	FileSystem.createDirectory(parent, true, catch error);
+	if (error != default)
+		return FAILED;
+	string stage = reserveBuildStagingDirectory(parent, ".camp-native-", out error) finally delete;
+	if (stage == null)
+		return error == IoError.NO_MEMORY ? RESOURCE_LIMIT : FAILED;
+	finally
+	{
+		IoError ignored = default;
+		FileSystem.deleteDirectory(stage, true, catch ignored);
+	}
+	string tree = joinBuildFilePath(stage, "tree") finally delete;
+	string work = joinBuildFilePath(stage, "work") finally delete;
+	string product = joinBuildFilePath(stage, buildFileName(result.product)) finally delete;
+	if (tree == null || work == null || product == null)
+		return RESOURCE_LIMIT;
+	Wstn::AotTreeResult emitted = delivery.writeTree(campNativeDeliveryText(tree));
+	if (emitted.status != Wstn::TargetAotStatus.OK)
+		return campNativeDeliveryStatus(emitted.status);
+	Wstn::AotNativeTreeOptions nativeOptions = {
+		.treeDirectory = campNativeDeliveryText(tree),
+		.workDirectory = campNativeDeliveryText(work),
+		.outputPath = campNativeDeliveryText(product),
+		.optimize = profile == BuildProfile.RELEASE,
+		.debugInfo = profile != BuildProfile.RELEASE,
+	};
+	Wstn::AotNativeTreeResult built = delivery.buildNativeTree(target, &nativeOptions);
+	if (built.status != Wstn::TargetAotStatus.OK)
+	{
+		result.detailLength = built.detailLength;
+		built.detail[..built.detailLength].copyTo<char>(result.detail[..built.detailLength]);
+		return campNativeDeliveryStatus(built.status);
+	}
+	FileSystem.moveFile(product, result.product, true, catch error);
+	return error == default ? OK : FAILED;
+}
+
+scoped(text) Wstn::AotDeliveryText campNativeDeliveryText(const char[] text)
+	=> { text.elements, (uint)text.length };
+
+OperationStatus campNativeDeliveryStatus(Wstn::TargetAotStatus status)
+{
+	switch (status)
+	{
+		case Wstn::TargetAotStatus.OK: return OK;
+		case Wstn::TargetAotStatus.INVALID_REQUEST: return INVALID_ARGUMENT;
+		case Wstn::TargetAotStatus.RESOURCE_LIMIT: return RESOURCE_LIMIT;
+		case Wstn::TargetAotStatus.CANCELLED: return CANCELLED;
+		case Wstn::TargetAotStatus.UNSUPPORTED: return INCOMPATIBLE;
+		default: return FAILED;
+	}
+}
