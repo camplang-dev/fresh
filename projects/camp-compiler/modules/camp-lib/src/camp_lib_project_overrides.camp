@@ -1,0 +1,210 @@
+namespace Camp;
+
+internal struct ProjectTextOverride
+{
+	DocumentId document;
+	ulong version;
+	escaped char[] text;
+}
+
+internal DocumentId findProjectOverrideDocument(Project* project, const char[] path, within allocator)
+{
+	DocumentId document = project.documentForPath(path);
+	if ((uint)document != 0 || project.physicalRoot.physicalInitialDirectory == null)
+		return projectSourceDocument(project, document) ? document : (DocumentId)0;
+	fixed char[4096] current;
+	nuint length = Env.getCurrentDirectory(buffer: current[..]);
+	if (length == 0 || length > current.length)
+		return (DocumentId)0;
+	string requested = lexicalBuildFilePath(current[..length], path) finally delete;
+	if (requested == null)
+		return (DocumentId)0;
+	for (uint index = 0; index < project.graph.getDocumentCount(); index++)
+	{
+		BuildDocumentDescriptor entry = project.graph.getDocument(index);
+		if (!projectSourceDocument(project, entry.id))
+			continue;
+		string physical = physicalPathForBuildFile(&project.physicalRoot, entry.path) finally delete;
+		if (physical != null && requested.compareTo(physical, configured(OS_WINDOWS || OS_MACOSX)) == 0)
+			return entry.id;
+	}
+	return (DocumentId)0;
+}
+
+bool projectSourceDocument(const Project* project, DocumentId document)
+{
+	string path = project.graph.getDocumentPath(document);
+	if (path == null)
+		return false;
+	const char[] name = buildFileName(path);
+	return name.length > 5 && name[name.length - 5..].compareTo(".camp") == 0;
+}
+
+int findProjectTextOverride(const Project* project, DocumentId document)
+{
+	for (uint index = 0; index < project.overrides.count; index++)
+		if (project.overrides.items[index].document == document)
+			return (int)index;
+	return -1;
+}
+
+internal OperationStatus setProjectTextOverride(Project* project, DocumentId document, const char[] text,
+	ulong version, within allocator)
+{
+	if (text.elements == null && text.length != 0)
+		return INVALID_ARGUMENT;
+	int position = findProjectTextOverride(project, document);
+	ProjectTextOverride* current = position < 0 ? null : project.overrides.at((uint)position);
+	if (current != null && version <= current.version)
+		return version == current.version && text.compareTo(current.text) == 0 ? OK : STALE;
+	if ((uint)project.currentRevision == uint.MAX)
+		return RESOURCE_LIMIT;
+	nuint descriptor = current == null ? sizeof(ProjectTextOverride) : 0;
+	if (text.length > nuint.MAX - descriptor)
+		return RESOURCE_LIMIT;
+	nuint charge = descriptor + text.length;
+	if (!project.core.tryReserve(charge))
+		return RESOURCE_LIMIT;
+	char[] copy = copyCampLibraryText(text);
+	if (text.length != 0 && copy.elements == null)
+	{
+		project.core.releaseBytes(charge);
+		return RESOURCE_LIMIT;
+	}
+	ProjectTextOverride edit = { document, version, copy };
+	if (current != null)
+	{
+		nuint released = current.text.length;
+		delete current.text;
+		*current = edit;
+		project.core.releaseBytes(released);
+		project.overrideCharge -= released;
+	}
+	else if (!project.overrides.append(edit))
+	{
+		delete copy;
+		project.core.releaseBytes(charge);
+		return RESOURCE_LIMIT;
+	}
+	project.overrideCharge += charge;
+	project.currentRevision = (ProjectRevision)((uint)project.currentRevision + 1);
+	return OK;
+}
+
+internal OperationStatus clearProjectTextOverride(Project* project, DocumentId document, within allocator)
+{
+	int position = findProjectTextOverride(project, document);
+	if (position < 0)
+		return projectSourceDocument(project, document) ? OK : NOT_FOUND;
+	if ((uint)project.currentRevision == uint.MAX)
+		return RESOURCE_LIMIT;
+	ProjectTextOverride* current = project.overrides.at((uint)position);
+	nuint charge = sizeof(ProjectTextOverride) + current.text.length;
+	delete current.text;
+	uint last = project.overrides.count - 1;
+	if ((uint)position != last)
+		*current = project.overrides.items[last];
+	project.overrides.count = last;
+	project.core.releaseBytes(charge);
+	project.overrideCharge -= charge;
+	project.currentRevision = (ProjectRevision)((uint)project.currentRevision + 1);
+	return OK;
+}
+
+internal OperationStatus copyProjectDocumentText(const Project* project, DocumentId document, char[] destination,
+	out nuint required, out ulong version)
+{
+	required = 0;
+	version = 0;
+	if (!projectSourceDocument(project, document))
+		return NOT_FOUND;
+	const char[] text;
+	int overrideIndex = findProjectTextOverride(project, document);
+	if (overrideIndex >= 0)
+	{
+		const ProjectTextOverride* edit = &project.overrides.items[(uint)overrideIndex];
+		text = edit.text;
+		version = edit.version;
+	}
+	else
+	{
+		string path = project.graph.getDocumentPath(document);
+		int index = within (project.allocator) findBuildRequestInput(project.inputs, path);
+		if (index < 0)
+			return NOT_FOUND;
+		text = project.inputs[(uint)index].text;
+	}
+	required = text.length;
+	if (destination.length < required)
+		return BUFFER_TOO_SMALL;
+	text.copyTo<char>(destination[..required]);
+	return OK;
+}
+
+internal escaped Project* captureProjectOverrides(const Project* project, out OperationStatus status,
+	out escaped CompilerDiagnosticSet* diagnostics, within allocator)
+{
+	status = OK;
+	diagnostics = null;
+	if (project.overrides.count == 0)
+		return null;
+	status = RESOURCE_LIMIT;
+	BuildModelInput[] inputs = new BuildModelInput[project.inputs.length] finally delete;
+	BuildOptions* options = new BuildOptions() finally delete;
+	if (inputs.elements == null || options == null)
+		return null;
+	project.inputs.copyTo<BuildModelInput>(inputs);
+	for (uint index = 0; index < project.overrides.count; index++)
+	{
+		const ProjectTextOverride* current = &project.overrides.items[index];
+		string path = project.graph.getDocumentPath(current.document);
+		int row = findBuildRequestInput(inputs, path);
+		if (row < 0)
+		{
+			status = STALE;
+			return null;
+		}
+		// The scratch input borrows the override until the new revision captures its own copy.
+		inputs[(uint)row].text = (escaped const char[])current.text;
+	}
+	foreach (ConfigurationDefinitionInput definition in project.definitions)
+		if (options.setDefinition(definition.value, definition.kind == ConfigurationDefinitionKind.DECLARE) != OK)
+			return null;
+	if (project.targetOverride.length != 0 && options.setTarget(project.targetOverride) != OK)
+		return null;
+	options.artifact = project.requestedArtifact;
+	options.verify = project.verifyOutput;
+	Project* edited = openCapturedProject(project.core, project.logicalUniverse, project.describe().rootPath,
+		inputs, options, out status, out diagnostics);
+	if (edited == null)
+		return null;
+	if (!copyOverrideFileRoot(&project.physicalRoot, out edited.physicalRoot))
+	{
+		delete edited;
+		status = RESOURCE_LIMIT;
+		return null;
+	}
+	edited.currentRevision = project.currentRevision;
+	return edited;
+}
+
+bool copyOverrideFileRoot(const BuildFileRoot* original, out escaped BuildFileRoot root, within allocator)
+{
+	root = default;
+	if (original.physicalInitialDirectory == null)
+		return true;
+	root = { .physicalUniversePath = copyOverridePath(original.physicalUniversePath),
+		.logicalUniversePath = copyOverridePath(original.logicalUniversePath),
+		.physicalInitialDirectory = copyOverridePath(original.physicalInitialDirectory),
+		.logicalInitialDirectory = copyOverridePath(original.logicalInitialDirectory),
+		.climb = original.climb, .climbPrefixLength = original.climbPrefixLength,
+		.logicalBetaPath = copyOverridePath(original.logicalBetaPath),
+		.physicalBetaPath = copyOverridePath(original.physicalBetaPath) };
+	return root.physicalUniversePath != null && root.logicalUniversePath != null
+		&& root.physicalInitialDirectory != null && root.logicalInitialDirectory != null
+		&& (original.logicalBetaPath == null || root.logicalBetaPath != null)
+		&& (original.physicalBetaPath == null || root.physicalBetaPath != null);
+}
+
+escaped string copyOverridePath(string path, within allocator)
+	=> path == null ? null : new $"{path}";
