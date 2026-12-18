@@ -291,6 +291,37 @@ static int check_emitter_constants(WstnWaystoneWirEmitter *emitter, WstnWirTypeI
     return 1;
 }
 
+static int check_emitter_initializers(WstnWaystoneWirEmitter *emitter, WstnWirTypeId integer,
+    WstnWirTypeId record, WstnWirFieldId field, WstnWirTypeId pointer)
+{
+    WstnWirConstExprId three = WstnWaystoneWirEmitter_internLiteral(emitter, integer, 3);
+    WstnWirInitializerRequest request = {.kind = WstnWirConstExprKind_INIT_FIELD, .field = field};
+    WstnWirConstExprId field_path = WstnWaystoneWirEmitter_declareInitializer(emitter, &request);
+    request = (WstnWirInitializerRequest){.kind = WstnWirConstExprKind_INIT_STORE,
+        .type = integer, .value = three, .path = field_path};
+    WstnWirConstExprId store = WstnWaystoneWirEmitter_declareInitializer(emitter, &request);
+    WstnWirStringId name = WstnWaystoneWirEmitter_internString(emitter, "object", 6);
+    WstnWirGlobalId object = WstnWaystoneWirEmitter_declareGlobal(emitter, name, record, store, 0);
+    request = (WstnWirInitializerRequest){.kind = WstnWirConstExprKind_INIT_GLOBAL_SUBOBJECT_ADDRESS,
+        .type = pointer, .global = object, .sourceType = integer, .sourcePath = field_path};
+    WstnWirConstExprId address = WstnWaystoneWirEmitter_declareInitializer(emitter, &request);
+    name = WstnWaystoneWirEmitter_internString(emitter, "object_field", 12);
+    CHECK(field_path != 0 && store != 0 && object != 0 && address != 0);
+    CHECK(WstnWaystoneWirEmitter_declareGlobal(emitter, name, pointer, address, 1) != 0);
+    const uint8_t bytes[] = {7, 8, 9};
+    name = WstnWaystoneWirEmitter_internString(emitter, "blob", 4);
+    WstnWirRodataId data = WstnWaystoneWirEmitter_declareData(emitter, name, bytes, sizeof bytes, 1);
+    WstnWirTypeId unit = WstnWaystoneWirEmitter_addPrimitiveType(emitter, WstnWirPrimitiveType_U8);
+    WstnWirTypeRequest array = {.kind = WstnWirTypeKind_ARRAY, .relatedType = unit, .count = three};
+    WstnWirTypeId array_id = WstnWaystoneWirEmitter_internType(emitter, &array);
+    request = (WstnWirInitializerRequest){.kind = WstnWirConstExprKind_BYTES, .type = array_id, .data = data};
+    WstnWirConstExprId contents = WstnWaystoneWirEmitter_declareInitializer(emitter, &request);
+    name = WstnWaystoneWirEmitter_internString(emitter, "object_bytes", 12);
+    CHECK(data != 0 && array_id != 0 && contents != 0);
+    CHECK(WstnWaystoneWirEmitter_declareGlobal(emitter, name, array_id, contents, 1) != 0);
+    return 1;
+}
+
 static int check_emitter_types(WstnWaystoneWirEmitter *emitter, WstnWirTypeId integer)
 {
     WstnWirTypeRequest primitive = {.kind = WstnWirTypeKind_PRIMITIVE, .primitive = WstnWirPrimitiveType_C_INT};
@@ -325,6 +356,7 @@ static int check_emitter_types(WstnWaystoneWirEmitter *emitter, WstnWirTypeId in
     CHECK(record != 0 && linked != 0 && WstnWaystoneWirEmitter_declareTypeFields(emitter, integer, fields, 2) == 0);
     WstnWirFieldId first_field = WstnWaystoneWirEmitter_declareTypeFields(emitter, record, fields, 2);
     CHECK(first_field == 1 && check_emitter_constants(emitter, integer, record, first_field + 1, predicate));
+    CHECK(check_emitter_initializers(emitter, integer, record, first_field, pointer_id));
     const WstnWirNamedValueInput values[] = {{WstnWaystoneWirEmitter_internString(emitter, "Seven", 5), 7}};
     WstnWirTypeRequest named = {.kind = WstnWirTypeKind_NAMED, .relatedType = integer,
         .name = WstnWaystoneWirEmitter_internString(emitter, "Choice", 6), .namedValues = values, .namedValueCount = 1};
