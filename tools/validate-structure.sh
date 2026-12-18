@@ -141,7 +141,6 @@ done < <(find "$repo_root/projects" -type f -name '*.campbuild' \
 	-not -path '*/pub/*' \
 	-not -path '*/cache/*' \
 	-not -path '*/tmp/*' \
-	-not -path '*/tests/c_abi/*' \
 	-not -path '*/tests/c_abi_delegates/*' \
 	-not -path '*/tests/shared_consumer/*' \
 	-not -path '*/modules/camp-testsuite/goldens/*' \
