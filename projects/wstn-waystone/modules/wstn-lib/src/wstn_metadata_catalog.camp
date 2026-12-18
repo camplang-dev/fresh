@@ -80,6 +80,40 @@ export bool readPublishedMetadataTable(const byte* image, const MetadataCatalogV
 	return true;
 }
 
+export WIR_METADATA_SET_REQUIRED;
+export WIR_METADATA_SET_PRESERVABLE;
+export WIR_METADATA_SET_DOCUMENTATION;
+export WIR_METADATA_SET_COMPLETE_INTERFACE;
+export WIR_METADATA_INDEX_UNIQUE;
+export WIR_METADATA_INDEX_PREHASHED;
+export WIR_METADATA_COLUMN_NULLABLE;
+
+/// Returns the encoded width of one metadata column type, or zero for an unknown type.
+export uint metadataColumnWidth(WirMetadataPhysicalType type) => wirMetadataPhysicalWidth(type);
+
+/// Describes the type and position of one table column.
+export struct MetadataColumn
+{
+	uint name;
+	WirMetadataPhysicalType physicalType;
+	WirMetadataEntityDomain entityDomain;
+	byte nullBit;
+	uint flags;
+	uint rowOffset;
+	uint width;
+	uint targetSet;
+	uint targetTable;
+}
+
+/// Describes the key and ordering of a persisted index.
+export struct MetadataIndex
+{
+	uint flags;
+	uint rowCount;
+	byte keyCount;
+	fixed uint[4] keyColumns;
+}
+
 /// Describes a schema and its string-table name.
 export struct MetadataSchema
 {
@@ -98,6 +132,7 @@ export struct MetadataRows
 	uint name;
 	uint rowCount;
 	uint rowStride;
+	uint columnCount;
 	byte keyWidth;
 	byte nullByteCount;
 	const byte* bytes;
@@ -116,10 +151,17 @@ export struct MetadataString
 export escaped class MetadataReader
 {
 	escaped const byte[] metadata;
+	Sha256Digest storedHash;
+	bool metadataOnly;
+	bool hasHash;
 
-	internal MetadataReader(escaped const byte[] metadata, within this.allocator)
+	internal MetadataReader(escaped const byte[] metadata, Sha256Digest hash, bool metadataOnly, bool hasHash,
+		within this.allocator)
 	{
 		this.metadata = metadata;
+		this.storedHash = hash;
+		this.metadataOnly = metadataOnly;
+		this.hasHash = hasHash;
 	}
 
 	/// Opens metadata once and checks the requested validation policy.
@@ -138,7 +180,12 @@ export escaped class MetadataReader
 		status = read.code;
 		if (!read.succeeded())
 			return null;
-		MetadataReader* reader = new MetadataReader((escaped const byte[])read.metadata.bytes);
+		Sha256Digest hash = default;
+		bool hasHash = (read.image.header().flags() & WIR_HEADER_FLAG_CONTENT_HASH_VALID) != 0;
+		if (hasHash)
+			input[WIR_CONTENT_HASH_OFFSET..WIR_CONTENT_HASH_OFFSET + WIR_CONTENT_HASH_SIZE].copyTo<byte>(hash.bytes[..]);
+		MetadataReader* reader = new MetadataReader((escaped const byte[])read.metadata.bytes, hash,
+			read.image.isMetadataOnly(), hasHash);
 		if (reader == null)
 			status = WirDiagnosticCode.RESOURCE_LIMIT;
 		return reader;
@@ -170,7 +217,84 @@ export escaped class MetadataReader
 		bool hasRows = table.row(1, out first);
 		const byte* bytes = hasRows && table.rowStride() != 0 ? &first.bytes.elements[first.rowOffset] : null;
 		result = { table.id(), table.setId(), table.nameId(), table.rowCount(), table.rowStride(),
-			table.keyWidth(), table.nullByteCount(), bytes, (nuint)table.rowCount() * table.rowStride() };
+			table.columnCount(), table.keyWidth(), table.nullByteCount(), bytes, (nuint)table.rowCount() * table.rowStride() };
+		return true;
+	}
+
+	/// Returns the stored file hash and whether the image is metadata-only.
+	/// @remarks A true result reports a recorded hash. Opening with verification checks it against the image.
+	export bool copyImageIdentity(const this, out Sha256Digest hash, out bool metadataOnly)
+	{
+		hash = this.storedHash;
+		metadataOnly = this.metadataOnly;
+		return this.hasHash;
+	}
+
+	/// Returns the type and position of one selected column.
+	export bool findColumn(const this, uint table, uint identifier, out MetadataColumn result)
+	{
+		result = default;
+		WirMetadataView view = { this.metadata };
+		WirMetadataColumnView column;
+		if (!view.findColumn(table, identifier, out column))
+			return false;
+		result = { column.nameId(), column.physicalType(), column.entityDomain(), column.nullBit(),
+			column.flags(), column.rowOffset(), column.width(), column.targetSet(), column.targetTable() };
+		return true;
+	}
+
+	/// Describes a persisted index on the selected table.
+	export bool findIndex(const this, uint table, uint identifier, out MetadataIndex result)
+	{
+		result = default;
+		WirMetadataView view = { this.metadata };
+		WirMetadataIndexView index;
+		if (!view.findIndex(table, identifier, out index))
+			return false;
+		result.flags = index.flags();
+		result.rowCount = index.rowIdCount();
+		result.keyCount = index.keyCount();
+		for (byte column = 0; column < result.keyCount; column++)
+			result.keyColumns[column] = index.keyColumn(column);
+		return true;
+	}
+
+	/// Finds a unique row by its index key. Values are numeric or one-based metadata string IDs.
+	/// The low four bits of [nullMask] mark null key components.
+	export bool lookupUniqueRow(const this, uint schema, uint tableId, uint indexId, const ulong[] values,
+		byte nullMask, out uint row, out uint comparisons)
+	{
+		row = 0;
+		comparisons = 0;
+		WirMetadataView view = { this.metadata };
+		WirMetadataTableView table;
+		WirMetadataIndexView index;
+		if (!view.findTable(schema, tableId, out table) || !view.findIndex(tableId, indexId, out index)
+			|| index.keyCount() == 0 || index.keyCount() != values.length
+			|| metadataTableSetId(&view, tableId) != schema)
+			return false;
+		WirMetadataIndexKey key = default;
+		for (byte position = 0; position < index.keyCount(); position++)
+		{
+			WirMetadataColumnView column;
+			if (!view.findColumn(tableId, index.keyColumn(position), out column))
+				return false;
+			uint width = wirMetadataPhysicalWidth(column.physicalType());
+			if (width == 0 || column.rowOffset() > table.rowStride() || width > table.rowStride() - column.rowOffset())
+				return false;
+			key.set(position, values[position], (nullMask & (byte)(1 << position)) != 0);
+		}
+		uint first;
+		uint count;
+		WirMetadataIndexTelemetry telemetry = default;
+		bool found = index.equalRange(&view, &key, out first, out count, &telemetry);
+		comparisons = telemetry.comparisons;
+		if (!found || count != 1)
+			return false;
+		uint selected = index.rowIdAt(first);
+		if (selected == 0 || selected > table.rowCount())
+			return false;
+		row = selected;
 		return true;
 	}
 

@@ -5,23 +5,29 @@ export escaped class Compilation
 {
 	escaped CampWirModule* module;
 	escaped CompilerDiagnosticSet* notices;
+	escaped ProjectProviderSet* providers;
 	ProjectRevision compiledRevision;
 	uint entry;
 
 	internal Compilation(escaped CampWirModule* module, escaped CompilerDiagnosticSet* notices,
-		ProjectRevision revision, uint entry, within this.allocator)
+		ProjectRevision revision, uint entry, escaped ProjectProviderSet* providers, within this.allocator)
 	{
 		this.module = module;
 		this.notices = notices;
 		this.compiledRevision = revision;
 		this.entry = entry;
+		this.providers = providers;
 	}
 
 	/// Releases the portable module and its retained diagnostics.
 	export ~Compilation()
 	{
 		releaseCampWirModule(this.module);
-		within (this.allocator) delete this.notices;
+		within (this.allocator)
+		{
+			delete this.notices;
+			delete this.providers;
+		}
 	}
 
 	/// Returns the captured revision used for compilation.
@@ -53,9 +59,11 @@ internal escaped Compilation* compileCapturedProject(const Project* project, out
 	status = RESOURCE_LIMIT;
 	if (diagnostics == null)
 		return null;
-	CampWirModule* module;
-	uint entry;
-	status = compileProjectImage(project, &options, &diagnostics.store, out module, out entry);
+	ProjectProviderSet* providers = loadProjectProviders(project, options.verify, &diagnostics.store, out status);
+	CampWirModule* module = null;
+	uint entry = 0;
+	if (status == OK)
+		status = compileProjectImage(project, providers, &options, &diagnostics.store, out module, out entry);
 	if (status != OK && status != INCOMPLETE && diagnostics.count() == 0)
 		appendCompilerCatalogDiagnostic(&diagnostics.store,
 			status == INVALID_ARGUMENT ? CompilerDiagnosticCode.SERVICE_INVALID_SOURCE
@@ -66,12 +74,14 @@ internal escaped Compilation* compileCapturedProject(const Project* project, out
 	if (status != OK)
 	{
 		releaseCampWirModule(module);
+		delete providers;
 		return null;
 	}
-	Compilation* result = new Compilation(module, diagnostics, project.currentRevision, entry);
+	Compilation* result = new Compilation(module, diagnostics, project.currentRevision, entry, providers);
 	if (result == null)
 	{
 		releaseCampWirModule(module);
+		delete providers;
 		status = RESOURCE_LIMIT;
 		return null;
 	}
@@ -88,7 +98,8 @@ OperationStatus compilationOperationStatus(CompilationPhaseOutcome phase)
 	return phase == CompilationPhaseOutcome.INVALID_SOURCE ? INVALID_ARGUMENT : FAILED;
 }
 
-OperationStatus compileProjectImage(const Project* project, ProjectCompilationOptions* options, CompilerDiagnosticStore* diagnostics,
+OperationStatus compileProjectImage(const Project* project, ProjectProviderSet* providers,
+	ProjectCompilationOptions* options, CompilerDiagnosticStore* diagnostics,
 	out escaped CampWirModule* module, out uint entryFunction, within Allocator* allocator)
 {
 	module = null;
@@ -97,7 +108,7 @@ OperationStatus compileProjectImage(const Project* project, ProjectCompilationOp
 	BuildModuleDescriptor root = graph.getModule(project.rootModule);
 	TargetCatalog* catalog = project.core.targetCatalog();
 	ResolvedConfiguration* configuration = project.configuration;
-	if (projectNeedsCompiledProviders(graph, configuration))
+	if (projectNeedsCompiledProviders(graph, configuration, project.rootModule))
 		return INCOMPLETE;
 	SemanticNaturalRange naturalRange = readCompilationNaturalRange(graph, root.buildPath);
 	if (!naturalRange.isValid())
@@ -105,10 +116,16 @@ OperationStatus compileProjectImage(const Project* project, ProjectCompilationOp
 		appendCompilerCatalogDiagnostic(diagnostics, BUILD_NATURAL_RANGE_INVALID);
 		return FAILED;
 	}
+	uint providerCount = providers == null ? 0 : providers.entries.count;
+	CompilationCompiledModule[] references = new CompilationCompiledModule[providerCount] finally delete;
+	if (providerCount != 0 && references.elements == null)
+		return RESOURCE_LIMIT;
+	for (uint index = 0; index < providerCount; index++)
+		references[index] = (escaped CompilationCompiledModule)providers.entries.at(index).describe();
 	CompilationSources sources = { .ownerAllocator = allocator };
 	finally sources.release();
 	uint documentCount = graph.getSourceCount() > project.inputs.length ? graph.getSourceCount() : (uint)project.inputs.length;
-	if (!sources.allocateDocuments(documentCount))
+	if (!sources.allocateDocuments(documentCount + providerCount))
 		return RESOURCE_LIMIT;
 	CompilationAvailabilityOptions availability = {
 		.graph = graph,
@@ -117,7 +134,7 @@ OperationStatus compileProjectImage(const Project* project, ProjectCompilationOp
 		.recordTargetFacts = options.native,
 	};
 	prepareCompilationRequirement(&sources, catalog, &availability);
-	CompilationSourceOptions input = { graph, project.inputs };
+	CompilationSourceOptions input = { graph, project.inputs, references };
 	OperationStatus parsed = parseCompilationSources(&sources, &input, root, diagnostics, null, null);
 	if (parsed != OK)
 		return parsed;
@@ -158,7 +175,7 @@ OperationStatus compileProjectImage(const Project* project, ProjectCompilationOp
 	symbols = predeclared.index;
 	SemanticConstantSet* constants;
 	bool declarationsFailed;
-	phase = bindCompilationDeclarations(types, documents, default, diagnostics, symbols, null,
+	phase = bindCompilationDeclarations(types, documents, references, diagnostics, symbols, null,
 		out constants, out declarationsFailed);
 	finally releaseSemanticConstantSet(constants);
 	if (phase != CompilationPhaseOutcome.CONTINUE)
@@ -228,7 +245,7 @@ OperationStatus compileProjectImage(const Project* project, ProjectCompilationOp
 	if (phase != CompilationPhaseOutcome.CONTINUE)
 		return compilationOperationStatus(phase);
 	bool complete = entry.signature.isNone() || compilationHasConditionalSymbols(expanded);
-	CompilationLoweringOptions lowering = { graph, default, default, 0, complete };
+	CompilationLoweringOptions lowering = { graph, references, default, 0, complete };
 	CompilationLoweringResult lowered;
 	phase = lowerCompilation(&bodyContext, constants, bodies, &lowering, entry, values[..valueCount], omitted, out lowered);
 	LoweringFragment* fragment = lowered.fragment finally delete;
@@ -238,7 +255,7 @@ OperationStatus compileProjectImage(const Project* project, ProjectCompilationOp
 		return FAILED;
 	if (lowered.codeless)
 		return OK;
-	CompilationEmissionOptions emission = { graph, root.buildPath, default, naturalRange, complete, false,
+	CompilationEmissionOptions emission = { graph, root.buildPath, references, naturalRange, complete, false,
 		options.verify, shared, options.native };
 	phase = emitCompilationModule(&bodyContext, &sources, configuration, &published, fragment, entry, &emission, null, out module);
 	if (phase != CompilationPhaseOutcome.CONTINUE)
@@ -249,7 +266,7 @@ OperationStatus compileProjectImage(const Project* project, ProjectCompilationOp
 }
 
 // Require the selected interface for edges whose definitions belong to a different image.
-bool projectNeedsCompiledProviders(BuildGraph* graph, ResolvedConfiguration* configuration)
+bool projectNeedsCompiledProviders(BuildGraph* graph, ResolvedConfiguration* configuration, uint root)
 {
 	fixed ConfigurationAtomValueInput[128] imported = default;
 	uint atomCount = configuration.getImportedAtomCount();
@@ -271,7 +288,8 @@ bool projectNeedsCompiledProviders(BuildGraph* graph, ResolvedConfiguration* con
 		for (uint directive = 0; directive < graph.getDirectiveCount(module); directive++)
 		{
 			BuildDirectiveDescriptor input = graph.getDirective(module, directive);
-			if (input.kind != BuildDirectiveKind.WIR_REFERENCE && input.kind != BuildDirectiveKind.PACKAGE_REFERENCE)
+			if (input.kind != BuildDirectiveKind.PACKAGE_REFERENCE
+				&& (input.kind != BuildDirectiveKind.WIR_REFERENCE || module == root))
 				continue;
 			bool selected;
 			if (!input.hasCondition() || (configuration.evaluateExpression(input.condition, imported[..atomCount], out selected) && selected))

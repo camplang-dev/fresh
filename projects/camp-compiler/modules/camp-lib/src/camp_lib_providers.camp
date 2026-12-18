@@ -1,0 +1,194 @@
+namespace Camp;
+
+internal struct ProjectProvider
+{
+	escaped string path;
+	escaped Wstn::WirModuleImage* image;
+	escaped byte[] projection;
+	escaped char[] name;
+	escaped char[] interfaceIdentity;
+	bool apiOnly;
+	bool metadataOnly;
+	bool exportedView;
+
+	internal void release(within allocator)
+	{
+		delete this.image;
+		delete this.projection;
+		delete this.name;
+		delete this.interfaceIdentity;
+		delete this.path;
+	}
+
+	internal scoped(this) CompilationCompiledModule describe(const this)
+	{
+		nuint length;
+		const byte* bytes = this.image.getBytes(out length);
+		const char[] text = { .elements = (const char*)this.projection.elements, .length = this.projection.length };
+		// Every view refers to storage kept by the provider set for this compile call.
+		return (escaped CompilationCompiledModule){
+			.buildPath = this.path,
+			.name = this.name,
+			.projection = text,
+			.image = { .elements = bytes, .length = length },
+			.declaredName = this.name,
+			.interfaceFingerprint = this.interfaceIdentity,
+			.referenceRole = this.apiOnly ? CompilationReferenceRole.API_ONLY : CompilationReferenceRole.IMPLEMENTATION,
+			.settledConfiguration = this.exportedView,
+			.producerApiOnly = this.apiOnly,
+			.referenceView = this.exportedView ? CompilationReferenceView.EXPORTED : CompilationReferenceView.SOURCE,
+		};
+	}
+}
+
+internal escaped class ProjectProviderSet
+{
+	Table<ProjectProvider> entries;
+
+	internal ProjectProviderSet(within this.allocator) { }
+
+	internal ~ProjectProviderSet()
+	{
+		within (this.allocator)
+		{
+			for (uint index = 0; index < this.entries.count; index++)
+				this.entries.at(index).release();
+			this.entries.release();
+		}
+	}
+
+	internal OperationStatus append(escaped string path, bool verify)
+	{
+		within (this.allocator)
+		{
+			ProjectProvider provider = { .path = path };
+			OperationStatus status = openProjectProvider(&provider, verify);
+			if (status == OK)
+			{
+				for (uint index = 0; index < this.entries.count; index++)
+				{
+					if (this.entries.at(index).name.compareTo(provider.name) == 0)
+					{
+						status = INCOMPATIBLE;
+						break;
+					}
+				}
+			}
+			if (status == OK && this.entries.append(provider))
+				return OK;
+			provider.release();
+			return status == OK ? RESOURCE_LIMIT : status;
+		}
+	}
+}
+
+internal escaped ProjectProviderSet* loadProjectProviders(const Project* project, bool verify,
+	CompilerDiagnosticStore* diagnostics, out OperationStatus status, within allocator)
+{
+	status = OK;
+	ProjectProviderSet* providers = null;
+	uint count = project.graph.getDirectiveCount(project.rootModule);
+	for (uint index = 0; index < count; index++)
+	{
+		BuildDirectiveDescriptor directive = project.graph.getDirective(project.rootModule, index);
+		if (directive.kind != WIR_REFERENCE)
+			continue;
+		if (directive.hasCondition() || project.physicalRoot.physicalInitialDirectory == null)
+		{
+			status = INCOMPLETE;
+			break;
+		}
+		if (providers == null)
+		{
+			providers = new ProjectProviderSet();
+			if (providers == null)
+			{
+				status = RESOURCE_LIMIT;
+				break;
+			}
+		}
+		if (providers.entries.count == 64)
+		{
+			status = RESOURCE_LIMIT;
+			appendCompilerCatalogDiagnostic(diagnostics, BUILD_REFERENCE_LIMIT, directive.location);
+			break;
+		}
+		string path = lexicalBuildFilePath(project.physicalRoot.physicalInitialDirectory, directive.value);
+		if (path == null)
+		{
+			status = INVALID_ARGUMENT;
+			break;
+		}
+		status = providers.append(path, verify);
+		if (status != OK)
+		{
+			appendCompilerCatalogDiagnostic(diagnostics, CompilerDiagnosticCode.SEMANTIC_INVALID, directive.location,
+				origin: status == NOT_FOUND ? "the compiled interface cannot be read"
+					: "the compiled interface could not be loaded");
+			break;
+		}
+	}
+	if (status != OK)
+	{
+		delete providers;
+		return null;
+	}
+	return providers;
+}
+
+OperationStatus openProjectProvider(ProjectProvider* provider, bool verify, within allocator)
+{
+	BuildBinaryReadResult read = readBuildBinaryFile(provider.path);
+	finally { delete read.bytes; }
+	if (read.status != OK)
+		return read.status == RESOURCE_LIMIT ? RESOURCE_LIMIT : NOT_FOUND;
+	Wstn::WirModuleImage* image = Wstn::adoptWirImage(read.bytes);
+	if (image == null)
+		return INCOMPATIBLE;
+	read.bytes = default;
+	provider.image = image;
+	Wstn::WirDiagnosticCode status;
+	Wstn::MetadataReader* metadata = Wstn::MetadataReader.open(image, verify, out status) finally delete;
+	if (metadata == null)
+		return status == Wstn::WirDiagnosticCode.RESOURCE_LIMIT ? RESOURCE_LIMIT : INCOMPATIBLE;
+	uint count = metadata.stringCount();
+	Wstn::MetadataString[] strings = new Wstn::MetadataString[count] finally delete;
+	if (count != 0 && strings.elements == null)
+		return RESOURCE_LIMIT;
+	if (metadata.readStrings(1, strings) != count)
+		return INCOMPATIBLE;
+	CampMetadataReadResult opened = openCampMetadataReader(metadata, strings, true, verify);
+	if (!opened.succeeded())
+		return opened.getStatus().getOperationStatus();
+	CampMetadataReader reader = opened.getReader();
+	const byte[] name;
+	if (!reader.getIdentity(out name) || name.length == 0)
+		return INCOMPATIBLE;
+	provider.name = copyProviderMetadataText(name);
+	if (provider.name.elements == null)
+		return RESOURCE_LIMIT;
+	const byte[] fingerprint;
+	if (reader.getInterfaceFingerprint(out fingerprint))
+	{
+		provider.interfaceIdentity = copyProviderMetadataText(fingerprint);
+		if (provider.interfaceIdentity.elements == null)
+			return RESOURCE_LIMIT;
+	}
+	const char[] path = provider.path;
+	const char[] companionSuffix = ".shared.wir";
+	provider.exportedView = path.length >= companionSuffix.length
+		&& path[path.length - companionSuffix.length..].compareTo(companionSuffix) == 0;
+	provider.metadataOnly = reader.getMetadataOnly();
+	provider.apiOnly = reader.getApiOnly();
+	bool exported = provider.exportedView;
+	CampMetadataSourceOptions options = { exported ? CampMetadataSourceLevel.EXPORT : CampMetadataSourceLevel.PUBLIC,
+		true, 0, 0, true, exported };
+	CampMetadataSourceResult made = createCampMetadataSourceOpened(reader, out provider.projection, options);
+	return made.getOperationStatus();
+}
+
+escaped char[] copyProviderMetadataText(const byte[] bytes, within allocator)
+{
+	const char[] text = { .elements = (const char*)bytes.elements, .length = bytes.length };
+	return copyCampLibraryText(text);
+}
