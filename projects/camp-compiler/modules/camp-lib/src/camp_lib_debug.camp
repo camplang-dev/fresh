@@ -1,0 +1,319 @@
+namespace Camp;
+
+/// Why a debugger segment stopped.
+export enum DebugStopReason
+{
+	NONE,
+	BREAKPOINT,
+	STEP,
+	PAUSE,
+	RETURNED,
+	TRAP,
+	LIMIT,
+}
+
+/// How the next debugger segment advances.
+export enum DebugAdvance
+{
+	START,
+	CONTINUE,
+	STEP_IN,
+	STEP_OVER,
+	STEP_OUT,
+}
+
+/// Describes the outcome and location of a debugger segment.
+export struct DebugStop
+{
+	OperationStatus status;
+	DebugStopReason reason;
+	uint identifier;
+	uint module;
+	uint generation;
+	DocumentId document;
+	uint line;
+	uint column;
+	long returnValue;
+	IoError outputError;
+}
+
+/// Describes a source breakpoint in a prepared program.
+export struct DebugBreakpoint
+{
+	OperationStatus status;
+	uint identifier;
+	DocumentId document;
+	uint line;
+}
+
+/// Describes a detached frame read from one paused stop.
+export struct DebugFrame
+{
+	uint module;
+	uint generation;
+	uint function;
+	uint instruction;
+	uint depth;
+	DocumentId document;
+	uint line;
+	uint column;
+}
+
+internal escaped class DebugProgramCore
+{
+	escaped Compilation* compilation;
+	escaped string name;
+	escaped DebugDocument[] documents;
+	ProjectRevision compiledRevision;
+	bool verify;
+	nuint owners;
+
+	internal DebugProgramCore(escaped Compilation* compilation, escaped string name, escaped DebugDocument[] documents,
+		ProjectRevision revision, bool verify, within this.allocator)
+	{
+		this.compilation = compilation;
+		this.name = name;
+		this.documents = documents;
+		this.compiledRevision = revision;
+		this.verify = verify;
+		this.owners = 1;
+	}
+
+	~DebugProgramCore()
+	{
+		within (this.allocator)
+		{
+			delete this.compilation;
+			for (uint index = 0; index < this.documents.length; index++)
+				delete this.documents[index].path;
+			delete this.documents;
+			delete this.name;
+		}
+	}
+
+	internal bool retain(this)
+	{
+		nuint observed = atomicCompareExchange(&this.owners, (nuint)0, (nuint)0);
+		while (observed != 0 && observed != nuint.MAX)
+		{
+			nuint actual = atomicCompareExchange(&this.owners, observed, observed + 1);
+			if (actual == observed)
+				return true;
+			observed = actual;
+		}
+		return false;
+	}
+
+	internal void release(this)
+	{
+		nuint observed = atomicCompareExchange(&this.owners, (nuint)0, (nuint)0);
+		while (observed != 0)
+		{
+			nuint actual = atomicCompareExchange(&this.owners, observed, observed - 1);
+			if (actual == observed)
+			{
+				if (observed == 1)
+					within (this.allocator) delete this;
+				return;
+			}
+			observed = actual;
+		}
+	}
+
+	internal DocumentId document(const this, uint sourceFile)
+		=> sourceFile == 0 || sourceFile > this.documents.length ? (DocumentId)0 : this.documents[sourceFile - 1].document;
+}
+
+/// Owns a prepared executable revision and its source mapping.
+export escaped class DebugProgram
+{
+	escaped DebugProgramCore* core;
+
+	internal DebugProgram(escaped DebugProgramCore* core, within this.allocator) { this.core = core; }
+
+	/// Releases this handle. Existing sessions retain their own program reference.
+	export ~DebugProgram() { this.core.release(); }
+
+	/// Returns the revision used to prepare the program.
+	export ProjectRevision revision(const this) => this.core.compiledRevision;
+
+	/// Creates an independent execution of this prepared program.
+	export escaped DebugSession* openSession(const this, out OperationStatus status, within allocator)
+		=> openCapturedDebugSession(this.core, out status);
+}
+
+/// Owns a linked program and its cooperative execution state.
+export escaped class DebugSession
+{
+	escaped DebugProgramCore* core;
+	escaped Wstn::RuntimeProgram* program;
+	escaped Wstn::RuntimeExecution* execution;
+	uint entryModule;
+
+	internal DebugSession(escaped DebugProgramCore* core, escaped Wstn::RuntimeProgram* program,
+		escaped Wstn::RuntimeExecution* execution, uint entryModule, within this.allocator)
+	{
+		this.core = core;
+		this.program = program;
+		this.execution = execution;
+		this.entryModule = entryModule;
+	}
+
+	/// Closes the execution and releases its program references.
+	export ~DebugSession()
+	{
+		within (this.allocator)
+		{
+			delete this.execution;
+			delete this.program;
+		}
+		this.core.release();
+	}
+
+	/// Binds a one-based line in a source document recorded by the root program.
+	export DebugBreakpoint addBreakpoint(this, DocumentId document, uint line)
+	{
+		DebugBreakpoint result = { .status = NOT_FOUND, .document = document, .line = line };
+		if ((uint)document == 0 || line == 0)
+		{
+			result.status = INVALID_ARGUMENT;
+			return result;
+		}
+		for (uint index = 0; index < this.core.documents.length; index++)
+			if (this.core.documents[index].document == document)
+			{
+				Wstn::RuntimeBreakpoint placed = this.execution.addSourceBreakpoint(index + 1, line);
+				result.identifier = placed.identifier;
+				result.status = placed.status == Wstn::WirRuntimeBreakpointStatus.BOUND ? OK : NOT_FOUND;
+				result.line = placed.line == 0 ? line : placed.line;
+				break;
+			}
+		return result;
+	}
+
+	/// Copies the logical path of a source document retained by this session.
+	export OperationStatus copyDocumentPath(const this, DocumentId document, char[] destination, out nuint required)
+	{
+		required = 0;
+		if ((uint)document == 0)
+			return NOT_FOUND;
+		foreach (DebugDocument item in this.core.documents)
+		{
+			if (item.document != document || item.path == null)
+				continue;
+			const char[] text = item.path;
+			required = text.length;
+			if (destination.length < required)
+				return BUFFER_TOO_SMALL;
+			text.copyTo<char>(destination[..required]);
+			return OK;
+		}
+		return NOT_FOUND;
+	}
+
+	/// Removes a previously added breakpoint.
+	export bool removeBreakpoint(this, uint identifier) => this.execution.removeBreakpoint(identifier);
+
+	/// Requests a cooperative pause at the next safe point.
+	export bool requestPause(this) => this.execution.requestPause();
+
+	/// Runs the requested segment and streams log output to the provided writer.
+	export DebugStop advance(this, DebugAdvance action, CharWriter writer, within allocator)
+	{
+		DebugLogOutput output = { writer, IoError.OK };
+		Wstn::RuntimeCallbacks callbacks = { &output, default, (fn bool(void*, const char*, nuint))writeDebugLog };
+		const Wstn::RuntimeCallbacks* callback = writer == default ? null : &callbacks;
+		Wstn::RuntimeDebugStop stopped = default;
+		switch (action)
+		{
+			case DebugAdvance.START:
+				stopped = this.execution.start(this.core.compilation.entryFunction(), 0, callback);
+				break;
+			case DebugAdvance.CONTINUE:
+				stopped = this.execution.resume(callback);
+				break;
+			case DebugAdvance.STEP_IN:
+			case DebugAdvance.STEP_OVER:
+			case DebugAdvance.STEP_OUT:
+				Wstn::RuntimeStepKind kind = action == DebugAdvance.STEP_IN ? Wstn::RuntimeStepKind.INTO
+					: action == DebugAdvance.STEP_OVER ? Wstn::RuntimeStepKind.OVER : Wstn::RuntimeStepKind.OUT;
+				stopped = this.execution.step(kind, callback);
+				break;
+			default:
+				return { .status = INVALID_ARGUMENT };
+		}
+		OperationStatus status = stopped.status == Wstn::WirRuntimeDebugStatus.OK ? OK
+			: stopped.status == Wstn::WirRuntimeDebugStatus.ALLOCATION_FAILED ? RESOURCE_LIMIT : FAILED;
+		DocumentId document = stopped.module == this.entryModule ? this.core.document(stopped.sourceFile) : (DocumentId)0;
+		return { status, projectDebugStopReason(stopped.stopReason), stopped.stopId, stopped.module, stopped.generation,
+			document, stopped.line, stopped.column, stopped.runtime.returnValue, output.error };
+	}
+
+	/// Copies frames from one current paused stop, innermost first.
+	export OperationStatus readFrames(this, uint stop, uint start, DebugFrame[] destination, out uint count, out uint total,
+		within allocator)
+	{
+		count = 0;
+		total = 0;
+		fixed Wstn::RuntimeFrame[16] page;
+		uint written;
+		do
+		{
+			uint room = destination.length - count < page.length ? (uint)(destination.length - count) : (uint)page.length;
+			Wstn::WirRuntimeInspectionStatus status = this.execution.readFrames(stop, start + count, page[..room], out written, out total);
+			if (status != Wstn::WirRuntimeInspectionStatus.OK)
+				return status == Wstn::WirRuntimeInspectionStatus.STALE_STOP ? STALE : FAILED;
+			for (uint index = 0; index < written; index++)
+			{
+				Wstn::RuntimeFrame frame = page[index];
+				DocumentId document = frame.module == this.entryModule ? this.core.document(frame.sourceFile) : (DocumentId)0;
+				destination[count++] = { frame.module, frame.generation, frame.function, frame.pc,
+					frame.depth, document, frame.line, frame.column };
+			}
+		}
+		while (written != 0 && count < destination.length && start + count < total);
+		return OK;
+	}
+}
+
+struct DebugLogOutput
+{
+	CharWriter writer;
+	IoError error;
+}
+
+bool writeDebugLog(void* context, const char* bytes, nuint length)
+{
+	DebugLogOutput* output = (DebugLogOutput*)context;
+	const char[] text = { .elements = bytes, .length = length };
+	while (text.length != 0)
+	{
+		nuint written = output.writer(text, catch output.error);
+		if (output.error != IoError.OK)
+			return false;
+		if (written == 0 || written > text.length)
+		{
+			output.error = IoError.BROKEN_PIPE;
+			return false;
+		}
+		text = text[written..];
+	}
+	return true;
+}
+
+DebugStopReason projectDebugStopReason(Wstn::WirRuntimeDebugStopReason reason)
+{
+	switch (reason)
+	{
+		case Wstn::WirRuntimeDebugStopReason.NONE: return NONE;
+		case Wstn::WirRuntimeDebugStopReason.BREAKPOINT: return BREAKPOINT;
+		case Wstn::WirRuntimeDebugStopReason.STEP:
+		case Wstn::WirRuntimeDebugStopReason.STEP_IN:
+		case Wstn::WirRuntimeDebugStopReason.STEP_OVER:
+		case Wstn::WirRuntimeDebugStopReason.STEP_OUT: return STEP;
+		case Wstn::WirRuntimeDebugStopReason.PAUSE_REQUEST: return PAUSE;
+		case Wstn::WirRuntimeDebugStopReason.RETURNED: return RETURNED;
+		case Wstn::WirRuntimeDebugStopReason.TRAP: return TRAP;
+		default: return LIMIT;
+	}
+}
