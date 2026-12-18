@@ -171,6 +171,7 @@ static int check_target_context(WstnWaystoneTargetCatalog *catalog, WstnAllocato
     CHECK(context != NULL && status == 0);
     WstnResolvedTargetIdentity identity = WstnWaystoneTargetContext_identity(context);
     WstnResolvedTargetDataLayout layout = WstnWaystoneTargetContext_dataLayout(context);
+    CHECK(WstnWaystoneTargetContext_factEnabled(context, "ARCH_X16", 8));
     CHECK(identity.identifier == selected && identity.generation == WstnWaystoneTargetContext_catalogGeneration(context));
     CHECK(layout.status == WstnTargetDataLayoutStatus_AVAILABLE && layout.pointerBytes == 2 && layout.intBytes == 2);
     WstnTargetTypeSpecQuery type = {"_near", 5, 1, 0, 0};
@@ -193,6 +194,9 @@ static int check_target_context(WstnWaystoneTargetCatalog *catalog, WstnAllocato
 
 static int check_delivery(WstnWirModuleImage *image, const char *host, WstnAllocator **allocator)
 {
+    uintptr_t host_length;
+    const char *built_in_host = Wstn_getBuiltInHostTargetName(&host_length);
+    CHECK(built_in_host != NULL && host_length == strlen(host) && memcmp(built_in_host, host, host_length) == 0);
     uint32_t status;
     WstnWaystoneTargetCatalogBuilder *builder = WstnWaystoneTargetCatalogBuilder_begin(0, 0, &status, allocator);
     CHECK(builder != NULL && status == 0);
@@ -216,6 +220,14 @@ static int check_delivery(WstnWirModuleImage *image, const char *host, WstnAlloc
         && variant[0].dimensionLength != 0 && variant[0].nameLength != 0);
     CHECK(WstnWaystoneTargetCatalog_readVariants(catalog, variant_count - 1, variant, 2) == 1);
     CHECK(WstnWaystoneTargetCatalog_readVariants(catalog, variant_count, variant, 2) == 0);
+    WstnCatalogSpec spec[2] = {0};
+    uint32_t type_count = WstnWaystoneTargetCatalog_specCount(catalog, WstnCatalogSpecKind_TYPE);
+    uint32_t call_count = WstnWaystoneTargetCatalog_specCount(catalog, WstnCatalogSpecKind_CALL);
+    CHECK(type_count >= 2 && call_count >= 2);
+    CHECK(WstnWaystoneTargetCatalog_readSpecs(catalog, WstnCatalogSpecKind_TYPE, 0, spec, 2) == 2);
+    CHECK(spec[0].identifier != 0 && spec[0].length != 0 && spec[0].compatibilityKey != 0);
+    CHECK(WstnWaystoneTargetCatalog_readSpecs(catalog, WstnCatalogSpecKind_CALL, call_count - 1, spec, 2) == 1);
+    CHECK(WstnWaystoneTargetCatalog_readSpecs(catalog, WstnCatalogSpecKind_CALL, call_count, spec, 2) == 0);
     CHECK(check_target_context(catalog, allocator));
     WstnWaystoneTargetCatalog_destroy(first);
     char name[64];
