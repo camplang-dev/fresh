@@ -15,4 +15,7 @@ From this folder, with a host `campc` (macOS or Linux):
 The script builds the shared library, compiles `client.c` with `-std=c99 -pedantic-errors -Wall -Wextra -Werror`
 against the generated header and runs it. It prints `ok` and exits 0 when every form works.
 
+The same check runs inside `camp-cli`'s `cliUnqualifiedNativeProvider` test (`checkCampCliDelegateHeaderClient`) on macOS
+and Linux, so it runs with the unit tests; `run.sh` is the same steps by hand.
+
 Owner: camp-service maintainers; revisit when the test runner can run a foreign C caller as an `@test` fixture.
