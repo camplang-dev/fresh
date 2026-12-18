@@ -59,21 +59,80 @@ export struct DebugFrame
 	uint column;
 }
 
+/// Reports whether code was replaced or an existing session still requires a restart.
+export enum DebugReplacementStatus
+{
+	REPLACED,
+	NO_CHANGE,
+	RESTART_REQUIRED,
+	BUSY,
+	INVALID_CANDIDATE,
+	RESOURCE_LIMIT,
+	FAILED,
+}
+
+/// Classifies a change to the running program's contract.
+export enum DebugReplacementIssueKind
+{
+	TARGET,
+	MATERIALIZATION_FACTS,
+	TYPE_LAYOUT,
+	FIELD_LAYOUT,
+	GLOBAL_TYPE,
+	GLOBAL_INITIALIZER,
+	RODATA,
+	IMPORT,
+	EXPORT,
+	FUNCTION_SET,
+	FUNCTION_SIGNATURE,
+	FUNCTION_NOT_FOUND,
+	PROVIDERS,
+}
+
+/// One reason a candidate requires restarting the session.
+export struct DebugReplacementIssue
+{
+	DebugReplacementIssueKind kind;
+	uint function;
+	uint entity;
+}
+
+/// Reports a replacement outcome and the number of incompatibilities copied to the caller.
+export struct DebugReplacement
+{
+	DebugReplacementStatus status;
+	uint previousGeneration;
+	uint generation;
+	uint replacedFunctions;
+	uint issueCount;
+	uint issuesWritten;
+}
+
+internal struct DebugGeneration
+{
+	uint identifier;
+	escaped DebugDocument[] documents;
+}
+
 internal escaped class DebugProgramCore
 {
 	escaped Compilation* compilation;
 	escaped string name;
 	escaped DebugDocument[] documents;
+	escaped DebugLinkFacts[] facts;
+	SourceId lineage;
 	ProjectRevision compiledRevision;
 	bool verify;
 	nuint owners;
 
 	internal DebugProgramCore(escaped Compilation* compilation, escaped string name, escaped DebugDocument[] documents,
-		ProjectRevision revision, bool verify, within this.allocator)
+		escaped DebugLinkFacts[] facts, SourceId lineage, ProjectRevision revision, bool verify, within this.allocator)
 	{
 		this.compilation = compilation;
 		this.name = name;
 		this.documents = documents;
+		this.facts = facts;
+		this.lineage = lineage;
 		this.compiledRevision = revision;
 		this.verify = verify;
 		this.owners = 1;
@@ -84,9 +143,8 @@ internal escaped class DebugProgramCore
 		within (this.allocator)
 		{
 			delete this.compilation;
-			for (uint index = 0; index < this.documents.length; index++)
-				delete this.documents[index].path;
-			delete this.documents;
+			releaseProjectDebugFacts(this.facts);
+			releaseProjectDebugDocuments(this.documents);
 			delete this.name;
 		}
 	}
@@ -120,8 +178,6 @@ internal escaped class DebugProgramCore
 		}
 	}
 
-	internal DocumentId document(const this, uint sourceFile)
-		=> sourceFile == 0 || sourceFile > this.documents.length ? (DocumentId)0 : this.documents[sourceFile - 1].document;
 }
 
 /// Owns a prepared executable revision and its source mapping.
@@ -149,6 +205,8 @@ export escaped class DebugSession
 	escaped Wstn::RuntimeProgram* program;
 	escaped Wstn::RuntimeExecution* execution;
 	uint entryModule;
+	uint currentGeneration;
+	Table<DebugGeneration> generations;
 
 	internal DebugSession(escaped DebugProgramCore* core, escaped Wstn::RuntimeProgram* program,
 		escaped Wstn::RuntimeExecution* execution, uint entryModule, within this.allocator)
@@ -157,6 +215,7 @@ export escaped class DebugSession
 		this.program = program;
 		this.execution = execution;
 		this.entryModule = entryModule;
+		this.currentGeneration = 1;
 	}
 
 	/// Closes the execution and releases its program references.
@@ -166,6 +225,9 @@ export escaped class DebugSession
 		{
 			delete this.execution;
 			delete this.program;
+			for (uint index = 0; index < this.generations.count; index++)
+				releaseProjectDebugDocuments(this.generations.at(index).documents);
+			this.generations.release();
 		}
 		this.core.release();
 	}
@@ -179,8 +241,9 @@ export escaped class DebugSession
 			result.status = INVALID_ARGUMENT;
 			return result;
 		}
-		for (uint index = 0; index < this.core.documents.length; index++)
-			if (this.core.documents[index].document == document)
+		const DebugDocument[] documents = this.sourceDocuments(this.currentGeneration);
+		for (uint index = 0; index < documents.length; index++)
+			if (documents[index].document == document)
 			{
 				Wstn::RuntimeBreakpoint placed = this.execution.addSourceBreakpoint(index + 1, line);
 				result.identifier = placed.identifier;
@@ -197,7 +260,7 @@ export escaped class DebugSession
 		required = 0;
 		if ((uint)document == 0)
 			return NOT_FOUND;
-		foreach (DebugDocument item in this.core.documents)
+		foreach (DebugDocument item in this.sourceDocuments(this.currentGeneration))
 		{
 			if (item.document != document || item.path == null)
 				continue;
@@ -244,7 +307,7 @@ export escaped class DebugSession
 		}
 		OperationStatus status = stopped.status == Wstn::WirRuntimeDebugStatus.OK ? OK
 			: stopped.status == Wstn::WirRuntimeDebugStatus.ALLOCATION_FAILED ? RESOURCE_LIMIT : FAILED;
-		DocumentId document = stopped.module == this.entryModule ? this.core.document(stopped.sourceFile) : (DocumentId)0;
+		DocumentId document = this.sourceDocument(stopped.module, stopped.generation, stopped.sourceFile);
 		return { status, projectDebugStopReason(stopped.stopReason), stopped.stopId, stopped.module, stopped.generation,
 			document, stopped.line, stopped.column, stopped.runtime.returnValue, output.error };
 	}
@@ -266,7 +329,7 @@ export escaped class DebugSession
 			for (uint index = 0; index < written; index++)
 			{
 				Wstn::RuntimeFrame frame = page[index];
-				DocumentId document = frame.module == this.entryModule ? this.core.document(frame.sourceFile) : (DocumentId)0;
+				DocumentId document = this.sourceDocument(frame.module, frame.generation, frame.sourceFile);
 				destination[count++] = { frame.module, frame.generation, frame.function, frame.pc,
 					frame.depth, document, frame.line, frame.column };
 			}
@@ -274,6 +337,81 @@ export escaped class DebugSession
 		while (written != 0 && count < destination.length && start + count < total);
 		return OK;
 	}
+	/// Adopts a compatible prepared revision. Existing frames keep their code and source maps.
+	/// @remarks The caller may release the candidate as soon as this operation returns.
+	export DebugReplacement replaceCode(this, const DebugProgram* candidate, DebugReplacementIssue[] issues)
+	{
+		DebugReplacement result = { .status = INVALID_CANDIDATE,
+			.previousGeneration = this.currentGeneration, .generation = this.currentGeneration };
+		if (candidate == null || candidate.core.lineage != this.core.lineage
+			|| candidate.core.name.compareTo(this.core.name) != 0)
+			return result;
+		if (!sameProjectDebugProviders(this.core.compilation, candidate.core.compilation))
+		{
+			result.status = RESTART_REQUIRED;
+			result.issueCount = 1;
+			if (issues.length != 0)
+			{
+				issues[0] = { DebugReplacementIssueKind.PROVIDERS };
+				result.issuesWritten = 1;
+			}
+			return result;
+		}
+		within (this.allocator)
+		{
+			result.status = RESOURCE_LIMIT;
+			if (!this.generations.reserve(1))
+				return result;
+			const Wstn::WirModuleImage* image = candidate.core.compilation.programImage();
+			DebugDocument[] documents = copyProjectDebugDocuments(candidate.core.documents);
+			if (candidate.core.documents.length != 0 && documents.elements == null)
+				return result;
+			bool kept = false;
+			finally if (!kept) releaseProjectDebugDocuments(documents);
+			Wstn::RuntimeReplacementIssue[] runtimeIssues = new Wstn::RuntimeReplacementIssue[issues.length] finally delete;
+			if (issues.length != 0 && runtimeIssues.elements == null)
+				return result;
+			Wstn::RuntimeReplacement replaced = this.program.replaceCode(this.entryModule, image, candidate.core.facts[0].values,
+				candidate.core.verify, runtimeIssues);
+			result.status = projectDebugReplacementStatus(replaced.status);
+			result.replacedFunctions = replaced.replacedFunctions;
+			result.issueCount = replaced.issueCount;
+			result.issuesWritten = replaced.issuesWritten;
+			for (uint index = 0; index < result.issuesWritten; index++)
+				issues[index] = { (DebugReplacementIssueKind)(uint)runtimeIssues[index].kind,
+					runtimeIssues[index].function, runtimeIssues[index].entity };
+			if (result.status == REPLACED)
+			{
+				this.currentGeneration = replaced.generation;
+				result.generation = replaced.generation;
+				this.generations.items[this.generations.count++] = { replaced.generation, documents };
+				kept = true;
+			}
+		}
+		return result;
+	}
+
+	scoped(this) const DebugDocument[] sourceDocuments(const this, uint generation)
+	{
+		if (generation <= 1)
+			return this.core.documents;
+		for (uint index = 0; index < this.generations.count; index++)
+		{
+			const DebugGeneration* entry = this.generations.at(index);
+			if (entry.identifier == generation)
+				return entry.documents;
+		}
+		return default;
+	}
+
+	DocumentId sourceDocument(const this, uint module, uint generation, uint sourceFile)
+	{
+		if (module != this.entryModule || sourceFile == 0)
+			return (DocumentId)0;
+		const DebugDocument[] documents = this.sourceDocuments(generation);
+		return sourceFile > documents.length ? (DocumentId)0 : documents[sourceFile - 1].document;
+	}
+
 }
 
 struct DebugLogOutput
