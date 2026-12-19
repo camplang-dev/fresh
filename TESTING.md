@@ -359,17 +359,18 @@ int main() => tw/*^symbol^definition^documentation^references*/ice(4);
 
 **Builds.** `tools/build-debug.sh` is the everyday build and needs no test
 run; `tools/build-release.sh` promotes a committed tree to `bin/` and `lib/`
-(`tools/README.md`, "Builds"). Test runs use the bootstrap and never the
-installed compiler.
+(`tools/README.md`, "Builds"). The golden suite uses the installed Fresh
+compiler and runs natively against the shared Camp and Waystone libraries.
+The explicit `bootstrap` command checks a single language fixture with Bootstrap.
 
-**Without the script.** From the beta root, with `CAMP_BOOTSTRAP_TOOL` set to
-the Release `dev/bin/campc`:
+**Without the script.** Run these commands from the beta root. The module
+example uses `CAMP_BOOTSTRAP_TOOL` set to the Release Bootstrap compiler.
 
 ```sh
 # one golden group (parents are testsuite01Structure ... testsuite24Attributes)
-"$CAMP_BOOTSTRAP_TOOL" test projects/camp-compiler/modules/camp-testsuite/camp-testsuite.campbuild --filter 'testsuite12Lifetimes'
+bin/campc test projects/camp-compiler/modules/camp-testsuite/camp-testsuite.campbuild --target host --profile RELEASE --filter 'testsuite12Lifetimes'
 # one golden
-"$CAMP_BOOTSTRAP_TOOL" test projects/camp-compiler/modules/camp-testsuite/camp-testsuite.campbuild --filter 'testsuite12Lifetimes/12-1-26-localScopeOutlives'
+bin/campc test projects/camp-compiler/modules/camp-testsuite/camp-testsuite.campbuild --target host --profile RELEASE --filter 'testsuite12Lifetimes/12-1-26-localScopeOutlives'
 # one module's unit tests
 "$CAMP_BOOTSTRAP_TOOL" test projects/camp-compiler/modules/camp-semantics/camp-semantics.campbuild
 ```

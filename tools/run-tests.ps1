@@ -24,17 +24,31 @@ $script:failed = 0
 $script:lines = @()
 
 function Invoke-CampcTest([string]$Dir, [string]$Build, [string[]]$Options = @()) {
+	$compiler = $tool
+	if ("$Dir/$Build" -eq "$modules/camp-testsuite/camp-testsuite.campbuild") {
+		$installed = if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) { 'bin/campc.exe' } else { 'bin/campc' }
+		$compiler = Join-Path $repoRoot $installed
+		if (-not (Test-Path -LiteralPath $compiler -PathType Leaf)) {
+			$message = "run-tests: no installed Fresh compiler at $compiler (run tools/build-release.ps1)"
+			Add-Content -Path $log -Value $message
+			Write-Output $message
+			$script:failed++
+			$script:lines += "${Dir}: no installed Fresh compiler"
+			return
+		}
+		$Options = @('--target', 'host', '--profile', 'RELEASE') + $Options
+	}
 	$isCampCli = $Dir -eq "$modules/camp-cli" -and $Build -eq 'camp-cli.campbuild'
 	if ($isCampCli) {
 		# Fresh selects native tests with `host`; the bootstrap already defaults to native.
-		$testHelp = & $tool test --help 2>&1
+		$testHelp = & $compiler test --help 2>&1
 		if ($LASTEXITCODE -ne 0) { throw "run-tests: cannot read the selected compiler's test options" }
 		$Options = @('--profile', 'RELEASE') + $Options
 		if (($testHelp -join "`n").Contains('`host`')) { $Options = @('--target', 'host') + $Options }
 	}
-	$campCliIdentity = if ($isCampCli) { (Get-FileHash -LiteralPath $tool -Algorithm SHA256).Hash.ToLowerInvariant() } else { '' }
+	$campCliIdentity = if ($isCampCli) { (Get-FileHash -LiteralPath $compiler -Algorithm SHA256).Hash.ToLowerInvariant() } else { '' }
 	$identitySetup = if ($isCampCli) { '$env:CAMP_COMPILER_IDENTITY = "' + $campCliIdentity + '"; ' } else { '' }
-	Write-Output "+ (cd $Dir; $identitySetup$tool test $Build $($Options -join ' '))"
+	Write-Output "+ (cd $Dir; $identitySetup$compiler test $Build $($Options -join ' '))"
 	$hadHome = Test-Path Env:CAMP_HOME
 	$savedHome = $env:CAMP_HOME
 	$hadIdentity = Test-Path Env:CAMP_COMPILER_IDENTITY
@@ -43,7 +57,7 @@ function Invoke-CampcTest([string]$Dir, [string]$Build, [string[]]$Options = @()
 	try {
 		Remove-Item Env:CAMP_HOME -ErrorAction SilentlyContinue
 		if ($isCampCli) { $env:CAMP_COMPILER_IDENTITY = $campCliIdentity }
-		$out = & $tool test $Build @Options 2>&1 | ForEach-Object { "$_" }
+		$out = & $compiler test $Build @Options 2>&1 | ForEach-Object { "$_" }
 		$status = $LASTEXITCODE
 	} finally {
 		if ($hadHome) { $env:CAMP_HOME = $savedHome } else { Remove-Item Env:CAMP_HOME -ErrorAction SilentlyContinue }
@@ -66,7 +80,7 @@ function Write-Summary {
 	if ($script:failed -eq 0) { Write-Output 'result: passed' } else { Write-Output "result: $($script:failed) group(s) failed"; exit 1 }
 }
 
-if (-not (Test-Path $tool) -and $Command -ne 'bootstrap') { Write-Error "run-tests: no bootstrap compiler at $tool (set CAMP_BOOTSTRAP_TOOL)"; exit 2 }
+if ($Command -notin @('bootstrap', 'golden') -and (-not $tool -or -not (Test-Path -LiteralPath $tool -PathType Leaf))) { Write-Error "run-tests: no bootstrap compiler at $tool (set CAMP_BOOTSTRAP_TOOL)"; exit 2 }
 $suite = "$modules/camp-testsuite"
 $scenarios = "$modules/camp-scenarios"
 switch ($Command) {

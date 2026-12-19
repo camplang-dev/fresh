@@ -12,7 +12,8 @@
 #   tools/run-tests.sh bootstrap 12-1-26      the bootstrap-first check of a golden (tools/bootstrap-golden.sh)
 #   tools/run-tests.sh gate                   everything this host runs; only when steering asks
 #
-# The Release bootstrap compiler is the first of: CAMP_BOOTSTRAP_TOOL, the first line of local/bootstrap-tool, campc on the path. The log of a run is
+# The golden suite uses the installed Fresh compiler. Other suites use the Release bootstrap from CAMP_BOOTSTRAP_TOOL,
+# the first line of local/bootstrap-tool, or campc on the path. The log of a run is
 # tmp/run-tests/LAST.log; `gate` keeps its own log, so a first full run is never repeated for more detail.
 set -uo pipefail
 repo_root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
@@ -37,6 +38,17 @@ campc_test() {
 	# The library's `std-beta.campbuild` uses the beta's own options, so the installed beta campc runs its suite.
 	local tool="$tool"
 	if [ "$build" = std-lib.campbuild ] && [ -x "$repo_root/bin/campc" ]; then tool="$repo_root/bin/campc"; fi
+	if [ "$dir/$build" = "$modules/camp-testsuite/camp-testsuite.campbuild" ]; then
+		tool="$repo_root/bin/campc"
+		if [ ! -x "$tool" ] && [ -x "$tool.exe" ]; then tool="$tool.exe"; fi
+		if [ ! -x "$tool" ]; then
+			echo "run-tests: no installed Fresh compiler at $tool (run tools/build-release.sh)" | tee -a "$log" >&2
+			failed_groups=$((failed_groups + 1))
+			passed_lines+=("$dir: no installed Fresh compiler")
+			return 2
+		fi
+		set -- --target host --profile RELEASE "$@"
+	fi
 	local camp_cli_identity=""
 	if [ "$dir" = "$modules/camp-cli" ] && [ "$build" = camp-cli.campbuild ]; then
 		# Fresh selects native tests with `host`; the bootstrap already defaults to native.
@@ -105,7 +117,6 @@ shift
 case "$command" in
 	golden)
 		[ $# -eq 1 ] || usage
-		need_tool
 		case "$1" in
 			[0-9][0-9]) campc_test "$suite" camp-testsuite.campbuild --filter "testsuite$1*" ;;
 			*) campc_test "$suite" camp-testsuite.campbuild --filter "*/$1*" ;;
