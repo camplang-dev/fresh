@@ -105,8 +105,10 @@ and the reason for each are in the script), outside a three-file allow-list (the
 `camp_service_execution.camp`, `camp_cli_run.camp`); `DiagnosticLayout` may not reach lowering, emission or metadata.
 Comments are not read. A new allow-list entry is reviewed by the owner. `run-portability-fixtures.sh` covers it.
 
-`validate-structure.sh` derives the module graph from `.campbuild` static project
-references. It rejects cycles, missing references, duplicate module names, and
+`validate-structure.sh` inventories `.campbuild` files by repository-relative
+path and derives the module graph from their project references. Shared references
+are permitted to `camp-lib` and `wstn-lib`, the C1 shared-library roots. The
+validator rejects cycles, missing references, duplicate module names, and
 direct inclusion of another module's Camp source. It also rejects direct
 Waystone project references from frontend modules; only the compiler target and
 service façades may cross that boundary. It uses Git and the POSIX tools shipped

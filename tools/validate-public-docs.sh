@@ -18,7 +18,7 @@ for source_file in "$repo_root"/projects/camp-compiler/modules/*/src/*.camp; do
 				if (lines[i] !~ /^\t?(public|export)[ \t]/) continue
 				if (exempt(lines[i])) continue
 				k = i - 1
-				while (k > 0 && lines[k] ~ /^[ \t]*@/) k--
+				while (k > 0 && (lines[k] ~ /^[ \t]*@/ || lines[k] ~ /^[ \t]*requires[ \t]*\(.*\)[ \t\r]*$/)) k--
 				if (k < 1 || lines[k] !~ /^[ \t]*\/\/\//) {
 					gsub(/^[ \t]+/, "", lines[i])
 					printf "%s:%d: public declaration without documentation: %s\n", file, i, substr(lines[i], 1, 80)

@@ -96,8 +96,8 @@ fi
 
 git -C "$repo_root" rev-parse --show-toplevel >/dev/null
 printf 'module\tbuild_file\n' > "$module_file"
-while IFS= read -r build_path; do
-	build_file="${build_path#"$repo_root/"}"
+while IFS= read -r build_file; do
+	build_path="$repo_root/$build_file"
 	module="$(basename "$build_file" .campbuild)"
 	module_dir="$(dirname "$build_path")"
 
@@ -134,7 +134,7 @@ while IFS= read -r build_path; do
 # source-inclusion scan below still checks every .campbuild under projects.
 # std-beta.campbuild is an include of the standard library's build file, not a module. package.campbuild is the library-only
 # build file of a package, beside its package.ini and the project's own NAME.campbuild (B10P.4).
-done < <(find "$repo_root/projects" -type f -name '*.campbuild' \
+done < <(cd "$repo_root" && find projects -type f -name '*.campbuild' \
 	-not -name 'std-beta.campbuild' \
 	-not -name 'package.campbuild' \
 	-not -path '*/bin/*' \
@@ -152,8 +152,9 @@ while IFS=$'\t' read -r module build_path; do
 	while IFS= read -r reference; do
 		reference="${reference%$'\r'}"
 		reference="${reference#--project-reference }"
+		linkage="${reference##*:}"
 	case "$reference" in
-		*:static) reference="${reference%:static}" ;;
+		*:static|*:shared) reference="${reference%:*}" ;;
 		*)
 				echo "STRUCT107 non-static-project-reference $module" >&2
 				exit 1
@@ -167,6 +168,16 @@ while IFS=$'\t' read -r module build_path; do
 		if [ -z "$dependency" ]; then
 			echo "STRUCT106 unknown-dependency $module:$reference" >&2
 			exit 1
+		fi
+		if [ "$linkage" = shared ]; then
+			case "$dependency_path" in
+				"$repo_root"/projects/camp-compiler/modules/camp-lib/camp-lib.campbuild|\
+				"$repo_root"/projects/wstn-waystone/modules/wstn-lib/wstn-lib.campbuild) ;;
+				*)
+					echo "STRUCT107 unapproved-shared-project-reference $module:$dependency" >&2
+					exit 1
+					;;
+			esac
 		fi
 		case "$module" in
 			camp-core|camp-syntax|camp-build|camp-workspace|camp-cli|campc)
