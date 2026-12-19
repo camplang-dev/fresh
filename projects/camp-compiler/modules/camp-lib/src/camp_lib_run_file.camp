@@ -1,0 +1,317 @@
+namespace Camp;
+
+/// Supplies the files and search paths used to interpret a saved WIR program.
+export struct PortableFileRunOptions
+{
+	const string[] references;
+	const string[] runtimePaths;
+	bool verify;
+	ulong logInputLimit;
+}
+
+/// Identifies a file resolution failure when opening a saved WIR program.
+export enum PortableFileProblem
+{
+	UNREADABLE_PROGRAM,
+	UNREADABLE_REFERENCE,
+	DUPLICATE_EXPLICIT_REFERENCE,
+	WRONG_PROVIDER_NAME,
+	INVALID_PROVIDER_FILENAME,
+	MISSING_PROVIDER,
+	DECLARATIONS_ONLY,
+	STANDARD_LIBRARY_SETTINGS,
+}
+
+/// Receives the first file resolution problem and its related paths or provider name.
+/// @remarks All text is borrowed for the duration of the call.
+export newtype PortableFileProblemSink: delegate void(PortableFileProblem problem, const char[] path, const char[] detail);
+
+struct PortableFileInput
+{
+	ProjectProvider provider;
+	escaped string physicalPath;
+	escaped string scope;
+	Table<uint> dependencies;
+}
+
+escaped class PortableFileRunPlan
+{
+	fixed PortableFileInput[65] inputs;
+	uint count;
+	uint explicitEnd;
+
+	PortableFileRunPlan(within this.allocator) { }
+
+	~PortableFileRunPlan()
+	{
+		within (this.allocator)
+			for (uint index = 0; index < this.count; index++)
+			{
+				this.inputs[index].provider.release();
+				delete this.inputs[index].physicalPath;
+				delete this.inputs[index].scope;
+				this.inputs[index].dependencies.release();
+			}
+	}
+}
+
+void reportPortableFileProblem(PortableFileProblemSink report, PortableFileProblem problem,
+	const char[] path, const char[] detail = default)
+{
+	if (report != default)
+		report(problem, path, detail);
+}
+
+OperationStatus readPortableRoot(PortableFileRunPlan* plan, const char[] path, PortableFileProblemSink report,
+	within allocator)
+{
+	PortableFileInput* root = &plan.inputs[0];
+	root.provider.path = new $"{path}";
+	// The root's scope is the empty scope of an explicit reference, so a provider it imports is never scoped by a null.
+	root.scope = new $"";
+	if (root.provider.path == null || root.scope == null)
+		return RESOURCE_LIMIT;
+	plan.count = 1;
+	BuildBinaryReadResult bytes = readBuildBinaryFile(root.provider.path);
+	finally delete bytes.bytes;
+	if (bytes.status != OK)
+	{
+		reportPortableFileProblem(report, UNREADABLE_PROGRAM, path);
+		return bytes.status;
+	}
+	root.provider.image = Wstn::adoptWirImage(bytes.bytes);
+	if (root.provider.image == null)
+	{
+		reportPortableFileProblem(report, UNREADABLE_PROGRAM, path);
+		return INCOMPATIBLE;
+	}
+	bytes.bytes = default;
+	return OK;
+}
+
+OperationStatus addPortableFileProvider(PortableFileRunPlan* plan, const char[] path, const char[] physical,
+	const char[] scope, const char[] expectedName, bool explicitReference, bool verify, PortableFileProblemSink report,
+	out uint index, within allocator)
+{
+	index = 1;
+	for (; !explicitReference && index < plan.count; index++)
+	{
+		const PortableFileInput* existing = &plan.inputs[index];
+		if (existing.provider.name.compareTo(expectedName) == 0 && existing.scope.compareTo(scope) == 0
+			&& existing.physicalPath.compareTo(physical, configured(OS_WINDOWS)) == 0)
+			return OK;
+	}
+	if (plan.count == plan.inputs.length)
+		return RESOURCE_LIMIT;
+	index = plan.count++;
+	PortableFileInput* kept = &plan.inputs[index];
+	kept.provider.path = new $"{path}";
+	kept.physicalPath = new $"{physical}";
+	kept.scope = new $"{scope}";
+	if (kept.provider.path == null || kept.physicalPath == null || kept.scope == null)
+		return RESOURCE_LIMIT;
+	OperationStatus status = openProjectProvider(&kept.provider, verify);
+	if (status != OK)
+	{
+		reportPortableFileProblem(report, UNREADABLE_REFERENCE, path);
+		return status;
+	}
+	if (expectedName.length != 0 && kept.provider.name.compareTo(expectedName) != 0)
+	{
+		reportPortableFileProblem(report, WRONG_PROVIDER_NAME, path, expectedName);
+		return INCOMPATIBLE;
+	}
+	for (uint previous = 1; explicitReference && previous < index; previous++)
+		if (plan.inputs[previous].provider.name.compareTo(kept.provider.name) == 0)
+		{
+			reportPortableFileProblem(report, DUPLICATE_EXPLICIT_REFERENCE, path, kept.provider.name);
+			return INCOMPATIBLE;
+		}
+	return OK;
+}
+
+bool portableImportIsShared(CampMetadataAccess* metadata, const char[] name)
+{
+	for (uint row = 1; row <= metadata.reader.getDependencyCount(); row++)
+	{
+		CampMetadataDependencyView dependency;
+		const byte[] identity;
+		if (metadata.reader.dependencyAt(row, out dependency)
+			&& (dependency.getFlags() & CAMP_METADATA_SHARED_MODULE_DEPENDENCY) != 0
+			&& dependency.getIdentity(out identity))
+		{
+			const char[] identityName = { .elements = (const char*)identity.elements, .length = identity.length };
+			if (identityName.compareTo(name) == 0)
+				return true;
+		}
+	}
+	return false;
+}
+
+OperationStatus selectPortableFileProvider(PortableFileRunPlan* plan, uint importer, uint index,
+	PortableFileProblemSink report, within allocator)
+{
+	if (plan.inputs[index].provider.apiOnly)
+	{
+		reportPortableFileProblem(report, DECLARATIONS_ONLY, plan.inputs[importer].provider.path, plan.inputs[index].provider.name);
+		return INCOMPATIBLE;
+	}
+	return plan.inputs[importer].dependencies.append(index) ? OK : RESOURCE_LIMIT;
+}
+
+OperationStatus selectSavedPortableProvider(PortableFileRunPlan* plan, uint importer, const char[] name,
+	const char[] working, const char[] path, bool shared, bool verify, PortableFileProblemSink report, within allocator)
+{
+	string physical = lexicalBuildFilePath(working, path) finally delete;
+	if (physical == null)
+		return RESOURCE_LIMIT;
+	const char[] scope = shared ? (const char[])physical : plan.inputs[importer].scope;
+	uint index;
+	OperationStatus status = addPortableFileProvider(plan, physical, physical, scope, name, false, verify, report, out index);
+	return status == OK ? selectPortableFileProvider(plan, importer, index, report) : status;
+}
+
+OperationStatus resolvePortableFileImport(PortableFileRunPlan* plan, uint importer, const char[] name,
+	const char[] working, PortableFileRunOptions options, bool shared, PortableFileProblemSink report, within allocator)
+{
+	PortableFileInput* input = &plan.inputs[importer];
+	for (uint selected = 0; selected < input.dependencies.count; selected++)
+		if (plan.inputs[*input.dependencies.at(selected)].provider.name.compareTo(name) == 0)
+			return OK;
+	for (uint index = 1; index < plan.explicitEnd; index++)
+		if (plan.inputs[index].provider.name.compareTo(name) == 0)
+			return !shared && (importer == 0 || input.scope == null || input.scope[0] == 0)
+				? selectPortableFileProvider(plan, importer, index, report)
+				: selectSavedPortableProvider(plan, importer, name, working, plan.inputs[index].physicalPath,
+					shared, options.verify, report);
+
+	for (nuint character = 0; character < name.length; character++)
+		if (isBuildFilePathSeparator(name[character]) || name[character] == ':' || name[character] == 0)
+		{
+			reportPortableFileProblem(report, INVALID_PROVIDER_FILENAME, input.provider.path, name);
+			return INVALID_ARGUMENT;
+		}
+	string directory = buildFileParentPath(input.provider.path) finally delete;
+	string filename = new $"{name}.wir" finally delete;
+	if (directory == null || filename == null)
+		return RESOURCE_LIMIT;
+	for (nuint search = 0; search <= options.runtimePaths.length; search++)
+	{
+		const char[] folder = search == 0 ? directory : options.runtimePaths[search - 1];
+		string path = joinBuildFilePath(folder, filename) finally delete;
+		if (path == null)
+			return RESOURCE_LIMIT;
+		if (FileSystem.exists(path))
+			return selectSavedPortableProvider(plan, importer, name, working, path, shared, options.verify, report);
+	}
+	if (name.compareTo("std") == 0)
+	{
+		BuildStandardLibraryLocation standard = resolveBuildStandardLibrary();
+		finally
+		{
+			delete standard.image;
+			delete standard.failedSettingsPath;
+		}
+		if (standard.status != OK)
+		{
+			reportPortableFileProblem(report, STANDARD_LIBRARY_SETTINGS, standard.failedSettingsPath, standard.problem);
+			return standard.status;
+		}
+		if (standard.image != null && FileSystem.exists(standard.image))
+			return selectSavedPortableProvider(plan, importer, name, working, standard.image, shared, options.verify, report);
+	}
+	reportPortableFileProblem(report, MISSING_PROVIDER, input.provider.path, name);
+	return NOT_FOUND;
+}
+
+OperationStatus resolvePortableFileInputs(PortableFileRunPlan* plan, const char[] working, PortableFileRunOptions options,
+	PortableFileProblemSink report, within allocator)
+{
+	for (nuint reference = 0; reference < options.references.length; reference++)
+	{
+		const char[] path = options.references[reference];
+		string physical = lexicalBuildFilePath(working, path) finally delete;
+		if (physical == null)
+			return RESOURCE_LIMIT;
+		uint ignored;
+		OperationStatus status = addPortableFileProvider(plan, path, physical, default, default,
+			true, options.verify, report, out ignored);
+		if (status != OK)
+			return status;
+	}
+	plan.explicitEnd = plan.count;
+	for (uint importer = 0; importer < plan.count; importer++)
+	{
+		Wstn::WirModuleImage* image = plan.inputs[importer].provider.image;
+		CampMetadataAccess metadata;
+		bool hasMetadata = openCampMetadataAccess(image, false, out metadata) == OK;
+		finally metadata.release();
+		OperationStatus status = OK;
+		Wstn::WirImportVisitStatus result = image.visitImportProviders((const char[] name) =>
+		{
+			bool shared = hasMetadata && portableImportIsShared(&metadata, name);
+			// The callback runs under no allocator of its own, so its allocations name the caller's.
+			within (allocator)
+				status = resolvePortableFileImport(plan, importer, name, working, options, shared, report);
+			return status == OK;
+		});
+		if (result == Wstn::WirImportVisitStatus.ALLOCATION_FAILED)
+			return RESOURCE_LIMIT;
+		if (status != OK)
+			return status;
+	}
+	return OK;
+}
+
+/// Interprets a saved WIR program and resolves each file's imports from its own directory.
+/// @remarks Explicit references take priority, followed by each importer's directory, the supplied runtime paths, and
+/// the installed Std. Reported file problems and program output are delivered synchronously. The argument array includes
+/// the program's own name for an entry that accepts arguments.
+export InterpretedRunResult runPortableFile(CompilerService* service, const char[] path, PortableFileRunOptions options,
+	const string[] arguments, ProgramOutputSink output, PortableFileProblemSink report, within allocator)
+{
+	if (service == null || path.length == 0)
+		return { INVALID_ARGUMENT };
+	fixed char[4096] directory = default;
+	nuint length = Env.getCurrentDirectory(buffer: directory[..]);
+	if (length == 0 || length > directory.length)
+		return { FAILED };
+	PortableFileRunPlan* plan = new PortableFileRunPlan() finally delete;
+	if (plan == null)
+		return { RESOURCE_LIMIT };
+	OperationStatus status = readPortableRoot(plan, path, report);
+	if (status == OK)
+		status = resolvePortableFileInputs(plan, directory[..length], options, report);
+	CampProgramEntry entry = default;
+	if (status == OK)
+		status = readCampProgramEntry(plan.inputs[0].provider.image, out entry);
+	if (status != OK)
+		return { status };
+	ResolvedTargetCreateResult host = service.core.targetCatalog().resolveHostTarget();
+	if (!host.succeeded())
+		return { host.status };
+	finally releaseResolvedTarget(host.target);
+	Table<ProjectRuntimeInput> inputs = default;
+	finally releaseProjectRuntimeInputs(&inputs);
+	for (uint index = 0; index < plan.count; index++)
+	{
+		PortableFileInput* source = &plan.inputs[index];
+		ProjectRuntimeInput input = { .image = source.provider.image,
+			.source = index == 0 ? null : (escaped ProjectProvider*)&source.provider };
+		if (!inputs.append(input))
+			return { RESOURCE_LIMIT };
+		ProjectRuntimeInput* kept = inputs.at(index);
+		status = selectProjectRuntimeFacts(kept.image, host.target, out kept.facts);
+		if (status != OK)
+			return { status };
+		uint count = source.dependencies.count;
+		if (count == 0)
+			continue;
+		kept.providers = new uint[count];
+		if (kept.providers.elements == null)
+			return { RESOURCE_LIMIT };
+		for (uint dependency = 0; dependency < count; dependency++)
+			kept.providers[dependency] = *source.dependencies.at(dependency);
+	}
+	return runRuntimeInputs(&inputs, host.target, path, entry, options.verify, arguments, options.logInputLimit, output);
+}
