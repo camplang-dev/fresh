@@ -1,0 +1,180 @@
+requires (HAS_ATOMIC && STD_FILE);
+
+namespace Camp;
+
+/// The files of a project, read once: paths inside the archive and their bytes.
+public escaped class PackageSourceFiles
+{
+	Allocator* ownerAllocator;
+	fixed string[PACKAGE_ARCHIVE_MAX_ENTRIES - 2] archivePaths;
+	fixed string[PACKAGE_ARCHIVE_MAX_ENTRIES - 2] diskPaths;
+	fixed uint[PACKAGE_ARCHIVE_MAX_ENTRIES - 1] starts;
+	uint count;
+	nuint totalBytes;
+	escaped byte[] store;
+
+	/// Owns the collected names and file bytes with the caller's allocator.
+	public PackageSourceFiles(within this.allocator)
+	{
+		this.ownerAllocator = this.allocator;
+	}
+
+	public ~PackageSourceFiles()
+	{
+		within (this.ownerAllocator)
+		{
+			for (uint index = 0; index < this.count; index++)
+			{
+				delete this.archivePaths[index];
+				delete this.diskPaths[index];
+			}
+			delete this.store;
+		}
+	}
+
+	/// Notes a file to pack; false when there are too many files or bytes.
+	internal bool add(const char[] archivePath, const char[] diskPath)
+	{
+		if (this.count == this.archivePaths.length)
+			return false;
+		IoError sizeError = default;
+		string disk = within (this.ownerAllocator) copyPackageText(diskPath);
+		finally within (this.ownerAllocator) delete disk;
+		if (disk == null)
+			return false;
+		ulong size = FileSystem.getSize(disk, catch sizeError);
+		if (sizeError != default || size > (512 * 1024 * 1024) || this.totalBytes + (nuint)size > (512 * 1024 * 1024))
+			return false;
+		within (this.ownerAllocator)
+		{
+			this.archivePaths[this.count] = copyPackageText(archivePath);
+			this.diskPaths[this.count] = copyPackageText(diskPath);
+		}
+		if (this.archivePaths[this.count] == null || this.diskPaths[this.count] == null)
+		{
+			within (this.ownerAllocator)
+			{
+				delete this.archivePaths[this.count];
+				delete this.diskPaths[this.count];
+			}
+			return false;
+		}
+		this.starts[this.count] = (uint)this.totalBytes;
+		this.totalBytes += (nuint)size;
+		this.count++;
+		this.starts[this.count] = (uint)this.totalBytes;
+		return true;
+	}
+
+	/// Reads every noted file into one store; false when one cannot be read whole.
+	public bool load()
+	{
+		if (this.totalBytes == 0)
+			return true;
+		within (this.ownerAllocator)
+		{
+			this.store = new byte[this.totalBytes];
+		}
+		if (this.store.elements == null)
+			return false;
+		for (uint index = 0; index < this.count; index++)
+		{
+			BuildBinaryReadResult read = within (this.ownerAllocator) readBuildBinaryFile(this.diskPaths[index]);
+			byte[] bytes = read.bytes;
+			finally within (this.ownerAllocator) delete bytes;
+			nuint expected = (nuint)(this.starts[index + 1] - this.starts[index]);
+			if (expected == 0)
+				continue;
+			if (read.status != OK || bytes.length != expected)
+				return false;
+			for (nuint offset = 0; offset < expected; offset++)
+				this.store[this.starts[index] + offset] = bytes[offset];
+		}
+		return true;
+	}
+
+	/// Collects the source tree, excluding the package output itself.
+	public bool collect(string root, const char[] output, within allocator)
+		=> collectPackageSourceTree(this, root, "", output, 0);
+
+	/// Reports whether the collected archive includes files under src/.
+	public bool hasSourceFiles(const this)
+	{
+		for (uint index = 0; index < this.count; index++)
+		{
+			const char[] path = this.archivePaths[index];
+			if (path.length > 4 && packageTextEquals(path[..4], "src/"))
+				return true;
+		}
+		return false;
+	}
+
+	/// Builds a package archive containing the authoring manifest, compiled module and collected files.
+	public escaped byte[] archive(const this, const char[] name, const byte[] authoring, const byte[] image,
+		out OperationStatus status, within allocator)
+	{
+		status = RESOURCE_LIMIT;
+		string modulePath = new $"bin/wir/{name}.wir" finally delete;
+		PackageArchiveSource[] sources = new PackageArchiveSource[this.count + 2] finally delete;
+		if (modulePath == null || sources.elements == null)
+			return default;
+		// These rows borrow their contents through the synchronous archive build below.
+		sources[0] = (escaped PackageArchiveSource){ "package.ini", authoring };
+		sources[1] = (escaped PackageArchiveSource){ modulePath, image };
+		for (uint index = 0; index < this.count; index++)
+			sources[index + 2] = { this.archivePaths[index], this.store[this.starts[index]..this.starts[index + 1]] };
+		byte[] archiveBytes = buildPackageArchive(sources);
+		status = archiveBytes.elements == null ? FAILED : OK;
+		return archiveBytes;
+	}
+}
+
+/// Excludes generated output and the authoring manifest, which is added with its final identity.
+bool packageSkipsRootEntry(const char[] name) =>
+	name.compareTo("bin", true) == 0 || name.compareTo("cache", true) == 0
+		|| name.compareTo("pub", true) == 0 || name.compareTo("packages", true) == 0
+		|| name.compareTo("packages.ini", true) == 0 || name.compareTo("package.ini", true) == 0;
+
+/// Notes the source tree and supporting files that will travel with the built image.
+bool collectPackageSourceTree(
+	PackageSourceFiles* files,
+	string directory,
+	const char[] archivePrefix,
+	const char[] output,
+	uint depth,
+	within allocator)
+{
+	if (depth > 16)
+		return false;
+	try
+	{
+		foreach (string entry in FileSystem.iterateDirectory(directory))
+		{
+			const char[] name = entry;
+			if (packageTextEquals(name, ".") || packageTextEquals(name, "..")
+				|| (depth == 0 && packageSkipsRootEntry(name)))
+				continue;
+			string disk = joinBuildFilePath(directory, name) finally delete;
+			string archive = archivePrefix.length == 0 ? copyPackageText(name)
+				: new $"{archivePrefix}/{name}";
+			finally delete archive;
+			if (disk == null || archive == null)
+				return false;
+			if (packageTextEquals(disk, output))
+				continue;
+			if (FileSystem.isDirectory(disk))
+			{
+				if (!FileSystem.isDirectory(disk, noFollow: true)
+					|| !collectPackageSourceTree(files, disk, archive, output, depth + 1))
+					return false;
+			}
+			else if (!files.add(archive, disk))
+				return false;
+		}
+	}
+	catch (IoError listError)
+	{
+		return false;
+	}
+	return true;
+}

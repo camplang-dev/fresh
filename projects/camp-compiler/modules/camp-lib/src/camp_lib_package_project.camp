@@ -1,0 +1,158 @@
+namespace Camp;
+
+/// Selects the directory and producer recorded when the project is packed.
+export struct PackageProjectOptions
+{
+	const char[] outputDirectory;
+	const char[] producer;
+	bool dryRun;
+}
+
+OperationStatus reportPackageProjectProblem(CharWriter error, const char[] problem)
+{
+	error.write("campc: error: package: ");
+	error.writeLine(problem);
+	return FAILED;
+}
+
+/// Builds and packs one project's sources, manifest and WIR module.
+/// @remarks Uses package.ini beside the build file. A successful first pack records its minted identity there. A dry run
+/// describes the package file and any first identity update. The caller owns diagnostics returned for project or build failures.
+export OperationStatus packProject(CompilerService* service, const char[] path, PackageProjectOptions options,
+	CharWriter output, CharWriter error, out escaped CompilerDiagnosticSet* diagnostics, within allocator)
+{
+	diagnostics = null;
+	if (service == null || path.length == 0 || output == default || error == default)
+		return INVALID_ARGUMENT;
+	string projectFile = new $"{path}" finally delete;
+	string directory = buildFileParentPath(path) finally delete;
+	if (projectFile == null || directory == null)
+		return RESOURCE_LIMIT;
+	uint buildLength;
+	IoError reason;
+	string buildText = readBuildFileText(projectFile, out buildLength, out reason) finally delete;
+	if (buildText == null || reason != OK)
+		return reportPackageProjectProblem(error, "the project's build file cannot be read");
+	string authoringPath = joinBuildFilePath(directory, "package.ini") finally delete;
+	if (authoringPath == null)
+		return RESOURCE_LIMIT;
+	uint authoringLength;
+	string authoringText = readBuildFileText(authoringPath, out authoringLength, out reason) finally delete;
+	if (authoringText == null || reason != OK)
+		return reportPackageProjectProblem(error, "there is no package.ini beside the build file: write one with a name and a version (`[package]` then `name=` and `version=`)");
+	const char[] build = { .elements = buildText, .length = buildLength };
+	const char[] authoring = { .elements = authoringText, .length = authoringLength };
+	PackageAuthoring package;
+	PackageAssembleStatus checked = checkPackageProject(authoring, build, out package);
+	if (checked != PackageAssembleStatus.OK)
+		return reportPackageProjectProblem(error, describePackageAssembleStatus(checked));
+	string sourceDirectory = joinBuildFilePath(directory, "src") finally delete;
+	if (sourceDirectory == null || !FileSystem.isDirectory(sourceDirectory, noFollow: true))
+		return reportPackageProjectProblem(error, "the project has no src/ directory. Put its source files under src/ and package again.");
+	string outputDirectory = options.outputDirectory.length == 0 ? joinBuildFilePath(directory, "bin")
+		: new $"{options.outputDirectory}";
+	finally delete outputDirectory;
+	string filename = new $"{package.name}_{package.version}.zip" finally delete;
+	if (outputDirectory == null || filename == null)
+		return RESOURCE_LIMIT;
+	string packagePath = joinBuildFilePath(outputDirectory, filename) finally delete;
+	if (packagePath == null)
+		return RESOURCE_LIMIT;
+	if (options.dryRun)
+	{
+		if (package.identity.length == 0)
+			output.writeLine("package: would mint an identity and add it to package.ini");
+		output.write("package: would build ");
+		output.write(path);
+		output.write(" and write ");
+		output.writeLine(packagePath);
+		return OK;
+	}
+	return buildAndPackProject(service, path, directory, packagePath, authoringPath, build, authoring, package,
+		options.producer, output, error, out diagnostics);
+}
+
+OperationStatus buildAndPackProject(CompilerService* service, const char[] path, const char[] directory,
+	const char[] packagePath, const char[] authoringPath, const char[] build, const char[] authoring,
+	PackageAuthoring package, const char[] producer, CharWriter output, CharWriter error,
+	out escaped CompilerDiagnosticSet* diagnostics, within allocator)
+{
+	diagnostics = null;
+	const char[] identity = package.identity;
+	fixed char[32] minted = default;
+	bool identityMinted = identity.length == 0;
+	if (identityMinted)
+	{
+		mintPackageIdentity(directory, minted[..]);
+		identity = minted[..];
+	}
+	fixed CampMetadataUseInput[64] uses = default;
+	uint useCount = countPackageBuildUses(build);
+	if (useCount > uses.length)
+		return reportPackageProjectProblem(error, "a package may `--use` at most 64 packages");
+	for (uint index = 0; index < useCount; index++)
+	{
+		const char[] reference;
+		if (findPackageBuildUse(build, index, out reference))
+			uses[index] = { reference };
+	}
+	fixed char[4096] working = default;
+	nuint workingLength = Env.getCurrentDirectory(buffer: working[..]);
+	if (workingLength == 0 || workingLength > working.length)
+		return FAILED;
+	string physical = lexicalBuildFilePath(working[..workingLength], directory) finally delete;
+	string destination = lexicalBuildFilePath(working[..workingLength], packagePath) finally delete;
+	PackageSourceFiles* files = new PackageSourceFiles() finally delete;
+	if (physical == null || destination == null || files == null || !files.collect(physical, destination) || !files.load())
+		return reportPackageProjectProblem(error, "the project files could not all be read or fit in the package");
+	if (!files.hasSourceFiles())
+		return reportPackageProjectProblem(error, "src/ holds no files. Put the project's source files under src/ and package again.");
+	OperationStatus status;
+	Project* project = openProject(service, path, null, out status, out diagnostics) finally delete;
+	if (project == null)
+		return status;
+	if (buildDeclaredModuleName(project.graph, project.rootModule).compareTo(package.name) != 0)
+		return reportPackageProjectProblem(error, "the project's --name is not the package's name: they must be the same");
+	PackageModuleOptions manifest = { package.name, package.version, identity, package.description, package.license,
+		package.sourceUrl, producer, uses[..useCount] };
+	MetadataArtifact* artifact = project.compilePackageModule(manifest, out status, out diagnostics) finally delete;
+	if (artifact == null)
+		return status;
+	nuint imageLength;
+	const byte* image = artifact.getImage().getBytes(out imageLength);
+	CampMetadataReader reader = artifact.reader();
+	fixed char[64] imageHash = default;
+	if (!copyPackageImageHashText(&reader, imageHash[..]))
+		return reportPackageProjectProblem(error, "the built image records no content hash");
+	string addedIdentity = identityMinted ? new $"{authoring}\nidentity={identity}\n" : null;
+	finally delete addedIdentity;
+	if (identityMinted && addedIdentity == null)
+		return RESOURCE_LIMIT;
+	const char[] authoringInArchive = identityMinted ? addedIdentity : authoring;
+	const byte[] authoringBytes = { .elements = (const byte*)authoringInArchive.elements, .length = authoringInArchive.length };
+	byte[] archive = files.archive(package.name, authoringBytes, { .elements = image, .length = imageLength }, out status)
+		finally delete;
+	if (status == RESOURCE_LIMIT)
+		return status;
+	if (archive.elements == null)
+		return reportPackageProjectProblem(error, "the project files could not be packed into a ZIP");
+	fixed char[64] fileHash = default;
+	hashPackageFile(archive, fileHash[..]);
+	if (!writePackageFile(packagePath, archive))
+		return reportPackageProjectProblem(error, "the package file could not be written");
+	if (identityMinted)
+	{
+		if (!writePackageFile(authoringPath, authoringBytes))
+			return reportPackageProjectProblem(error, "package.ini could not be updated with the new identity");
+		output.write("package: wrote a new identity to ");
+		output.writeLine(authoringPath);
+	}
+	output.write("package: wrote ");
+	output.write(packagePath);
+	output.write(" (file ");
+	output.write(fileHash[..]);
+	output.write(", image ");
+	output.write(imageHash[..]);
+	output.writeLine(")");
+	return OK;
+}
