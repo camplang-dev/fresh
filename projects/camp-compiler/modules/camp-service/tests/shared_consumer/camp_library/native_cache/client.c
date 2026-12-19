@@ -72,20 +72,25 @@ static int check_source(char *source, const char *path, long expected, int inval
         CampCompilerDiagnostic diagnostic;
         const CampCompilerDiagnosticSet *errors = CampBuildResult_diagnostics(result);
         if (status == CampOperationStatus_OK || CampBuildResult_succeeded(result) || errors == NULL
-            || !CampCompilerDiagnosticSet_read((CampCompilerDiagnosticSet *)errors, 0, &diagnostic)
+            || !CampCompilerDiagnosticSet_read(errors, 0, &diagnostic)
             || diagnostic.code != CampCompilerDiagnosticCode_ENTRY_INVALID)
             return 5;
     }
     else
     {
+        const WstnWirModuleImage *image = CampBuildResult_getRootImage(result);
         if (status != CampOperationStatus_OK || !CampBuildResult_succeeded(result)
-            || CampBuildResult_getRootImage(result) == NULL)
+            || image == NULL)
         {
             uintptr_t needed = 0;
             const char *detail = CampBuildResult_toolchainDetail(result, &needed);
             fprintf(stderr, "build status %d: %.*s\n", (int)status, (int)needed, detail);
             return 6;
         }
+        uintptr_t image_length = 0;
+        const uint8_t *image_bytes = WstnWirModuleImage_getBytes(image, &image_length);
+        if (image_bytes == NULL || image_length == 0)
+            return 9;
         int code = -1;
         void *args[] = { "spaces & shell-like text", "", "a\"b" };
         if (CampBuildResult_run(result, args, 3, &code, &result_memory.methods) != CampOperationStatus_OK
