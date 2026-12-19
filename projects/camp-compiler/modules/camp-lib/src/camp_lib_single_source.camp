@@ -1,0 +1,170 @@
+namespace Camp;
+
+/// Reports the identity and binding counts of a standalone source analysis.
+export struct SourceAnalysisSummary
+{
+	uint document;
+	uint source;
+	uint version;
+	ulong fingerprint;
+	ulong expansionFingerprint;
+	uint bodyCount;
+	uint diagnosticCount;
+	uint expressionCount;
+	uint demandCount;
+}
+
+/// Owns the normalized source, declarations and reports of one standalone analysis.
+export escaped class SourceAnalysis
+{
+	escaped SyntaxTree* tree;
+	SingleSourceDeclarations declarations;
+	escaped CompilerDiagnosticSet* notices;
+	SourceAnalysisSummary result;
+	bool errors;
+
+	internal SourceAnalysis(escaped SyntaxTree* tree, escaped SingleSourceDeclarations declarations,
+		escaped CompilerDiagnosticSet* notices, SourceAnalysisSummary result, bool errors, within this.allocator)
+	{
+		this.tree = tree;
+		this.declarations = declarations;
+		this.notices = notices;
+		this.result = result;
+		this.errors = errors;
+	}
+
+	/// Releases the analysis and its retained source.
+	export ~SourceAnalysis()
+	{
+		within (this.allocator)
+		{
+			this.declarations.release();
+			delete this.notices;
+			releaseSyntaxTree(this.tree);
+		}
+	}
+
+	/// Returns the identity and counts of this analysis.
+	export SourceAnalysisSummary summary(const this) => this.result;
+
+	/// Borrows the ordered diagnostics until the result is released.
+	export scoped(this) const CompilerDiagnosticSet* diagnostics(const this) => this.notices;
+
+	/// Reports whether a body diagnostic prevents emitting metadata.
+	export bool hasErrors(const this) => this.errors;
+
+	/// Copies the normalized UTF-8 text used to compute diagnostic ranges.
+	export OperationStatus copySource(const this, char[] destination, out uint required)
+		=> this.tree.copySource({ 0, this.tree.getSourceLength() }, destination, out required);
+
+	/// Emits the interface without repeating semantic analysis.
+	/// @remarks An empty identity uses the analyzed path. The caller owns the resulting artifact.
+	export escaped MetadataArtifact* metadata(const this, const char[] identity, out OperationStatus status, within allocator)
+	{
+		status = FAILED;
+		if (this.errors)
+			return null;
+		const char[] name = identity.length == 0 ? this.notices.store.getDocumentPath((DocumentId)1) : identity;
+		AbiExpansion* expansion = this.declarations.expansion;
+		CampMetadataEmitResult emitted = emitCampSourceMetadataWir(name, "0.0.0", this.result.fingerprint,
+			expansion.getSemanticSymbols(), this.declarations.types, this.declarations.signatures, expansion,
+			this.declarations.constants,
+			options: { .iteratorStateName = (CampMetadataIteratorStateName)writeCampWirExtensionIteratorStateName });
+		status = emitted.getOperationStatus();
+		return emitted.succeeded() ? wrapCampMetadataArtifact(emitted.getArtifact(), out status) : null;
+	}
+}
+
+internal escaped SourceAnalysis* analyzeSingleSource(SourceId sourceId, VersionStamp version, const char[] path, const byte[] raw,
+	out OperationStatus status, out escaped CompilerDiagnosticSet* diagnostics, within allocator)
+{
+	diagnostics = createCompilerDiagnosticSet();
+	status = RESOURCE_LIMIT;
+	if (diagnostics == null || !diagnostics.retainOnePath(path))
+		return null;
+
+	byte[] normalized;
+	uint length;
+	TextSpan invalidEncoding;
+	status = normalizeSourceBytes(raw, out normalized, out length, out invalidEncoding);
+	finally delete normalized;
+	if (status != OK)
+		return null;
+	const char[] source = { .elements = (const char*)normalized.elements, .length = length };
+	SyntaxTreeCreateResult parsed = parse(source);
+	status = parsed.status;
+	if (!parsed.succeeded())
+		return null;
+	SyntaxTree* tree = parsed.tree;
+	finally releaseSyntaxTree(tree);
+	fixed SymbolIndexInput[1] inputs = { { (DocumentId)1, "<snapshot>", tree } };
+	SingleSourceDeclarations declarations = default;
+	finally declarations.release();
+	SingleSourceBindingFailure failure;
+	status = bindSingleSourceDeclarations(inputs[..], &declarations, out failure);
+	if (status != OK)
+	{
+		if (failure.type.code != SemanticDiagnosticCode.NONE)
+			appendTypeFailureDiagnostic(&diagnostics.store, failure.type, inputs[..]);
+		else if (failure.signature.code != SemanticSignatureDiagnosticCode.NONE)
+			appendSignatureFailureDiagnostic(&diagnostics.store, failure.signature, declarations.symbols,
+				inputs[..], declarations.signatures);
+		return null;
+	}
+
+	CompilerBodyDiagnosticContext reporting = { &diagnostics.store, declarations.expansion,
+		declarations.types, declarations.signatures, inputs[..], (uint)inputs.length };
+	SymbolIndex* symbols = declarations.expansion.getSemanticSymbols();
+	bool hasErrors = false;
+	SourceAnalysisCounts counts = default;
+	for (uint index = 0; index < declarations.authoredSignatureCount; index++)
+	{
+		SemanticSignatureDescriptor signature = declarations.signatures.getSignatureAt(index);
+		uint skipped = (uint)SemanticCallableFlags.EXTERN | (uint)SemanticCallableFlags.ABSTRACT;
+		if (((uint)signature.getFlags() & skipped) != 0)
+			continue;
+		SemanticBodyAnalysis* body = SemanticBodyAnalysis.begin();
+		if (body == null)
+		{
+			status = RESOURCE_LIMIT;
+			return null;
+		}
+		finally releaseSemanticBodyAnalysis(body);
+		SemanticBodyBindResult bound = bindSemanticBody(body, declarations.types, declarations.signatures,
+			inputs[..], symbols, signature.getId(), declarations.constants);
+		if (bound.status == RESOURCE_LIMIT)
+		{
+			status = RESOURCE_LIMIT;
+			return null;
+		}
+		if (body.getBodyCount() != 0)
+			counts.bodies++;
+		counts.expressions += body.getExpressionCount();
+		counts.demands += body.getDemandCount();
+		counts.diagnostics += body.getDiagnosticCount();
+		for (uint diagnostic = 0; diagnostic < body.getDiagnosticCount(); diagnostic++)
+			if (reportCompilerBodyDiagnostic(&reporting, body.getDiagnostic(diagnostic)) != BodyDiagnosticOutcome.NONE)
+				hasErrors = true;
+	}
+	if (diagnostics.store.failedToAppend())
+	{
+		status = RESOURCE_LIMIT;
+		return null;
+	}
+	ulong expansion = declarations.expansion.getStructuralFingerprint();
+	ulong fingerprint = fingerprintSourceAnalysis((DocumentId)1, sourceId, version, expansion, counts);
+	SourceAnalysisSummary summary = { 1, (uint)sourceId, (uint)version, fingerprint, expansion,
+		counts.bodies, counts.diagnostics, counts.expressions, counts.demands };
+	SourceAnalysis* analysis = new SourceAnalysis(tree, (escaped SingleSourceDeclarations)declarations,
+		diagnostics, summary, hasErrors);
+	if (analysis == null)
+	{
+		status = RESOURCE_LIMIT;
+		return null;
+	}
+	diagnostics = null;
+	declarations = default;
+	tree = null;
+	status = OK;
+	return analysis;
+}
