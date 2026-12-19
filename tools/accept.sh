@@ -10,10 +10,15 @@ set -euo pipefail
 repo_root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 goldens="$repo_root/projects/camp-compiler/modules/camp-testsuite/goldens"
 scenarios="$repo_root/projects/camp-compiler/modules/camp-scenarios"
+lsp="$repo_root/projects/camp-compiler/modules/camp-lsp"
 [ $# -ge 1 ] || { sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 for id in "$@"; do
 	case "$id" in
-		cli-*|targets-*|host-*|editor-*)
+		editor-*)
+			rest="${id#editor-}"
+			mapfile_actuals=()
+			while IFS= read -r path; do mapfile_actuals+=("$path"); done < <(find "$scenarios/editor" "$lsp/editor" -mindepth 3 -maxdepth 3 -name "$rest*.actual.*" 2>/dev/null | sort) ;;
+		cli-*|targets-*|host-*)
 			kind="${id%%-*}"; rest="${id#*-}"
 			mapfile_actuals=()
 			while IFS= read -r path; do mapfile_actuals+=("$path"); done < <(find "$scenarios/$kind" -mindepth 3 -maxdepth 3 -name "$rest*.actual.*" 2>/dev/null | sort) ;;

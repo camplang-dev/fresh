@@ -101,6 +101,7 @@ PY
 
 suite="$modules/camp-testsuite"
 scenarios="$modules/camp-scenarios"
+lsp="$modules/camp-lsp"
 
 summary() {
 	echo "--- summary"
@@ -126,7 +127,12 @@ case "$command" in
 		[ $# -eq 1 ] || usage
 		need_tool
 		case "$1" in
+			editor/0[234]*) group="${1#*/}"; campc_test "$lsp" camp-lsp.campbuild --filter "scenariosEditor$group*" ;;
+			editor-0[234]*) campc_test "$lsp" camp-lsp.campbuild --filter "*/$1*" ;;
 			*/*) kind="${1%%/*}"; group="${1#*/}"; campc_test "$scenarios" camp-scenarios.campbuild --filter "scenarios$(kind_name "$kind")$group*" ;;
+			editor|editor-|editor-0)
+				campc_test "$scenarios" camp-scenarios.campbuild --filter "*/$1*"
+				campc_test "$lsp" camp-lsp.campbuild --filter "*/$1*" ;;
 			*) campc_test "$scenarios" camp-scenarios.campbuild --filter "*/$1*" ;;
 		esac
 		summary ;;

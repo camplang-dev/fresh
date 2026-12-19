@@ -2,7 +2,13 @@
 
 The Camp language server as a library: the whole protocol over an abstract byte channel and a clock. The executable is
 the small module `../camp-lsp-main/`, which only moves bytes between the process's standard streams and the server.
-`camp-scenarios` links this library and replays transcripts in process (`LSP FILE`, group `editor/02-protocol`).
+The library's own test graph replays the protocol, feature and package transcripts under `editor/`.
+It uses the shared scenario script runner for setup steps. The request files keep their existing IDs.
+
+`LSP FILE` feeds a request file to a fresh server and records messages as `->` and `<-`.
+JSON lines are framed as messages. `RAW TEXT` sends literal bytes with `\r`, `\n` and `\\` escapes.
+A `BATCH` and `END` pair delivers multiple messages in one read. `CLOCK +N` advances the test clock by N
+milliseconds and processes work due at that time. The transcript uses `${ROOT}` for the scenario directory.
 
 The design, the decisions and the order of work are in `design/LSP_DESIGN.md`. In short: the server is a thin
 protocol adapter over the queries of `camp-service` (`ProjectAnalysis`); it parses, binds, resolves, indexes and

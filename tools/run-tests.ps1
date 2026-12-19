@@ -83,6 +83,7 @@ function Write-Summary {
 if ($Command -notin @('bootstrap', 'golden') -and (-not $tool -or -not (Test-Path -LiteralPath $tool -PathType Leaf))) { Write-Error "run-tests: no bootstrap compiler at $tool (set CAMP_BOOTSTRAP_TOOL)"; exit 2 }
 $suite = "$modules/camp-testsuite"
 $scenarios = "$modules/camp-scenarios"
+$lsp = "$modules/camp-lsp"
 switch ($Command) {
 	'golden' {
 		if ($Argument -match '^\d\d$') { Invoke-CampcTest $suite 'camp-testsuite.campbuild' @('--filter', "testsuite$Argument*") }
@@ -93,8 +94,17 @@ switch ($Command) {
 		if ($Argument -match '^([a-z]+)/(.+)$') {
 			$kind = $Matches[1]; $group = $Matches[2]
 			$title = $kind.Substring(0, 1).ToUpper() + $kind.Substring(1)
-			Invoke-CampcTest $scenarios 'camp-scenarios.campbuild' @('--filter', "scenarios$title$group*")
-		} else { Invoke-CampcTest $scenarios 'camp-scenarios.campbuild' @('--filter', "*/$Argument*") }
+			if ($kind -eq 'editor' -and $group -match '^0[234]') {
+				Invoke-CampcTest $lsp 'camp-lsp.campbuild' @('--filter', "scenarios$title$group*")
+			} else { Invoke-CampcTest $scenarios 'camp-scenarios.campbuild' @('--filter', "scenarios$title$group*") }
+		} elseif ($Argument -match '^editor-0[234]') {
+			Invoke-CampcTest $lsp 'camp-lsp.campbuild' @('--filter', "*/$Argument*")
+		} else {
+			Invoke-CampcTest $scenarios 'camp-scenarios.campbuild' @('--filter', "*/$Argument*")
+			if ($Argument -in @('editor', 'editor-', 'editor-0')) {
+				Invoke-CampcTest $lsp 'camp-lsp.campbuild' @('--filter', "*/$Argument*")
+			}
+		}
 		Write-Summary
 	}
 	'module' {

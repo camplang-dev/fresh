@@ -13,6 +13,6 @@ Every scenario ID is permanent and listed once, in its group file, with the firs
 - [Aliases selected by a target fact](targets/02-aliases/CHECKLIST.md) — 1 scenarios
 - [Native symbols selected by a target fact](targets/03-symbols/CHECKLIST.md) — 1 scenarios
 - [Editor queries](editor/01-queries/CHECKLIST.md) — 5 scenarios
-- [Language-server protocol](editor/02-protocol/CHECKLIST.md) — 8 scenarios
-- [Language-server features](editor/03-features/CHECKLIST.md) — 4 scenarios
-- [Language-server packages](editor/04-packages/CHECKLIST.md) — 2 scenarios
+- [Language-server protocol](../camp-lsp/editor/02-protocol/CHECKLIST.md) — 8 scenarios in camp-lsp
+- [Language-server features](../camp-lsp/editor/03-features/CHECKLIST.md) — 4 scenarios in camp-lsp
+- [Language-server packages](../camp-lsp/editor/04-packages/CHECKLIST.md) — 2 scenarios in camp-lsp

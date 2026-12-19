@@ -160,6 +160,7 @@ done < <(cd "$repo_root" && find projects -type f -name '*.campbuild' \
 	-not -path '*/tests/c_abi_delegates/*' \
 	-not -path '*/tests/shared_consumer/*' \
 	-not -path '*/modules/camp-testsuite/goldens/*' \
+	-not -path '*/modules/camp-lsp/editor/*' \
 	-not -path '*/modules/camp-scenarios/*/*' | sort)
 
 while IFS=$'\t' read -r module build_path; do

@@ -35,7 +35,7 @@ Go down the table and take the first row that fits.
 | Compiler behaviour that does not depend on the target: commands, options, build files, references, reuse and rebuild, configured `-d` facts, messages, exit codes, files written | **Scenario** | `projects/camp-compiler/modules/camp-scenarios/cli/` |
 | Depends on the target, runs on any host: layouts, `nint` widths, target facts, `--target` builds, metadata per target | **Target scenario** | `camp-scenarios/targets/` |
 | Needs a particular host to run: native artifacts, FFI, linking, signals, installers | **Host scenario** *(later)* | `camp-scenarios/host/macos/`, `host/windows/`, `host/linux/` |
-| Editor queries and language-server or debugger traffic | **Editor golden** | `camp-scenarios/editor/` |
+| Editor queries and language-server or debugger traffic | **Editor golden** | `camp-scenarios/editor/` for queries and `camp-lsp/editor/` for LSP transcripts |
 | An internal API that no program, command or query can observe: data structures, the WIR reader and writer, the loader on hand-made modules, the line index, runtime internals, a crash that only one environment shows | **Unit test** | the owning module's `tests/` |
 | Waystone | Waystone's own tests (Waystone never depends on Camp) | `wstn-*` modules |
 | The standard library and the Ext packages | their own `@test` | the library |
