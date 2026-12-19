@@ -1,0 +1,478 @@
+namespace Camp;
+
+inline ulong COMPILER_SEMANTIC_HASH_OFFSET = 1469598103934665603;
+
+/// Explains why a dependency query could not reuse its previous result.
+public enum CompilerDependencyInvalidationReason: uint
+{
+	NONE,
+	CACHE_MISS,
+	BODY_CHANGED,
+	PUBLIC_SIGNATURE_CHANGED,
+}
+
+/// Owns the counts and diagnostics produced by binding one body.
+public escaped class CompilerSemanticCachedBody
+{
+	uint body;
+	ulong inputFingerprint;
+	ulong signatureFingerprint;
+	ulong resultFingerprint;
+	uint bodyCount;
+	uint expressionCount;
+	uint demandCount;
+	SemanticBodyDiagnostic[] diagnostics;
+	CompilerDiagnostic[] reportedDiagnostics;
+	uint diagnosticCount;
+	bool initialized;
+
+	CompilerSemanticCachedBody(
+		uint body,
+		ulong inputFingerprint,
+		ulong signatureFingerprint,
+		SemanticBodyAnalysis* analysis,
+		CompilerDiagnosticStore* reported,
+		within this.allocator)
+	{
+		this.body = body;
+		this.inputFingerprint = inputFingerprint;
+		this.signatureFingerprint = signatureFingerprint;
+		this.bodyCount = analysis.getBodyCount();
+		this.expressionCount = analysis.getExpressionCount();
+		this.demandCount = analysis.getDemandCount();
+		this.diagnosticCount = analysis.getDiagnosticCount();
+		this.diagnostics = new SemanticBodyDiagnostic[
+			this.diagnosticCount == 0 ? 1 : this.diagnosticCount] {};
+		if (this.diagnostics.elements == null)
+			return;
+		for (uint index = 0; index < this.diagnosticCount; index++)
+			this.diagnostics[index] = analysis.getDiagnostic(index);
+		if (reported.count() != 0)
+		{
+			this.reportedDiagnostics = new CompilerDiagnostic[reported.count()] {};
+			uint required = 0;
+			if (this.reportedDiagnostics.elements == null
+				|| reported.copyDiagnostics(this.reportedDiagnostics, out required) != OK)
+				return;
+		}
+		this.resultFingerprint = fingerprintCompilerSemanticCachedBody(this);
+		this.initialized = this.resultFingerprint != 0;
+	}
+
+	~CompilerSemanticCachedBody()
+	{
+		within (this.allocator)
+		{
+			delete this.diagnostics;
+			delete this.reportedDiagnostics;
+		}
+	}
+
+	static escaped CompilerSemanticCachedBody* capture(
+		uint body,
+		ulong inputFingerprint,
+		ulong signatureFingerprint,
+		SemanticBodyAnalysis* analysis,
+		CompilerBodyDiagnosticContext* context,
+		within allocator)
+	{
+		// Resolve names before this analysis's type handles can be replaced by another snapshot.
+		CompilerDiagnosticStore reported = default;
+		reported.initialize(allocator);
+		finally reported.release();
+		if (analysis.getDiagnosticCount() != 0)
+		{
+			CompilerBodyDiagnosticContext reporting = *context;
+			reporting.diagnostics = &reported;
+			for (uint index = 0; index < analysis.getDiagnosticCount(); index++)
+				reportCompilerBodyDiagnostic(&reporting, analysis.getDiagnostic(index));
+			if (reported.failedToAppend())
+				return null;
+		}
+		CompilerSemanticCachedBody* cached = new CompilerSemanticCachedBody(
+			body, inputFingerprint, signatureFingerprint, analysis, &reported);
+		if (cached == null || !cached.initialized)
+		{
+			if (cached != null)
+				delete cached;
+			return null;
+		}
+		return cached;
+	}
+
+	uint getBody() => this.body;
+	ulong getInputFingerprint() => this.inputFingerprint;
+	ulong getSignatureFingerprint() => this.signatureFingerprint;
+	public ulong getResultFingerprint() => this.resultFingerprint;
+	public uint getBodyCount() => this.bodyCount;
+	public uint getExpressionCount() => this.expressionCount;
+	public uint getDemandCount() => this.demandCount;
+	public uint getDiagnosticCount() => this.diagnosticCount;
+	/// Returns one raw semantic diagnostic by zero-based position.
+	public SemanticBodyDiagnostic getDiagnostic(uint index) => index < this.diagnosticCount
+		? this.diagnostics[index] : default;
+	public uint getReportedDiagnosticCount() => (uint)this.reportedDiagnostics.length;
+	/// Returns a diagnostic with its message arguments resolved during binding.
+	public CompilerDiagnostic getReportedDiagnostic(uint index) => this.reportedDiagnostics[index];
+	nuint getResidentBytes() => sizeof(CompilerSemanticCachedBody)
+		+ this.diagnostics.length * sizeof(SemanticBodyDiagnostic)
+		+ this.reportedDiagnostics.length * sizeof(CompilerDiagnostic);
+}
+
+/// Describes one cache lookup and borrows its body result until the next cache write.
+public struct CompilerSemanticCacheProbe
+{
+	escaped CompilerSemanticCachedBody* cached;
+	uint generation;
+	CompilerDependencyInvalidationReason invalidationReason;
+	bool reused;
+}
+
+internal struct CompilerSemanticCacheEntry
+{
+	escaped CompilerSemanticCachedBody* cached;
+}
+
+/// Retains a bounded set of body evaluations for a compiler snapshot sequence.
+public escaped class CompilerSemanticCache
+{
+	CompilerSemanticCacheEntry[] entries;
+	uint nextReplacement;
+	uint generation;
+	nuint currentBytes;
+	nuint peakBytes;
+	uint evictionCount;
+	uint reusedCount;
+	uint recomputedCount;
+	bool initialized;
+
+	CompilerSemanticCache(uint capacity, within this.allocator)
+	{
+		this.entries = new CompilerSemanticCacheEntry[
+			capacity == 0 ? 1 : capacity];
+		this.initialized = this.entries.elements != null;
+	}
+
+	public ~CompilerSemanticCache()
+	{
+		within (this.allocator)
+		{
+			for (uint index = 0; index < this.entries.length; index++)
+				if (this.entries[index].cached != null)
+					delete this.entries[index].cached;
+			delete this.entries;
+		}
+	}
+
+	/// Starts a cache with the given maximum number of retained body results.
+	public static escaped CompilerSemanticCache* begin(uint capacity, within allocator)
+	{
+		CompilerSemanticCache* cache = new CompilerSemanticCache(capacity);
+		if (cache == null || !cache.initialized)
+		{
+			if (cache != null)
+				delete cache;
+			return null;
+		}
+		return cache;
+	}
+
+	/// Reuses a recorded body result or binds and stores it for this snapshot.
+	public CompilerSemanticCacheProbe resolve(SemanticSignatureDescriptor signature, const byte[] bytes,
+		CompilerSemanticCacheContext context, SemanticConstantSet* constants,
+		CompilerBodyDiagnosticContext* reporting, within allocator)
+	{
+		ulong input = combineCompilerSemanticFingerprints(compilerSemanticBodySourceFingerprint(bytes, signature),
+			context.declarations);
+		if (input == 0)
+			return default;
+		uint body = signature.getId().raw();
+		CompilerSemanticCacheProbe probe = this.probe(body, input, context.signature);
+		if (probe.cached != null)
+			return probe;
+
+		SemanticBodyAnalysis* bound = SemanticBodyAnalysis.begin();
+		if (bound == null)
+			return probe;
+		finally releaseSemanticBodyAnalysis(bound);
+		SemanticBodyBindResult result = bindSemanticBody(bound, reporting.types, reporting.signatures,
+			reporting.inputs[..reporting.treeCount], reporting.expansion.getSemanticSymbols(), signature.getId(),
+			constants);
+		if (result.status == RESOURCE_LIMIT)
+			return probe;
+		CompilerSemanticCachedBody* cached = CompilerSemanticCachedBody.capture(body, input,
+			context.signature, bound, reporting);
+		if (cached == null || !this.record(cached))
+		{
+			delete cached;
+			return probe;
+		}
+		probe.cached = cached;
+		return probe;
+	}
+
+	CompilerSemanticCacheProbe probe(
+		uint body,
+		ulong inputFingerprint,
+		ulong signatureFingerprint)
+	{
+		this.generation++;
+		for (uint index = 0; index < this.entries.length; index++)
+		{
+			CompilerSemanticCachedBody* entry = this.entries[index].cached;
+			if (entry == null || entry.getBody() != body)
+				continue;
+			if (entry.getInputFingerprint() == inputFingerprint)
+			{
+				this.reusedCount++;
+				return { this.entries[index].cached, this.generation,
+					CompilerDependencyInvalidationReason.NONE, true };
+			}
+			this.recomputedCount++;
+			CompilerDependencyInvalidationReason invalidationReason = entry.getSignatureFingerprint()
+				!= signatureFingerprint
+				? CompilerDependencyInvalidationReason.PUBLIC_SIGNATURE_CHANGED
+				: CompilerDependencyInvalidationReason.BODY_CHANGED;
+			return { null, this.generation,
+				invalidationReason,
+				false };
+		}
+		this.recomputedCount++;
+		return { null, this.generation,
+			CompilerDependencyInvalidationReason.CACHE_MISS, false };
+	}
+
+	bool record(escaped CompilerSemanticCachedBody* cached)
+	{
+		if (cached == null)
+			return false;
+		uint index = (uint)(this.nextReplacement++ % this.entries.length);
+		if (this.entries[index].cached != null)
+		{
+			this.currentBytes -= this.entries[index].cached.getResidentBytes();
+			within (this.allocator) delete this.entries[index].cached;
+			this.evictionCount++;
+		}
+		this.entries[index].cached = cached;
+		this.currentBytes += cached.getResidentBytes();
+		if (this.currentBytes > this.peakBytes)
+			this.peakBytes = this.currentBytes;
+		return true;
+	}
+
+	nuint getCurrentBytes() => this.currentBytes;
+	nuint getPeakBytes() => this.peakBytes;
+	uint getEvictionCount() => this.evictionCount;
+	uint getReusedCount() => this.reusedCount;
+	uint getRecomputedCount() => this.recomputedCount;
+	uint getResidentPartitionCount()
+	{
+		uint count = 0;
+		for (uint index = 0; index < this.entries.length; index++)
+			if (this.entries[index].cached != null)
+				count++;
+		return count;
+	}
+}
+
+/// Holds the input fingerprints common to the bodies of one snapshot.
+public struct CompilerSemanticCacheContext
+{
+	ulong signature;
+	ulong declarations;
+}
+
+/// Measures the declaration inputs of the snapshot once, before resolving its bodies.
+public CompilerSemanticCacheContext captureCompilerSemanticContext(SemanticSignatureSet* signatures,
+	SemanticConstantSet* constants, const byte[] bytes)
+{
+	ulong signature = compilerSemanticPublicSignatureFingerprint(signatures);
+	return { signature, combineCompilerSemanticFingerprints(signature, compilerSemanticConstantFingerprint(constants, bytes)) };
+}
+
+/// Summarizes bounded semantic-cache activity without exposing storage layout.
+public struct CompilerCacheStatistics
+{
+	nuint residentBytes;
+	nuint peakBytes;
+	uint residentPartitionCount;
+	uint evictionCount;
+	uint reusedCount;
+	uint recomputedCount;
+
+	/// Returns currently resident semantic-result bytes.
+	public nuint getResidentBytes() => this.residentBytes;
+	/// Returns the highest observed resident semantic-result byte count.
+	public nuint getPeakBytes() => this.peakBytes;
+	/// Returns the number of retained semantic partitions.
+	public uint getResidentPartitionCount() => this.residentPartitionCount;
+	/// Returns the number of completed semantic-result evictions.
+	public uint getEvictionCount() => this.evictionCount;
+	/// Returns the cumulative number of exact semantic-result reuses.
+	public uint getReusedCount() => this.reusedCount;
+	/// Returns the cumulative number of semantic recomputations.
+	public uint getRecomputedCount() => this.recomputedCount;
+}
+
+ulong compilerSemanticBodySourceFingerprint(
+	const byte[] bytes,
+	SemanticSignatureDescriptor body)
+{
+	TextSpan span = body.getSpan();
+	if (span.start > bytes.length || span.length > bytes.length - span.start)
+		return 0;
+	ulong hash = updateCompilerSemanticHash(COMPILER_SEMANTIC_HASH_OFFSET, span.start);
+	for (uint index = 0; index < span.length; index++)
+		hash = updateCompilerSemanticHash(hash, (uint)bytes[span.start + index]);
+	return hash == 0 ? 1 : hash;
+}
+
+ulong compilerSemanticPublicSignatureFingerprint(SemanticSignatureSet* signatures)
+{
+	ulong hash = COMPILER_SEMANTIC_HASH_OFFSET;
+	for (uint signatureIndex = 0;
+		signatureIndex < signatures.getSignatureCount(); signatureIndex++)
+	{
+		SemanticSignatureDescriptor signature = signatures.getSignatureAt(signatureIndex);
+		if (signature.getVisibility() != SymbolVisibility.PUBLIC
+			&& signature.getVisibility() != SymbolVisibility.EXPORT)
+			continue;
+		hash = updateCompilerSemanticHash(hash, signature.getId().raw());
+		hash = updateCompilerSemanticHash(hash, signature.getResultType().raw());
+		hash = updateCompilerSemanticHash(hash, (uint)signature.getFlags());
+		hash = updateCompilerSemanticTextHash(hash, signature.getSourceName());
+		for (uint parameterIndex = 0;
+			parameterIndex < signature.getParameterCount(); parameterIndex++)
+		{
+			SemanticParameterDescriptor parameter = signatures.getParameter(
+				signature.getId(), parameterIndex);
+			hash = updateCompilerSemanticHash(hash, parameter.getType().raw());
+			hash = updateCompilerSemanticHash(hash, (uint)parameter.getFlags());
+			hash = updateCompilerSemanticTextHash(hash, parameter.getName());
+		}
+	}
+	return hash == 0 ? 1 : hash;
+}
+
+// Constants affect every body that may read them, including constant expressions and array extents.
+ulong compilerSemanticConstantFingerprint(SemanticConstantSet* constants, const byte[] bytes)
+{
+	ulong hash = COMPILER_SEMANTIC_HASH_OFFSET;
+	for (uint index = 0; constants != null && index < constants.getConstantCount(); index++)
+	{
+		SemanticConstantDescriptor value = constants.getConstant(index);
+		TextSpan span = value.declarationSpan;
+		if (span.start > bytes.length || span.length > bytes.length - span.start)
+			return 0;
+		hash = updateCompilerSemanticHash(hash, (uint)value.symbol);
+		hash = updateCompilerSemanticHash(hash, value.type.raw());
+		hash = updateCompilerSemanticHash(hash, (uint)value.kind);
+		hash = updateCompilerSemanticHash(hash, value.evaluated ? 1 : 0);
+		hash = updateCompilerSemanticHash(hash, (uint)value.integerValue);
+		hash = updateCompilerSemanticHash(hash, (uint)((ulong)value.integerValue >> 32));
+		hash = updateCompilerSemanticHash(hash, value.booleanValue ? 1 : 0);
+		hash = updateCompilerSemanticHash(hash, (uint)value.floatingBits);
+		hash = updateCompilerSemanticHash(hash, (uint)(value.floatingBits >> 32));
+		hash = updateCompilerSemanticTextHash(hash, value.getResidualText());
+		for (uint offset = 0; offset < span.length; offset++)
+			hash = updateCompilerSemanticHash(hash, (uint)bytes[span.start + offset]);
+	}
+	return hash == 0 ? 1 : hash;
+}
+
+ulong combineCompilerSemanticFingerprints(ulong body, ulong signatures)
+{
+	if (body == 0 || signatures == 0)
+		return 0;
+	ulong hash = COMPILER_SEMANTIC_HASH_OFFSET;
+	hash = updateCompilerSemanticHash(hash, (uint)body);
+	hash = updateCompilerSemanticHash(hash, (uint)(body >> 32));
+	hash = updateCompilerSemanticHash(hash, (uint)signatures);
+	hash = updateCompilerSemanticHash(hash, (uint)(signatures >> 32));
+	return hash == 0 ? 1 : hash;
+}
+
+ulong fingerprintCompilerSemanticCachedBody(CompilerSemanticCachedBody* cached)
+{
+	ulong hash = COMPILER_SEMANTIC_HASH_OFFSET;
+	hash = updateCompilerSemanticHash(hash, cached.getBody());
+	hash = updateCompilerSemanticHash(hash, cached.getBodyCount());
+	hash = updateCompilerSemanticHash(hash, cached.getExpressionCount());
+	hash = updateCompilerSemanticHash(hash, cached.getDemandCount());
+	hash = updateCompilerSemanticHash(hash, cached.getDiagnosticCount());
+	for (uint index = 0; index < cached.getDiagnosticCount(); index++)
+	{
+		SemanticBodyDiagnostic diagnostic = cached.getDiagnostic(index);
+		hash = updateCompilerSemanticHash(hash, (uint)diagnostic.code);
+		hash = updateCompilerSemanticHash(hash, (uint)diagnostic.body);
+		hash = updateCompilerSemanticHash(hash, (uint)diagnostic.location.document);
+		hash = updateCompilerSemanticHash(hash, diagnostic.location.span.start);
+		hash = updateCompilerSemanticHash(hash, diagnostic.location.span.length);
+		hash = updateCompilerSemanticHash(hash, (uint)diagnostic.related.document);
+		hash = updateCompilerSemanticHash(hash, diagnostic.related.span.start);
+		hash = updateCompilerSemanticHash(hash, diagnostic.related.span.length);
+		hash = updateCompilerSemanticHash(hash, (uint)diagnostic.sourceType);
+		hash = updateCompilerSemanticHash(hash, (uint)diagnostic.destinationType);
+	}
+	if (cached.getReportedDiagnosticCount() != 0)
+	{
+		hash = updateCompilerSemanticHash(hash, cached.getReportedDiagnosticCount());
+		for (uint index = 0; index < cached.getReportedDiagnosticCount(); index++)
+		{
+			CompilerDiagnostic diagnostic = cached.getReportedDiagnostic(index);
+			hash = updateCompilerSemanticHash(hash, (uint)diagnostic.code);
+			hash = updateCompilerSemanticHash(hash, (uint)diagnostic.severity);
+			hash = updateCompilerSemanticHash(hash, (uint)diagnostic.message);
+			hash = updateCompilerSemanticHash(hash, (uint)diagnostic.primary.document);
+			hash = updateCompilerSemanticHash(hash, diagnostic.primary.span.start);
+			hash = updateCompilerSemanticHash(hash, diagnostic.primary.span.length);
+			hash = updateCompilerSemanticHash(hash, (uint)diagnostic.related.document);
+			hash = updateCompilerSemanticHash(hash, diagnostic.related.span.start);
+			hash = updateCompilerSemanticHash(hash, diagnostic.related.span.length);
+			hash = updateCompilerSemanticHash(hash, diagnostic.argumentCount);
+			if (diagnostic.argumentCount > 0)
+				hash = compilerSemanticDiagnosticArgumentHash(hash, diagnostic.firstArgument);
+			if (diagnostic.argumentCount > 1)
+				hash = compilerSemanticDiagnosticArgumentHash(hash, diagnostic.secondArgument);
+			if (diagnostic.argumentCount > 2)
+				hash = compilerSemanticDiagnosticArgumentHash(hash, diagnostic.thirdArgument);
+		}
+	}
+	return hash == 0 ? 1 : hash;
+}
+
+ulong compilerSemanticDiagnosticArgumentHash(ulong hash, CompilerDiagnosticArgument argument)
+{
+	hash = updateCompilerSemanticHash(hash, (uint)argument.kind);
+	hash = updateCompilerSemanticHash(hash, argument.unsignedValue);
+	hash = updateCompilerSemanticHash(hash, (uint)argument.location.document);
+	hash = updateCompilerSemanticHash(hash, argument.location.span.start);
+	hash = updateCompilerSemanticHash(hash, argument.location.span.length);
+	hash = updateCompilerSemanticHash(hash, argument.textLength);
+	for (uint index = 0; index < argument.textLength; index++)
+		hash = updateCompilerSemanticHash(hash, (uint)argument.text[index]);
+	return hash;
+}
+
+ulong updateCompilerSemanticTextHash(ulong hash, const char[] value)
+{
+	for (nuint index = 0; index < value.length; index++)
+		hash = updateCompilerSemanticHash(hash, (uint)(byte)value[index]);
+	return hash;
+}
+
+/// Copies the cache's current and accumulated counts, or zero counts before a cache exists.
+public CompilerCacheStatistics summarizeCompilerCache(CompilerSemanticCache* cache)
+{
+	if (cache == null)
+		return default;
+	return {
+		cache.getCurrentBytes(),
+		cache.getPeakBytes(),
+		cache.getResidentPartitionCount(),
+		cache.getEvictionCount(),
+		cache.getReusedCount(),
+		cache.getRecomputedCount(),
+	};
+}
+
