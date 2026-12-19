@@ -1,4 +1,4 @@
-"""Run the standalone debugger and native cache checks with built Camp and Waystone artifacts.
+"""Check the debugger, native cache, and interpreted projects with built Camp and Waystone artifacts.
 
 Usage: python3 test_clients.py CAMP_EXECUTABLE CAMP_ARTIFACT_DIR WAYSTONE_ARTIFACT_DIR
 Run after building the Release libraries and compiler on a Unix host.
@@ -82,6 +82,32 @@ def check_native_cache(root, dist, rpath, campc):
     print("Cold, warm, forced and concurrent cache checks and the manifest-only Camp client passed.")
 
 
+def check_project_run(root, dist, rpath, campc):
+    project = root / "project_run"
+    project_dist = project / "dist"
+    shutil.copytree(dist, project_dist)
+    client = project_dist / "project-run-c99"
+    compile_client(project / "client.c", client, project_dist, rpath)
+    subprocess.run([client], cwd=project, check=True)
+
+    client = project_dist / "project-run"
+    subprocess.run(
+        [campc, "build", "project-run.campbuild", "--target", "host", "--profile", "RELEASE",
+         "-o", client],
+        cwd=project, check=True,
+    )
+    for manifest, mode, output in (
+        ("arguments.campbuild", "arguments", "program exit 2, log 2"),
+        ("void-main.campbuild", "void", "program exit 0, log 17"),
+        ("bad.campbuild", "invalid", "compiler diagnostics retained"),
+    ):
+        result = subprocess.run([client, manifest, mode], cwd=project, check=True,
+                                capture_output=True, text=True)
+        if result.stdout.splitlines() != [output]:
+            raise RuntimeError(f"Unexpected output for {manifest}: {result.stdout!r}")
+    print("The manifest-only Camp client passed all interpreted project checks.")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("campc", type=Path)
@@ -94,13 +120,16 @@ def main():
         root = Path(temporary)
         dist = root / "dist"
         dist.mkdir()
-        for folder in ("debug_test", "debug_expression", "native_cache"):
+        for folder in ("debug_test", "debug_expression", "native_cache", "project_run"):
             shutil.copytree(fixtures / folder, root / folder)
         for name, path in (("camp", args.camp_artifacts), ("waystone", args.waystone_artifacts)):
             for file in (f"{name}.h", f"{name}.shared.wir", f"{name}.shared.manifest", f"lib{name}{suffix}"):
                 shutil.copy2(path / file, dist)
-        check_debugger(root, dist, f"-Wl,-rpath,{rpath}")
-        check_native_cache(root, dist, f"-Wl,-rpath,{rpath}", args.campc.resolve())
+        rpath_flag = f"-Wl,-rpath,{rpath}"
+        campc = args.campc.resolve()
+        check_project_run(root, dist, rpath_flag, campc)
+        check_debugger(root, dist, rpath_flag)
+        check_native_cache(root, dist, rpath_flag, campc)
 
 
 if __name__ == "__main__":
