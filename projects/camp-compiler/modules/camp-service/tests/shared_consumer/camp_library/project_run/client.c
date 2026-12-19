@@ -64,8 +64,8 @@ static int run_case(CampCompilerService *service, const char *path, int64_t expe
     struct Log log = {{0}, 0};
     CampInterpretedRunResult result = CampProject_runInterpreted(project, command, 2, 0,
         record == NULL ? NULL : capture, &log, &diagnostics, &tracker->methods);
-    CampProject_destroy(project);
     if (record == NULL) {
+        CampProject_destroy(project);
         if (result.status == CampOperationStatus_OK || diagnostics == NULL || CampCompilerDiagnosticSet_count(diagnostics) == 0)
             return 2;
         CampCompilerDiagnosticSet_destroy(diagnostics);
@@ -73,9 +73,25 @@ static int run_case(CampCompilerService *service, const char *path, int64_t expe
     }
     if (result.status != CampOperationStatus_OK || diagnostics != NULL || result.exitCode != expected
         || log.calls != 1 || strcmp(log.text, record) != 0) {
+        CampProject_destroy(project);
         fprintf(stderr, "%s: result %u, exit %lld, diagnostic %u, log %s\n", path, result.status,
             (long long)result.exitCode, result.runtimeDiagnostic, log.text);
         return 3;
+    }
+    CampMetadataArtifact *artifact = CampProject_compilePortableModule(project, NULL, 0,
+        &status, &diagnostics, &tracker->methods);
+    CampProject_destroy(project);
+    if (artifact == NULL || status != CampOperationStatus_OK || diagnostics != NULL)
+        return 4;
+    log = (struct Log){{0}, 0};
+    result = CampCompilerService_runPortableImage(service, CampMetadataArtifact_getImage(artifact), path, strlen(path),
+        NULL, 0, command, 2, 1, 0, capture, &log, &tracker->methods);
+    CampMetadataArtifact_destroy(artifact);
+    if (result.status != CampOperationStatus_OK || result.exitCode != expected
+        || log.calls != 1 || strcmp(log.text, record) != 0) {
+        fprintf(stderr, "%s portable: status %u, exit %lld, diagnostic %u, log %s\n", path, result.status,
+            (long long)result.exitCode, result.runtimeDiagnostic, log.text);
+        return 6;
     }
     return 0;
 }
