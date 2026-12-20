@@ -2,7 +2,7 @@ namespace Camp;
 
 internal ProjectProviderSet* loadPortableProjectProviders(const Project* project, const BuildOptions* options,
 	bool verify, ProjectBuildObserver observer, CompilerDiagnosticSet** diagnostics, out OperationStatus status,
-	within allocator)
+	bool isolatedSharedReferences = false, within allocator)
 {
 	const char[] name = project.moduleName();
 	observeProjectBuild(observer, name, ProjectBuildPhase.REFERENCE_PREPARATION, true);
@@ -11,11 +11,23 @@ internal ProjectProviderSet* loadPortableProjectProviders(const Project* project
 	if (status == OK)
 	{
 		CompilerDiagnosticSet* referenceDiagnostics;
-		status = buildPortableProjectReferences(project, options, observer, &providers, out referenceDiagnostics);
+		status = buildPortableProjectReferences(project, options, observer, &providers, out referenceDiagnostics,
+			isolatedSharedReferences);
 		if (status != OK && referenceDiagnostics != null)
 		{
 			delete initialDiagnostics;
 			*diagnostics = referenceDiagnostics;
+		}
+	}
+	if (status == OK && isolatedSharedReferences && providers != null)
+	{
+		const char[] path;
+		const char[] problem;
+		status = exposeProjectSharedTypes(providers, out path, out problem);
+		if (status != OK)
+		{
+			string detail = new $"{path}: {problem}" finally delete;
+			appendCompilerCatalogDiagnostic(&initialDiagnostics.store, CompilerDiagnosticCode.SEMANTIC_INVALID, origin: detail);
 		}
 	}
 	observeProjectBuild(observer, name, ProjectBuildPhase.REFERENCE_PREPARATION, false);
@@ -23,17 +35,51 @@ internal ProjectProviderSet* loadPortableProjectProviders(const Project* project
 }
 
 internal OperationStatus buildPortableProjectReferences(const Project* project, const BuildOptions* options,
-	ProjectBuildObserver observer, ProjectProviderSet** providers, out escaped CompilerDiagnosticSet* diagnostics, within allocator)
+	ProjectBuildObserver observer, ProjectProviderSet** providers, out escaped CompilerDiagnosticSet* diagnostics,
+	bool isolatedSharedReferences, within allocator)
 {
 	diagnostics = null;
 	BuildGraph* graph = project.graph;
-	if (graph.getModuleCount() <= 1)
+	if (graph.getModuleCount() <= 1 && !isolatedSharedReferences)
 		return OK;
 	if (*providers == null)
 	{
 		*providers = new ProjectProviderSet();
 		if (*providers == null)
 			return RESOURCE_LIMIT;
+	}
+	if (isolatedSharedReferences)
+	{
+		BuildOptions* referenceOptions = new BuildOptions() finally delete;
+		if (referenceOptions == null || referenceOptions.setTarget("wir") != OK)
+			return RESOURCE_LIMIT;
+		referenceOptions.setVerify(options != null && options.verify);
+		referenceOptions.setRebuild(options != null && options.rebuild);
+		fixed ConfigurationAtomValueInput[128] facts = default;
+		uint factCount;
+		if (!fillProjectReferenceFacts(project.configuration, null, facts[..], out factCount))
+			return RESOURCE_LIMIT;
+		for (uint index = 0; index < graph.getModuleCount(); index++)
+			for (uint edge = 0; edge < graph.getReferenceCount(index); edge++)
+			{
+				if (graph.getReferenceMode(index, edge) != DependencyLinkMode.SHARED)
+					continue;
+				// An unconditional reference has no condition text, and a null string is not converted to a slice.
+				string conditionText = graph.getReferenceCondition(index, edge);
+				const char[] condition = conditionText == null ? default : (const char[])conditionText;
+				bool active;
+				if (condition.length != 0
+					&& (!project.configuration.evaluateExpression(condition, facts[..factCount], out active) || !active))
+					continue;
+				const char[] path = graph.getReference(index, edge);
+				if ((*providers).findBuildReference(path) != null)
+					continue;
+				const char[] label = Path.fileNameSpan(Path.directoryNameSpan(path));
+				OperationStatus status = buildPortableProjectReference(project, path, label, true, referenceOptions, observer,
+					*providers, out diagnostics);
+				if (status != OK)
+					return status;
+			}
 	}
 	bool[] staticScope = default;
 	finally delete staticScope;
@@ -48,57 +94,80 @@ internal OperationStatus buildPortableProjectReferences(const Project* project, 
 	{
 		if (index == project.rootModule)
 			continue;
+		BuildModuleDescriptor module = graph.getModule(index);
+		const char[] path = module.buildPath;
+		if ((*providers).findBuildReference(path) != null)
+			continue;
 		BuildOptions* referenceOptions = new BuildOptions() finally delete;
 		if (referenceOptions == null || referenceOptions.setTarget("wir") != OK)
 			return RESOURCE_LIMIT;
 		referenceOptions.setArtifact(BuildArtifact.STATIC_LIBRARY);
 		referenceOptions.setVerify(options != null && options.verify);
 		referenceOptions.setRebuild(options != null && options.rebuild);
-		OperationStatus status;
 		if (staticScope.elements != null && staticScope[index])
 		{
-			status = configurePortableStaticReference(project, index, referenceOptions);
+			OperationStatus status = configurePortableStaticReference(project, index, referenceOptions);
 			if (status != OK)
 				return status;
 		}
-		BuildModuleDescriptor module = graph.getModule(index);
-		string path = project.physicalPath(module.buildPath) finally delete;
-		if (path == null)
-			return INVALID_ARGUMENT;
-		observeProjectBuild(observer, module.name, ProjectBuildPhase.LOAD, true);
-		Project* child = openPhysicalProject(project.core, path, default, referenceOptions, out status, out diagnostics) finally delete;
-		observeProjectBuild(observer, module.name, ProjectBuildPhase.LOAD, false);
-		if (child == null)
-			return status;
-		BuildResult* built = child.buildObserved(referenceOptions, observer, out status) finally delete;
-		if (status != OK || built == null)
-		{
-			if (built != null)
-			{
-				diagnostics = built.errors;
-				built.errors = null;
-			}
-			return status;
-		}
-		ProjectProvider provider = default;
-		provider.path = new $"{built.product}";
-		provider.buildPath = new $"{module.buildPath}";
-		if (provider.path == null || provider.buildPath == null)
-		{
-			provider.release();
-			return RESOURCE_LIMIT;
-		}
-		// The project graph already includes each source-built reference's flags.
-		status = openProjectProvider(&provider, referenceOptions.verify, importFlags: false);
-		if (status == OK)
-			status = (*providers).keep((escaped)provider);
+		OperationStatus status = buildPortableProjectReference(project, path, module.name, false, referenceOptions, observer,
+			*providers, out diagnostics);
 		if (status != OK)
-		{
-			provider.release();
 			return status;
-		}
 	}
 	return OK;
+}
+
+OperationStatus buildPortableProjectReference(const Project* project, const char[] reference, const char[] label, bool exported,
+	BuildOptions* options, ProjectBuildObserver observer, ProjectProviderSet* providers,
+	out escaped CompilerDiagnosticSet* diagnostics, within allocator)
+{
+	diagnostics = null;
+	string path = project.physicalPath(reference) finally delete;
+	if (path == null)
+		return INVALID_ARGUMENT;
+	OperationStatus status;
+	options.portableExportedView = exported;
+	observeProjectBuild(observer, label, ProjectBuildPhase.LOAD, true);
+	Project* child = openPhysicalProject(project.core, path, default, options, out status, out diagnostics) finally delete;
+	observeProjectBuild(observer, label, ProjectBuildPhase.LOAD, false);
+	if (child == null)
+		return status;
+	BuildResult* built = child.buildObserved(options, observer, out status) finally delete;
+	if (status != OK || built == null)
+	{
+		if (built != null)
+		{
+			diagnostics = built.errors;
+			built.errors = null;
+		}
+		return status;
+	}
+	ProjectProvider provider = { .path = new $"{built.product}", .buildPath = new $"{reference}" };
+	bool kept = false;
+	finally if (!kept) provider.release();
+	if (provider.path == null || provider.buildPath == null)
+		return RESOURCE_LIMIT;
+	// The project graph already includes the flags from a source-built static reference.
+	status = openProjectProvider(&provider, options.verify, importFlags: false, exportedView: exported);
+	if (status != OK)
+		return status;
+	if (exported)
+	{
+		if (built.compilation != null)
+		{
+			provider.dependencies = built.compilation.providers;
+			built.compilation.providers = null;
+		}
+		else
+		{
+			provider.dependencies = built.cachedProviders;
+			built.cachedProviders = null;
+		}
+	}
+	status = providers.keep((escaped)provider);
+	kept = status == OK;
+	return status;
 }
 
 OperationStatus configurePortableStaticReference(const Project* project, uint child, BuildOptions* options, within allocator)
