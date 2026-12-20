@@ -232,6 +232,7 @@ export escaped class DebugSession
 	uint entryModule;
 	uint currentGeneration;
 	Wstn::WirDiagnosticCode lastTrap;
+	Wstn::RuntimeDebugStop lastStop;
 	nuint busy;
 	Table<DebugGeneration> generations;
 	Table<DebugSourceBreakpoint> breakpoints;
@@ -416,7 +417,15 @@ export escaped class DebugSession
 	export DebugStop start(this, bool stopAtEntry, CharWriter writer, within allocator)
 		=> this.runSegment(DebugAdvance.START, stopAtEntry, writer);
 
-	DebugStop runSegment(DebugAdvance action, bool stopAtEntry, CharWriter writer, within allocator)
+	/// Steps to a visible Camp statement, or reports an intervening breakpoint, trap or finish.
+	export DebugStop stepSource(this, DebugAdvance action, CharWriter writer, within allocator)
+	{
+		if (action != DebugAdvance.STEP_IN && action != DebugAdvance.STEP_OVER && action != DebugAdvance.STEP_OUT)
+			return { .status = INVALID_ARGUMENT };
+		return this.runSegment(action, false, writer, sourceStep: true);
+	}
+
+	DebugStop runSegment(DebugAdvance action, bool stopAtEntry, CharWriter writer, bool sourceStep = false, within allocator)
 	{
 		if (!this.tryEnter())
 			return { .status = BUSY };
@@ -447,7 +456,7 @@ export escaped class DebugSession
 			case DebugAdvance.STEP_OUT:
 				Wstn::RuntimeStepKind kind = action == DebugAdvance.STEP_IN ? Wstn::RuntimeStepKind.INTO
 					: action == DebugAdvance.STEP_OVER ? Wstn::RuntimeStepKind.OVER : Wstn::RuntimeStepKind.OUT;
-				stopped = this.execution.step(kind, callback);
+				stopped = sourceStep ? this.stepBetweenStatements(kind, callback) : this.execution.step(kind, callback);
 				break;
 			default:
 				return { .status = INVALID_ARGUMENT };
@@ -455,6 +464,7 @@ export escaped class DebugSession
 		OperationStatus status = stopped.status == Wstn::WirRuntimeDebugStatus.OK ? OK
 			: stopped.status == Wstn::WirRuntimeDebugStatus.ALLOCATION_FAILED ? RESOURCE_LIMIT : FAILED;
 		DebugStopReason reason = projectDebugStopReason(stopped.stopReason);
+		this.lastStop = stopped;
 		if (action == DebugAdvance.START || reason == DebugStopReason.TRAP)
 			this.lastTrap = stopped.runtime.diagnostic;
 		if (stopAtEntry && reason == DebugStopReason.BREAKPOINT && stopped.module == this.entryModule
@@ -464,6 +474,58 @@ export escaped class DebugSession
 		this.releaseUnusedGenerations();
 		return { status, reason, stopped.stopId, stopped.module, stopped.generation,
 			document, stopped.line, stopped.column, stopped.runtime.returnValue, output.error };
+	}
+
+	Wstn::RuntimeDebugStop stepBetweenStatements(Wstn::RuntimeStepKind kind, const Wstn::RuntimeCallbacks* callback,
+		within allocator)
+	{
+		Wstn::RuntimeDebugStop start = this.lastStop;
+		if (!start.paused)
+			return this.execution.step(kind, callback);
+		uint written;
+		uint startDepth;
+		if (this.execution.readFrames(start.stopId, 0, default, out written, out startDepth) != Wstn::WirRuntimeInspectionStatus.OK)
+			return this.execution.step(kind, callback);
+		DebugSourceLocation startLocation = this.statementLocation(start);
+		Wstn::RuntimeStepKind next = kind;
+		for (uint guard = 0; guard < 200000; guard++)
+		{
+			uint depth;
+			Wstn::RuntimeDebugStop stopped = this.execution.stepWithDepth(next, callback, out depth);
+			if (!stopped.paused || projectDebugStopReason(stopped.stopReason) != DebugStopReason.STEP)
+				return stopped;
+			DebugSourceLocation location = this.statementLocation(stopped);
+			if (location.line == 0)
+			{
+				bool entersSource = kind == Wstn::RuntimeStepKind.INTO && depth > startDepth
+					&& stopped.module == this.entryModule
+					&& debugFunctionHasStatement(this.sourceInstructions(stopped.generation), stopped.function);
+				next = entersSource ? Wstn::RuntimeStepKind.INTO
+					: depth > startDepth ? Wstn::RuntimeStepKind.OUT : Wstn::RuntimeStepKind.OVER;
+				continue;
+			}
+			if (depth < startDepth)
+				return stopped;
+			if (kind == Wstn::RuntimeStepKind.OUT)
+			{
+				next = Wstn::RuntimeStepKind.OUT;
+				continue;
+			}
+			bool moved = location.document != startLocation.document || location.line != startLocation.line
+				|| depth != startDepth || stopped.module != start.module || stopped.function != start.function
+				|| stopped.pc <= start.pc;
+			if (location.statement && moved)
+				return stopped;
+			next = kind;
+		}
+		return { .status = Wstn::WirRuntimeDebugStatus.OK, .stopReason = Wstn::WirRuntimeDebugStopReason.INSTRUCTION_LIMIT };
+	}
+
+	DebugSourceLocation statementLocation(Wstn::RuntimeDebugStop stopped)
+	{
+		if (stopped.module == this.entryModule)
+			return debugInstructionLocation(this.sourceInstructions(stopped.generation), stopped.function, stopped.pc);
+		return { .line = stopped.line, .column = stopped.column, .statement = stopped.line != 0 };
 	}
 
 	/// Copies frames from one current paused stop, innermost first.
@@ -565,14 +627,8 @@ export escaped class DebugSession
 		finally this.leave();
 		if (module != this.entryModule)
 			return NOT_FOUND;
-		const ProjectDebugInstruction[] rows = this.sourceInstructions(generation);
-		foreach (ProjectDebugInstruction row in rows)
-			if (row.function == function && row.pc == instruction && (uint)row.location.document != 0)
-			{
-				location = row.location;
-				return OK;
-			}
-		return NOT_FOUND;
+		location = debugInstructionLocation(this.sourceInstructions(generation), function, instruction);
+		return (uint)location.document != 0 ? OK : NOT_FOUND;
 	}
 
 	/// Copies a named variable's Camp type while its stop is active.
