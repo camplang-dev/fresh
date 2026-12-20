@@ -63,6 +63,9 @@ internal struct ProjectCompilationOptions
 	bool interfaceOnly;
 	const Wstn::WaystoneTargetContext* nativeMetadataTarget;
 	const Wstn::WaystoneTargetContext* providerTarget;
+	BuildProfile providerProfile;
+	bool rebuildProviders;
+	uint providerDepth;
 	ProjectDebugVariableCapture* debugVariables;
 	const char[] debugTest;
 	ProjectTestPreparation* testSuite;
@@ -78,6 +81,15 @@ internal struct ProjectCompilationOptions
 internal escaped Compilation* compileCapturedProject(const Project* project, out OperationStatus status,
 	out escaped CompilerDiagnosticSet* diagnostics, ProjectCompilationOptions options, within allocator)
 {
+	diagnostics = null;
+	Project* nativeScope = null finally delete;
+	if (options.native && !options.sourceGraphOnly && projectHasSharedReferences(project.graph))
+	{
+		nativeScope = captureNativeReferenceScope(project, options.providerTarget, out status, out diagnostics);
+		if (nativeScope == null)
+			return null;
+		project = nativeScope;
+	}
 	diagnostics = createCompilerDiagnosticSet();
 	status = RESOURCE_LIMIT;
 	if (diagnostics == null)
@@ -85,6 +97,18 @@ internal escaped Compilation* compileCapturedProject(const Project* project, out
 	status = OK;
 	ProjectProviderSet* providers = options.sourceGraphOnly ? captureProjectReferences(project.graph, options.compiledReferences, out status)
 		: loadProjectProviders(project, options.verify, options.providerTarget, &diagnostics.store, out status);
+	if (status == OK && nativeScope != null)
+	{
+		CompilerDiagnosticSet* referenceFailure;
+		status = loadNativeProjectReferences(project, &options, &providers, &diagnostics.store, out referenceFailure);
+		if (referenceFailure != null)
+		{
+			delete providers;
+			delete diagnostics;
+			diagnostics = referenceFailure;
+			return null;
+		}
+	}
 	return compileProjectWithProviders(project, (escaped ProjectProviderSet*)providers,
 		(escaped CompilerDiagnosticSet*)diagnostics, status, out diagnostics, out status, options);
 }
@@ -170,7 +194,7 @@ OperationStatus compileProjectImage(const Project* project, ProjectProviderSet* 
 			return FAILED;
 		status = emitProjectInterface(project, root, &state.sources, configuration, state.references, &state.published,
 			state.types, state.signatures, state.expansion, state.constants, options.metadataIdentity, out metadata,
-			options.nativeMetadataTarget);
+			options.nativeMetadataTarget, null, default, default, default, diagnostics, providers);
 		if (options.interfaceOnly || status != OK)
 			return status;
 	}
@@ -271,7 +295,7 @@ internal OperationStatus lowerProjectImage(const Project* project, ResolvedConfi
 	if (lowered.codeless)
 		return OK;
 	CompilationEmissionOptions emission = { graph, root.buildPath, state.references, state.naturalRange, complete, testMode,
-		options.verify, shared, options.native };
+		options.verify, shared, options.native, shared && options.native ? root.id : default };
 	phase = emitCompilationModule(&bodyContext, &state.sources, configuration, &state.published, fragment, entry, &emission, null, out module);
 	if (phase != CompilationPhaseOutcome.CONTINUE)
 		return compilationOperationStatus(phase);
@@ -294,7 +318,7 @@ OperationStatus emitProjectInterface(const Project* project, BuildModuleDescript
 	const char[] identity, out escaped CampMetadataArtifact* metadata, const Wstn::WaystoneTargetContext* native,
 	const CampWirModule* code = null, ProjectEntryPoint entry = default,
 	const CampMetadataPackageInput[] packageManifest = default, const CampMetadataUseInput[] packageUses = default,
-	within Allocator* allocator)
+	CompilerDiagnosticStore* diagnostics = null, ProjectProviderSet* providers = null, within Allocator* allocator)
 {
 	metadata = null;
 	CampMetadataFlagInput[] flags;
@@ -314,8 +338,92 @@ OperationStatus emitProjectInterface(const Project* project, BuildModuleDescript
 	if (code != null && (exports.length != getCampWirExportRowCount(code) || points.length != getCampWirSourceRowCount(code)))
 		return RESOURCE_LIMIT;
 	const char[] name = identity.length == 0 ? buildDeclaredModuleName(project.graph, project.rootModule) : identity;
+	uint providerCount = providers == null ? 0 : providers.visibleCount();
+	CampMetadataAccess[] providerAccess = new CampMetadataAccess[providerCount] {} finally delete;
+	if (providerCount != 0 && providerAccess.elements == null)
+		return RESOURCE_LIMIT;
+	finally for (uint index = 0; index < providerCount; index++) providerAccess[index].release();
+	for (uint index = 0; index < providerCount; index++)
+	{
+		ProjectProvider* provider = providers.visibleAt(index);
+		const Wstn::WirModuleImage* image = provider.selected == null ? provider.image : provider.selected.getImage();
+		OperationStatus opened = openCampMetadataAccess(image, false, out providerAccess[index]);
+		if (opened != OK)
+			return opened;
+	}
+	SymbolIndex* symbols = expansion.getSemanticSymbols();
+	uint projectionCount = diagnostics == null ? 0 : signatures.getExportProjectionCount();
+	CampMetadataProjectionTargetInput[] projections = new CampMetadataProjectionTargetInput[projectionCount] finally delete;
+	if (projectionCount != 0 && projections.elements == null)
+		return RESOURCE_LIMIT;
+	uint projected = 0;
+	for (uint index = 0; index < projectionCount; index++)
+	{
+		SemanticExportProjectionDescriptor selection = signatures.getExportProjection(index);
+		SymbolDescriptor target = symbols.getSymbol((uint)selection.getSource() - 1);
+		int reference = diagnostics.getDocumentInterface(target.document);
+		CampDeclarationKey key = default;
+		if (reference >= 0 && (uint)reference < providerCount)
+			key = findCampMetadataProviderSymbolKey({ providerAccess[(uint)reference].reader }, symbols, target);
+		else if (native != null)
+		{
+			ModuleId producer = symbols.getDocumentModule(target.document);
+			for (uint module = 0; module < project.graph.getModuleCount(); module++)
+			{
+				BuildModuleDescriptor candidate = project.graph.getModule(module);
+				if (candidate.id == producer && candidate.id != root.id)
+				{
+					// Static source has no separate interface image. Record the key its own publication would use.
+					key = makeCampSymbolDeclarationKey(candidate.name, symbols, signatures, target, default);
+					break;
+				}
+			}
+		}
+		if (key.isValid())
+			projections[projected++] = { target.id, key };
+	}
+	CampMetadataSharedTypeProviderInput[] sharedTypes = default;
+	finally delete sharedTypes;
+	uint sharedCount = 0;
+	for (uint index = 0; diagnostics != null && index < sources.treeCount; index++)
+	{
+		DocumentId document = sources.inputs[index].document;
+		int reference = diagnostics.getDocumentInterface(document);
+		if (reference < 0 || (uint)reference >= providerCount
+			|| references[(uint)reference].referenceView != CompilationReferenceView.EXPORTED)
+			continue;
+		if (sharedTypes.elements == null)
+		{
+			sharedTypes = new CampMetadataSharedTypeProviderInput[sources.treeCount];
+			if (sharedTypes.elements == null)
+				return RESOURCE_LIMIT;
+		}
+		CompilationCompiledModule provider = references[(uint)reference];
+		sharedTypes[sharedCount++] = (escaped CampMetadataSharedTypeProviderInput){ document, provider.name, { providerAccess[(uint)reference].reader } };
+	}
+	CampMetadataDependencyData[] dependencies = default;
+	finally delete dependencies;
+	uint dependencyCount = 0;
+	for (uint index = 0; native != null && index < references.length; index++)
+	{
+		CompilationCompiledModule reference = references[index];
+		if (reference.referenceView != CompilationReferenceView.EXPORTED
+			|| reference.referenceRole == CompilationReferenceRole.API_ONLY)
+			continue;
+		if (dependencies.elements == null)
+		{
+			dependencies = new CampMetadataDependencyData[references.length];
+			if (dependencies.elements == null)
+				return RESOURCE_LIMIT;
+		}
+		dependencies[dependencyCount++] = (escaped CampMetadataDependencyData){
+			reference.name, "", 0, CAMP_METADATA_SHARED_MODULE_DEPENDENCY };
+	}
 	CampMetadataPublicationOptions options = {
 		.moduleDocuments = sources.rootDocuments[..sources.rootDocumentCount],
+		.projectionTargets = projections[..projected],
+		.sharedTypeProviders = sharedTypes[..sharedCount],
+		.projectDependencies = dependencies[..dependencyCount],
 		.projectFlags = flags,
 		.projectImports = imports,
 		.projectPackage = packageManifest,
@@ -332,16 +440,18 @@ OperationStatus emitProjectInterface(const Project* project, BuildModuleDescript
 	CampMetadataEmitResult emitted = emitCampSourceMetadataWir(name, "0.0.0", expansion.getStructuralFingerprint(),
 		expansion.getSemanticSymbols(), types, signatures, expansion, constants, options);
 	metadata = emitted.getArtifact();
+	if (!emitted.succeeded() && diagnostics != null)
+		appendProjectInterfaceDiagnostic(diagnostics, name, "emitting", emitted.getDiagnostic());
 	if (!emitted.succeeded() || native == null)
 		return emitted.getOperationStatus();
 	CampMetadataArtifact* portable = metadata;
 	finally releaseCampMetadataArtifact(portable);
-	return selectProjectNativeMetadata(portable.metadataReader(), configuration, native, out metadata);
+	return selectProjectNativeMetadata(portable.metadataReader(), configuration, native, out metadata, diagnostics, name);
 }
 
 // Require the selected interface for edges whose definitions belong to a different image.
 internal bool projectNeedsCompiledProviders(BuildGraph* graph, ResolvedConfiguration* configuration, uint root,
-	const Wstn::WaystoneTargetContext* target)
+	const Wstn::WaystoneTargetContext* target, ProjectProviderSet* providers)
 {
 	fixed ConfigurationAtomValueInput[128] imported = default;
 	uint atomCount;
@@ -355,7 +465,10 @@ internal bool projectNeedsCompiledProviders(BuildGraph* graph, ResolvedConfigura
 				continue;
 			string condition = graph.getReferenceCondition(module, edge);
 			bool selected;
-			if (condition == null || (configuration.evaluateExpression(condition, imported[..atomCount], out selected) && selected))
+			if (condition != null && (!configuration.evaluateExpression(condition, imported[..atomCount], out selected) || !selected))
+				continue;
+			string reference = graph.getReference(module, edge);
+			if (providers == null || providers.findBuildReference(reference) == null)
 				return true;
 		}
 		for (uint directive = 0; directive < graph.getDirectiveCount(module); directive++)
