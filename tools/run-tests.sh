@@ -13,8 +13,8 @@
 #   tools/run-tests.sh bootstrap 12-1-26      the bootstrap-first check of a golden (tools/bootstrap-golden.sh)
 #   tools/run-tests.sh gate                   everything this host runs; only when steering asks
 #
-# The golden suite and camp-scenarios use the installed Fresh compiler. Language-server transcript tests
-# and other Bootstrap suites use the Release bootstrap from CAMP_BOOTSTRAP_TOOL, the first line of
+# The golden suite, camp-scenarios and language-server tests use the installed Fresh compiler.
+# Bootstrap suites use the Release bootstrap from CAMP_BOOTSTRAP_TOOL, the first line of
 # local/bootstrap-tool, or campc on the path. The log of a run is
 # tmp/run-tests/LAST.log; `gate` keeps its own log, so a first full run is never repeated for more detail.
 set -uo pipefail
@@ -41,7 +41,7 @@ campc_test() {
 	local tool="$tool"
 	if [ "$build" = std-lib.campbuild ] && [ -x "$repo_root/bin/campc" ]; then tool="$repo_root/bin/campc"; fi
 	local scenario_compiler=""
-	if [ "$dir/$build" = "$modules/camp-testsuite/camp-testsuite.campbuild" ] || [ "$dir/$build" = "$modules/camp-scenarios/camp-scenarios.campbuild" ]; then
+	if [ "$dir/$build" = "$modules/camp-testsuite/camp-testsuite.campbuild" ] +		|| [ "$dir/$build" = "$modules/camp-scenarios/camp-scenarios.campbuild" ] +		|| [ "$dir/$build" = "$modules/camp-lsp/camp-lsp.campbuild" ]; then
 		tool="$repo_root/bin/campc"
 		if [ ! -x "$tool" ] && [ -x "$tool.exe" ]; then tool="$tool.exe"; fi
 		if [ ! -x "$tool" ]; then
@@ -51,7 +51,7 @@ campc_test() {
 			return 2
 		fi
 		set -- --target host --profile RELEASE "$@"
-		if [ "$build" = camp-scenarios.campbuild ]; then
+		if [ "$build" = camp-scenarios.campbuild ] || [ "$build" = camp-lsp.campbuild ]; then
 			scenario_compiler="$tool"
 		fi
 	else
@@ -148,7 +148,6 @@ case "$command" in
 		summary ;;
 	module)
 		[ $# -eq 1 ] || usage
-		need_tool
 		for root in "$modules" projects/wstn-waystone/modules projects; do
 			if [ -f "$repo_root/$root/$1/$1.campbuild" ]; then campc_test "$root/$1" "$1.campbuild"; summary; exit $?; fi
 		done

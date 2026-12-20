@@ -27,11 +27,10 @@ lowers nothing.
 - `LspWorkspace` holds the open documents (text as the editor holds it, edited by UTF-16 incremental changes) and the
   projects they belong to. A document belongs to the nearest build file above it, by directory and then by name, whose
   sources list it; a document no build file lists gets an empty diagnostic list.
-- The analysis is the command line's (`analyzeCampCliProject` in `camp-cli`, which loads the build model and references
-  from disk and overlays the open documents' text), so the diagnostics are the ones `campc build` reports; a test
-  compares the two. Where both report an error, the message and the position are the same; the server may report more
-  than a stopped build: a project with a syntax error in one file still gets its semantic errors, where `campc build` stops after
-  the syntax errors. Each project is analyzed 500 ms after its last change (an open or a save at once); the host calls
+- The workspace uses the public Camp project API to capture files, apply versioned document text and prepare portable
+  references. Source diagnostics use the same messages and positions as the compiler's build. The server can also
+  report semantic diagnostics from intact sources when a build stops after syntax errors. Each project is analyzed
+  500 ms after its last change (an open or a save at once). The host calls
   `tick(nowMs)` and asks `getNextDueMs` when to call again.
 
 ## Capabilities

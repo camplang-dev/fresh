@@ -52,9 +52,14 @@ internal escaped class LspDocument
 internal escaped class LspProject
 {
 	escaped char[] buildPath;
-	CampCliEditorProject* current;
+	Project* input;
+	ProjectAnalysis* current;
+	CompilerDiagnosticSet* failure;
+	bool failed;
+	bool reload;
+	uint analysisGeneration;
 	bool scheduled;
-	/// True while [current] answers for the text of every open document.
+	/// True once analysis has been attempted for the current set of document versions.
 	bool fresh;
 	ulong dueMs;
 
@@ -68,7 +73,9 @@ internal escaped class LspProject
 		within (this.allocator)
 		{
 			delete this.buildPath;
+			delete this.input;
 			delete this.current;
+			delete this.failure;
 		}
 	}
 }
@@ -106,12 +113,14 @@ internal escaped class LspVirtualDocument
 	escaped char[] uri;
 	uint project;
 	DocumentId document;
+	uint generation;
 
-	LspVirtualDocument(const char[] uri, uint project, DocumentId document, within this.allocator)
+	LspVirtualDocument(const char[] uri, uint project, DocumentId document, uint generation, within this.allocator)
 	{
 		this.uri = (escaped char[])copyLspText(uri);
 		this.project = project;
 		this.document = document;
+		this.generation = generation;
 	}
 
 	~LspVirtualDocument()
@@ -124,7 +133,7 @@ internal escaped class LspVirtualDocument
 /// @remarks A document belongs to the first build file above it, nearest directory first and by name within a
 /// directory, whose sources list it. Every change of a document of a project schedules that project's analysis
 /// [LSP_DEBOUNCE_MS] later, replacing an analysis already scheduled; an open or a save schedules it at once. The
-/// analysis is the command line's (`analyzeCampCliProject`), so its diagnostics are the ones `campc build` reports.
+/// analysis uses the public Camp project API to obtain the same source diagnostics as `campc build`.
 internal escaped class LspWorkspace
 {
 	CompilerService* service;
@@ -145,8 +154,8 @@ internal escaped class LspWorkspace
 		this.failures = new List<LspTestFailure*>();
 		this.analysisLog = new List<char>();
 		this.edits = 0;
-		CompilerServiceCreateResult created = CompilerService.begin({ BATCH_LEGACY, 0 });
-		this.service = created.succeeded() ? created.service : null;
+		OperationStatus status;
+		this.service = CompilerService.begin({ .profile = IDE_BASIC }, out status);
 	}
 
 	internal ~LspWorkspace()
@@ -169,9 +178,6 @@ internal escaped class LspWorkspace
 			delete this.service;
 		}
 	}
-
-	/// Reports whether the compiler service exists; a server without one answers every request with an internal error.
-	internal bool isReady() => this.service != null;
 
 	internal LspDocument* findDocument(const char[] uri)
 	{
@@ -217,15 +223,20 @@ internal escaped class LspWorkspace
 	/// @remarks A change with a `range` replaces that range (UTF-16 positions); one without replaces the whole text.
 	internal bool change(LspDocument* document, JsonView changes, int version, ulong nowMs)
 	{
+		if (version <= document.version || changes.getType() != JsonType.ARRAY)
+			return false;
+		List<char>* updated = new List<char>() finally delete;
+		updated.addRange(document.view());
 		foreach (JsonView entry in changes.elements())
 		{
 			List<char>* replacement = new List<char>() finally delete;
-			readLspString(entry, "text", replacement);
+			if (!readLspString(entry, "text", replacement))
+				return false;
 			JsonView range = default;
 			if (!findLspProperty(entry, "range", out range))
 			{
-				document.text.clear();
-				document.text.addRange(replacement.view());
+				updated.clear();
+				updated.addRange(replacement.view());
 				continue;
 			}
 			JsonView startPosition = default;
@@ -238,16 +249,23 @@ internal escaped class LspWorkspace
 				|| !readLspInt(startPosition, "line", out startLine) || !readLspInt(startPosition, "character", out startCharacter)
 				|| !readLspInt(endPosition, "line", out endLine) || !readLspInt(endPosition, "character", out endCharacter))
 				return false;
-			const char[] source = document.view();
+			if (startLine < 0 || startCharacter < 0 || endLine < 0 || endCharacter < 0)
+				return false;
+			const char[] source = updated.view();
 			SourceLineIndex* index = SourceLineIndex.begin(source) finally delete;
 			if (index == null)
 				return false;
 			uint start = index.offsetAt(source, { (uint)startLine, (uint)startCharacter });
 			uint end = index.offsetAt(source, { (uint)endLine, (uint)endCharacter });
 			if (end < start)
-				end = start;
-			document.text.removeRange(start, end - start);
-			document.text.addRange(replacement.view(), start);
+				return false;
+			updated.removeRange(start, end - start);
+			updated.addRange(replacement.view(), start);
+		}
+		within (this.allocator)
+		{
+			document.text.clear();
+			document.text.addRange(updated.view());
 		}
 		this.dropFailures(document.path);
 		document.version = version;
@@ -277,7 +295,9 @@ internal escaped class LspWorkspace
 			if (owner == null || owner.current == null && !owner.scheduled && !this.projectHasDocument((uint)index + 1))
 				continue;
 			const char[] directory = Path.directoryNameSpan(owner.buildPath);
-			bool affected = owner.current != null && owner.current.readsFile(path);
+			bool affected = (owner.input != null && owner.input.tracksProjectFile(path))
+				|| (owner.current != null && owner.current.usesProviderFile(path))
+				|| owner.buildPath.compareTo(path) == 0;
 			if (!affected)
 			{
 				List<char>* lock = new List<char>() finally delete;
@@ -291,6 +311,7 @@ internal escaped class LspWorkspace
 			}
 			if (!affected)
 				continue;
+			owner.reload = true;
 			this.schedule((uint)index + 1, nowMs + LSP_DEBOUNCE_MS);
 			scheduled++;
 		}
@@ -321,7 +342,10 @@ internal escaped class LspWorkspace
 			if (before != 0)
 			{
 				if (this.projectHasDocument(before))
+				{
+					this.getProject(before).reload = true;
 					this.schedule(before, nowMs + LSP_DEBOUNCE_MS);
+				}
 				else
 					this.release(before);
 			}
@@ -353,7 +377,10 @@ internal escaped class LspWorkspace
 			if (this.documents.getItem(index).project == project)
 				used = true;
 		if (used)
+		{
+			this.getProject(project).reload = true;
 			this.schedule(project, nowMs);
+		}
 		else
 			this.release(project);
 	}
@@ -395,27 +422,50 @@ internal escaped class LspWorkspace
 	internal void analyze(uint project)
 	{
 		LspProject* owner = this.getProject(project);
-		if (owner == null)
+		if (owner == null || owner.fresh)
 			return;
-		fixed CampCliEditorDocument[LSP_MAX_DOCUMENTS] overrides = default;
-		uint count = 0;
-		for (nuint index = 0; index < this.documents.getLength(); index++)
-		{
-			LspDocument* document = this.documents.getItem(index);
-			overrides[count++] = { document.path, document.view() };
-		}
-		List<char>* log = this.analysisLog;
-		log.clear();
-		ProjectAnalysis* previous = owner.current == null ? null : owner.current.takeAnalysis();
-		CampCliEditorProject* analyzed = within (this.allocator) analyzeCampCliProject(this.service, owner.buildPath,
-			overrides[..count], log.CharWriter, previous);
+		this.analysisLog.clear();
+		owner.fresh = true;
 		within (this.allocator)
 		{
-			delete previous;
-			delete owner.current;
+			delete owner.failure;
+			owner.failure = null;
+			OperationStatus status = OK;
+			if (owner.input == null || owner.reload)
+			{
+				Project* input = openProject(this.service, owner.buildPath, null, out status, out owner.failure);
+				if (input != null)
+				{
+					delete owner.input;
+					owner.input = input;
+					owner.reload = false;
+				}
+			}
+			if (status == OK)
+			{
+				for (nuint index = 0; index < this.documents.getLength() && status == OK; index++)
+				{
+					LspDocument* document = this.documents.getItem(index);
+					DocumentId id;
+					status = owner.input.setText(document.path, document.view(), document.revision, out id);
+					if (status == NOT_FOUND)
+						status = OK;
+				}
+			}
+			if (status == OK)
+			{
+				ProjectAnalysis* next = owner.input.analyzeForEditing(owner.current, true, out status, out owner.failure);
+				if (next != null)
+				{
+					delete owner.current;
+					owner.current = next;
+					owner.analysisGeneration++;
+				}
+			}
+			if (status != OK)
+				this.analysisLog.CharWriter.write($"Camp analysis failed with status {(uint)status}");
+			owner.failed = status != OK;
 		}
-		owner.current = analyzed;
-		owner.fresh = true;
 	}
 
 	/// Returns the build file of the project that [document] belongs to, or an empty text for a document no build file lists.
@@ -426,13 +476,13 @@ internal escaped class LspWorkspace
 	}
 
 	/// Reports whether [test] is declared in [document]: the build's logical path of the document is the test's source file.
-	internal bool documentHoldsTest(LspDocument* document, CompilationTest test)
+	internal bool documentHoldsTest(LspDocument* document, ProjectTestDescription test)
 	{
 		LspProject* owner = this.getProject(document.project);
-		if (owner == null || owner.current == null)
+		if (owner == null || owner.current == null || test.sourcePath.length == 0)
 			return false;
-		const char[] logical = owner.current.findLogicalPath(document.path);
-		return logical.length != 0 && logical.compareTo(test.getSourceFile()) == 0;
+		string path = owner.current.projectSnapshot().physicalPath(test.sourcePath) finally delete;
+		return path != null && path.compareTo(document.path, configured(OS_WINDOWS || OS_MACOSX)) == 0;
 	}
 
 	/// Writes the diagnostics of [document] as the JSON array of an LSP `publishDiagnostics`.
@@ -440,19 +490,19 @@ internal escaped class LspWorkspace
 	{
 		writer.writeArrayStart();
 		LspProject* owner = this.getProject(document.project);
-		ProjectAnalysis* analysis = owner == null || owner.current == null ? null : owner.current.getAnalysis();
-		// A project whose declarations failed has no analysis, only the diagnostics of the failure.
-		CompilerDiagnosticSet* diagnostics = analysis != null ? analysis.getDiagnostics()
-			: owner == null || owner.current == null ? null : owner.current.getDiagnostics();
-		DocumentId id = owner == null || owner.current == null ? (DocumentId)0 : owner.current.findDocument(document.path);
+		ProjectAnalysis* analysis = owner == null || owner.failed ? null : owner.current;
+		const CompilerDiagnosticSet* diagnostics = analysis != null ? analysis.diagnostics()
+			: owner == null ? null : owner.failure;
+		const Project* snapshot = analysis != null ? analysis.projectSnapshot() : owner == null ? null : owner.input;
+		DocumentId id = snapshot == null ? (DocumentId)0 : snapshot.sourceDocumentForPath(document.path);
 		if (diagnostics != null && (uint)id != 0)
 		{
 			const char[] source = document.view();
 			SourceLineIndex* index = SourceLineIndex.begin(source) finally delete;
-			for (uint number = 0; index != null && number < diagnostics.getDiagnosticCount(); number++)
+			for (uint number = 0; index != null && number < diagnostics.count(); number++)
 			{
 				CompilerDiagnostic diagnostic = default;
-				if (diagnostics.getDiagnostic(number, out diagnostic) && diagnostic.primary.document == id)
+				if (diagnostics.read(number, out diagnostic) && diagnostic.primary.document == id)
 					writeLspDiagnostic(writer, diagnostics, number, diagnostic, source, index);
 			}
 		}
@@ -479,11 +529,11 @@ internal escaped class LspWorkspace
 	// Writes a warning for each test of [document] whose signature the runner cannot call.
 	void writeRunnerDiagnostics(JsonWriter* writer, ProjectAnalysis* analysis, LspDocument* document, const char[] source, SourceLineIndex* index)
 	{
-		for (uint ordinal = 0; analysis != null && ordinal < analysis.getTestCount(); ordinal++)
+		for (uint ordinal = 0; analysis != null && ordinal < analysis.testCount(); ordinal++)
 		{
-			CompilationTest test = default;
-			if (analysis.getTest(ordinal, out test) && !test.isRunnable() && this.documentHoldsTest(document, test))
-				writeLspLineDiagnostic(writer, source, index, test.getSourceLine(), 2, "camp.test.notRunnable", "camp",
+			ProjectTestDescription test = default;
+			if (analysis.readTest(ordinal, out test) && !test.runnable && this.documentHoldsTest(document, test))
+				writeLspLineDiagnostic(writer, source, index, test.sourceLine, 2, "camp.test.notRunnable", "camp",
 					"The test runner cannot call this test: write it as `void name(thrown Assertion*)`, optionally with a `within` allocator.");
 		}
 	}
@@ -552,12 +602,24 @@ internal escaped class LspWorkspace
 	/// Imports the test results file at [path]; returns false when it cannot be read or is not a results file.
 	internal bool importTestResultsFile(const char[] path, bool append)
 	{
-		BuildBinaryReadResult input = readBuildBinaryFile(path);
-		finally delete input.bytes;
-		if (input.status != OK)
+		string name = new $"{path}" finally delete;
+		if (name == null)
 			return false;
-		const char[] json = { .elements = (const char*)input.bytes.elements, .length = input.bytes.length };
-		return this.importTestResults(json, append);
+		Std::IoError error = default;
+		FileHandle file = FileHandle.open(name, READ, OPEN_EXISTING, SHARE_READ, catch error);
+		if (error != default)
+			return false;
+		finally file.close();
+		ulong length = file.getLength(catch error);
+		if (error != default || length >= uint.MAX)
+			return false;
+		byte[] bytes = new byte[(nuint)length] finally delete;
+		if (length != 0 && bytes.elements == null)
+			return false;
+		nuint read;
+		file.read(bytes, out read, catch error);
+		return error == default && read == bytes.length
+			&& this.importTestResults({ .elements = (const char*)bytes.elements, .length = read }, append);
 	}
 
 	/// Finds the results file a plain `campc test` wrote for [project]: `NAME.camp-test-results.json` in a folder of
@@ -596,7 +658,7 @@ internal escaped class LspWorkspace
 				}
 			}
 		}
-		catch (IoError listError)
+		catch (Std::IoError listError)
 		{
 		}
 		return found;
@@ -637,33 +699,17 @@ internal escaped class LspWorkspace
 		LspProject* owner = this.getProject(project);
 		if (owner == null)
 			return null;
-		if (owner.current == null || !owner.fresh)
+		if (!owner.fresh && this.projectHasDocument(project))
 			this.analyze(project);
-		return owner.current == null ? null : owner.current.getAnalysis();
-	}
-
-	/// Finds the path of the file of [id] in [project]'s analysis.
-	internal bool findDocumentPath(uint project, DocumentId id, out unscoped const char[] path)
-	{
-		path = default;
-		LspProject* owner = this.getProject(project);
-		if (owner == null || owner.current == null)
-			return false;
-		for (uint index = 0; index < owner.current.getDocumentCount(); index++)
-		{
-			CampCliEditorDocumentPath entry = owner.current.getDocument(index);
-			if (entry.document == id)
-			{
-				path = (unscoped(this))entry.path;
-				return true;
-			}
-		}
-		return false;
+		return owner.failed ? null : owner.current;
 	}
 
 	/// Remembers that [uri] names the projection [document] of [project], for `camp/virtualDocument`.
 	internal void rememberVirtualDocument(const char[] uri, uint project, DocumentId document)
 	{
+		LspProject* owner = this.getProject(project);
+		if (owner == null)
+			return;
 		for (nuint index = 0; index < this.virtualDocuments.getLength(); index++)
 		{
 			LspVirtualDocument* known = this.virtualDocuments.getItem(index);
@@ -671,10 +717,16 @@ internal escaped class LspWorkspace
 			{
 				known.project = project;
 				known.document = document;
+				known.generation = owner.analysisGeneration;
 				return;
 			}
 		}
-		LspVirtualDocument* added = within (this.allocator) new LspVirtualDocument(uri, project, document);
+		if (this.virtualDocuments.getLength() == LSP_MAX_DOCUMENTS)
+		{
+			within (this.allocator) delete this.virtualDocuments.getItem(0);
+			this.virtualDocuments.remove(0);
+		}
+		LspVirtualDocument* added = within (this.allocator) new LspVirtualDocument(uri, project, document, owner.analysisGeneration);
 		if (added != null)
 			this.virtualDocuments.add(added);
 	}
@@ -705,9 +757,14 @@ internal escaped class LspWorkspace
 			return;
 		within (this.allocator)
 		{
+			delete owner.input;
 			delete owner.current;
+			delete owner.failure;
 		}
+		owner.input = null;
 		owner.current = null;
+		owner.failure = null;
+		owner.fresh = false;
 		owner.scheduled = false;
 	}
 
@@ -742,7 +799,7 @@ internal escaped class LspWorkspace
 					count++;
 				}
 			}
-			catch (IoError listError)
+			catch (Std::IoError listError)
 			{
 			}
 			uint chosen = 0;
@@ -752,8 +809,21 @@ internal escaped class LspWorkspace
 				buildPath.addRange(directory);
 				buildPath.add('/');
 				buildPath.addRange(names[index]);
-				if (campCliProjectListsFile(this.service, buildPath.view(), document.path))
+				OperationStatus status;
+				CompilerDiagnosticSet* diagnostics;
+				Project* captured = within (this.allocator) openProject(this.service, buildPath.view(), null,
+					out status, out diagnostics) finally delete;
+				delete diagnostics;
+				if (captured != null && (uint)captured.sourceDocumentForPath(document.path) != 0)
+				{
 					chosen = this.projectOf(buildPath.view());
+					LspProject* owner = this.getProject(chosen);
+					if (owner != null && owner.input == null)
+					{
+						owner.input = captured;
+						captured = null;
+					}
+				}
 			}
 			within (this.allocator)
 				for (uint index = 0; index < count; index++)
@@ -787,7 +857,7 @@ internal escaped class LspWorkspace
 // uninitialized in the bootstrap, so the loop above only filters.
 void writeLspDiagnostic(
 	JsonWriter* writer,
-	CompilerDiagnosticSet* diagnostics,
+	const CompilerDiagnosticSet* diagnostics,
 	uint number,
 	CompilerDiagnostic diagnostic,
 	const char[] source,
@@ -795,14 +865,13 @@ void writeLspDiagnostic(
 	within Allocator* allocator)
 {
 	uint required = 0;
-	diagnostics.formatDiagnostic(number, default, out required);
+	diagnostics.format(number, default, out required);
 	char[] message = new char[required] finally delete;
 	if (required != 0 && message.elements == null)
 		return;
-	if (diagnostics.formatDiagnostic(number, message, out required) != OK)
+	if (diagnostics.format(number, message, out required) != OK)
 		return;
-	List<char>* code = new List<char>() finally delete;
-	writeCompilerDiagnosticCodeName(code.CharWriter, diagnostic.code);
+	char[] code = copyDiagnosticCode(diagnostic.code) finally delete;
 	SourcePosition start = index.positionAt(source, diagnostic.primary.span.start);
 	SourcePosition end = index.positionAt(source, diagnostic.primary.span.start + diagnostic.primary.span.length);
 	writer.writeObjectStart();
@@ -811,7 +880,7 @@ void writeLspDiagnostic(
 	writer.writeName("severity");
 	writer.write(diagnostic.severity == ERROR ? 1 : diagnostic.severity == WARNING ? 2 : 3);
 	writer.writeName("code");
-	writer.write(code.view());
+	writer.write(code);
 	writer.writeName("source");
 	writer.write("camp");
 	writer.writeName("message");
@@ -843,8 +912,8 @@ void writeLspLineDiagnostic(
 	const char[] message)
 {
 	uint zero = line == 0 ? 0 : line - 1;
-	SourcePosition start = index.positionAt(source, index.getLineStart(zero));
-	SourcePosition end = index.positionAt(source, index.getLineEnd(source, zero));
+	SourcePosition start = index.positionAt(source, index.lineStart(zero));
+	SourcePosition end = index.positionAt(source, index.lineEnd(source, zero));
 	writer.writeObjectStart();
 	writer.writeName("range");
 	writeLspRange(writer, start, end);
