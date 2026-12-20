@@ -51,12 +51,17 @@ relocate_camp_runtime() {
 		dependencies="$(camp_macos_dependencies "$file")" || return
 		while IFS= read -r dependency; do
 			[ -n "$dependency" ] || continue
-			replacement="@loader_path/${dependency##*/}"
+			replacement="@rpath/${dependency##*/}"
 			[ "$dependency" = "$replacement" ] || changes+=(-change "$dependency" "$replacement")
 		done <<< "$dependencies"
 		case "$file" in
 			*.dylib) changes+=(-id "@rpath/${file##*/}") ;;
 		esac
+		# Every image searches its own directory, so a library finds its sibling whichever image loads it first, and an
+		# external client only needs an rpath (or the library directory) to link either library.
+		if ! otool -l "$file" | grep -A2 LC_RPATH | grep -q 'path @loader_path '; then
+			changes+=(-add_rpath @loader_path)
+		fi
 		if [ "${#changes[@]}" -ne 0 ]; then
 			install_name_tool "${changes[@]}" "$file" || return
 			codesign --force --sign - "$file" || return

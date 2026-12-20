@@ -133,6 +133,17 @@ rm -rf "$repo_root/lib/std.previous" "$staging"
 # --- the installed result, with no environment variable ----------------------------------------------------------
 env -u CAMP_HOME "$repo_root/bin/$name" run "$check/hello.campbuild" 2>&1 | grep -q 'HELLO WORLD' \
 	|| { echo "build-release: the installed campc did not run Hello World; run it by hand: bin/$name run <project>.campbuild" >&2; exit 1; }
+# The shipped macOS libraries must name each other through @rpath and carry an @loader_path rpath, so an external C client
+# in any directory loads them with a plain -L/-rpath link.
+for library in "$repo_root"/bin/libcamp.dylib "$repo_root"/bin/libwaystone.dylib; do
+	[ -f "$library" ] || continue
+	if otool -L "$library" | tail -n +2 | grep -q '@loader_path/lib'; then
+		echo "build-release: ${library##*/} still names a sibling through @loader_path; external C clients cannot load it" >&2
+		exit 1
+	fi
+	otool -l "$library" | grep -A2 LC_RPATH | grep -q 'path @loader_path ' \
+		|| { echo "build-release: ${library##*/} has no @loader_path rpath" >&2; exit 1; }
+done
 echo "build-release: installed $repo_root/bin/$name ($(cat "$repo_root/bin/campc.stamp"))"
 echo "build-release: installed $repo_root/bin/$lsp_name"
 echo "build-release: installed $repo_root/bin/$dap_name"
