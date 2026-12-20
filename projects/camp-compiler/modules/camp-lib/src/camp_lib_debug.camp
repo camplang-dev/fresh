@@ -141,6 +141,7 @@ internal struct DebugGeneration
 internal struct DebugSourceBreakpoint
 {
 	uint identifier;
+	uint runtimeId;
 	DocumentId document;
 }
 
@@ -152,6 +153,7 @@ internal escaped class DebugProgramCore
 	uint hostTarget;
 	escaped string targetName;
 	escaped DebugDocument[] documents;
+	Table<DebugLinkedDocument> linkedDocuments;
 	escaped ProjectDebugVariable[] variables;
 	escaped ProjectDebugFunction[] functions;
 	escaped ProjectDebugInstruction[] instructions;
@@ -163,6 +165,7 @@ internal escaped class DebugProgramCore
 	nuint owners;
 
 	internal DebugProgramCore(escaped Compilation* compilation, escaped string name, escaped DebugDocument[] documents,
+		escaped Table<DebugLinkedDocument> linkedDocuments,
 		escaped Table<ProjectRuntimeInput> inputs, SourceId lineage, ProjectRevision revision, bool verify,
 		escaped ProjectDebugCapture debug, escaped string testName, uint hostTarget, escaped string targetName, within this.allocator)
 	{
@@ -172,6 +175,7 @@ internal escaped class DebugProgramCore
 		this.hostTarget = hostTarget;
 		this.targetName = targetName;
 		this.documents = documents;
+		this.linkedDocuments = linkedDocuments;
 		this.variables = debug.variables;
 		this.functions = debug.functions;
 		this.instructions = debug.instructions;
@@ -190,6 +194,7 @@ internal escaped class DebugProgramCore
 			delete this.compilation;
 			releaseProjectRuntimeInputs(&this.inputs);
 			releaseProjectDebugDocuments(this.documents);
+			releaseDebugLinkedDocuments(&this.linkedDocuments);
 			releaseProjectDebugVariables(this.variables);
 			releaseProjectDebugFunctions(this.functions);
 			delete this.instructions;
@@ -291,6 +296,13 @@ export escaped class DebugSession
 
 	/// Binds a one-based line in a source document recorded by the root program.
 	export DebugBreakpoint addBreakpoint(this, DocumentId document, uint line)
+		=> this.bindBreakpoint(document, line, false);
+
+	/// Binds the first active Camp statement at a one-based source line in the current source revision.
+	export DebugBreakpoint addStatementBreakpoint(this, DocumentId document, uint line)
+		=> this.bindBreakpoint(document, line, true);
+
+	DebugBreakpoint bindBreakpoint(DocumentId document, uint line, bool statement)
 	{
 		DebugBreakpoint result = { .status = NOT_FOUND, .document = document, .line = line };
 		if ((uint)document == 0 || line == 0)
@@ -303,13 +315,58 @@ export escaped class DebugSession
 		finally this.leave();
 		uint source = this.findSourceFile(document);
 		if (source == 0)
-			return result;
+			return this.bindLinkedBreakpoint(document, line);
 		if (!within (this.allocator) this.breakpoints.reserve(1))
 			return { .status = RESOURCE_LIMIT, .document = document, .line = line };
-		Wstn::RuntimeBreakpoint placed = this.execution.addSourceBreakpoint(source, line);
+		Wstn::RuntimeBreakpoint placed = default;
+		if (statement)
+		{
+			const ProjectDebugInstruction[] rows = this.sourceInstructions(this.currentGeneration);
+			foreach (ProjectDebugInstruction row in rows)
+				if (row.location.statement && row.location.document == document && row.location.line == line
+					&& this.program.isInstructionActive(this.entryModule, row.function, row.pc))
+				{
+					placed = this.execution.addInstructionBreakpoint(row.function, row.pc);
+					break;
+				}
+		}
+		else
+			placed = this.execution.addSourceBreakpoint(source, line);
 		if (placed.identifier != 0)
-			this.breakpoints.items[this.breakpoints.count++] = { placed.identifier, document };
+			this.breakpoints.items[this.breakpoints.count++] = { placed.identifier, placed.identifier, document };
+		if (statement && placed.status == Wstn::WirRuntimeBreakpointStatus.BOUND)
+			placed.line = line;
 		return describeProjectBreakpoint(placed, document, line);
+	}
+
+	DebugBreakpoint bindLinkedBreakpoint(DocumentId document, uint line)
+	{
+		DebugBreakpoint result = { .status = NOT_FOUND, .document = document, .line = line };
+		uint initialCount = this.breakpoints.count;
+		for (uint index = 0; index < this.core.linkedDocuments.count; index++)
+		{
+			const DebugLinkedDocument* linked = this.core.linkedDocuments.at(index);
+			uint module = 0;
+			if (linked.source.document != document || !this.program.findModule(linked.input, out module))
+				continue;
+			if (!within (this.allocator) this.breakpoints.reserve(1))
+			{
+				while (this.breakpoints.count > initialCount)
+					this.execution.removeBreakpoint(this.breakpoints.items[--this.breakpoints.count].runtimeId);
+				return { .status = RESOURCE_LIMIT, .document = document, .line = line };
+			}
+			Wstn::RuntimeBreakpoint placed = this.execution.addModuleSourceBreakpoint(module, linked.sourceFile, line);
+			if (placed.status != Wstn::WirRuntimeBreakpointStatus.BOUND)
+			{
+				if (placed.identifier != 0)
+					this.execution.removeBreakpoint(placed.identifier);
+				continue;
+			}
+			if (result.identifier == 0)
+				result = describeProjectBreakpoint(placed, document, line);
+			this.breakpoints.items[this.breakpoints.count++] = { result.identifier, placed.identifier, document };
+		}
+		return result;
 	}
 
 	/// Resolves a source breakpoint without changing the session. A blank line may move within its function.
@@ -320,8 +377,15 @@ export escaped class DebugSession
 		if (!this.tryEnter())
 			return { .status = BUSY };
 		finally this.leave();
-		if ((uint)document == 0 || this.findSourceFile(document) == 0)
+		if ((uint)document == 0)
 			return { OK, DebugBreakpointDisposition.NO_DOCUMENT, line };
+		if (this.findSourceFile(document) == 0)
+		{
+			for (uint index = 0; index < this.core.linkedDocuments.count; index++)
+				if (this.core.linkedDocuments.items[index].source.document == document)
+					return { OK, DebugBreakpointDisposition.EXACT, line };
+			return { OK, DebugBreakpointDisposition.NO_DOCUMENT, line };
+		}
 		const ProjectDebugInstruction[] rows = this.sourceInstructions(this.currentGeneration);
 		DebugBreakpointDisposition exact = this.breakpointDisposition(rows, document, line);
 		if (exact == DebugBreakpointDisposition.EXACT || exact == DebugBreakpointDisposition.INACTIVE)
@@ -384,7 +448,7 @@ export escaped class DebugSession
 			if (source.identifier != identifier)
 				continue;
 			Wstn::RuntimeBreakpoint current;
-			if (this.execution.readBreakpoint(identifier, out current))
+			if (this.execution.readBreakpoint(source.runtimeId, out current))
 				return describeProjectBreakpoint(current, source.document, 0);
 			break;
 		}
@@ -397,10 +461,10 @@ export escaped class DebugSession
 		if (!this.tryEnter())
 			return 0;
 		finally this.leave();
-		uint identifier = this.execution.stopBreakpoint(stop);
-		for (uint index = 0; identifier != 0 && index < this.breakpoints.count; index++)
-			if (this.breakpoints.items[index].identifier == identifier)
-				return identifier;
+		uint hit = this.execution.stopBreakpoint(stop);
+		for (uint index = 0; hit != 0 && index < this.breakpoints.count; index++)
+			if (this.breakpoints.items[index].runtimeId == hit)
+				return this.breakpoints.items[index].identifier;
 		return 0;
 	}
 
@@ -440,12 +504,13 @@ export escaped class DebugSession
 		{
 			if (item.document != document || item.path == null)
 				continue;
-			const char[] text = physical && item.physicalPath != null ? (const char[])item.physicalPath : item.path;
-			required = text.length;
-			if (destination.length < required)
-				return BUFFER_TOO_SMALL;
-			text.copyTo<char>(destination[..required]);
-			return OK;
+			return copyDebugDocumentPath(item, physical, destination, out required);
+		}
+		for (uint index = 0; index < this.core.linkedDocuments.count; index++)
+		{
+			const DebugLinkedDocument* item = this.core.linkedDocuments.at(index);
+			if (item.source.document == document)
+				return copyDebugDocumentPath(item.source, physical, destination, out required);
 		}
 		return NOT_FOUND;
 	}
@@ -461,10 +526,14 @@ export escaped class DebugSession
 		const char[] directory = length <= working.length ? working[..length] : default;
 		string absolute = lexicalBuildFilePath(directory, path) finally delete;
 		foreach (DebugDocument item in this.sourceDocuments(this.currentGeneration))
-			if ((item.path != null && item.path.compareTo(path, configured(OS_WINDOWS)) == 0)
-				|| (absolute != null && item.physicalPath != null
-					&& item.physicalPath.compareTo(absolute, configured(OS_WINDOWS)) == 0))
+			if (debugDocumentMatches(item, path, absolute))
 				return item.document;
+		for (uint index = 0; index < this.core.linkedDocuments.count; index++)
+		{
+			const DebugLinkedDocument* item = this.core.linkedDocuments.at(index);
+			if (debugDocumentMatches(item.source, path, absolute))
+				return item.source.document;
+		}
 		return (DocumentId)0;
 	}
 
@@ -519,15 +588,20 @@ export escaped class DebugSession
 		if (!this.tryEnter())
 			return false;
 		finally this.leave();
-		if (!this.execution.removeBreakpoint(identifier))
-			return false;
-		for (uint index = 0; index < this.breakpoints.count; index++)
-			if (this.breakpoints.items[index].identifier == identifier)
+		bool removed = false;
+		uint index = 0;
+		while (index < this.breakpoints.count)
+		{
+			DebugSourceBreakpoint current = this.breakpoints.items[index];
+			if (current.identifier == identifier)
 			{
+				removed = this.execution.removeBreakpoint(current.runtimeId) || removed;
 				this.breakpoints.items[index] = this.breakpoints.items[--this.breakpoints.count];
-				break;
 			}
-		return true;
+			else
+				index++;
+		}
+		return removed;
 	}
 
 	/// Requests a cooperative pause at the next safe point.
@@ -603,6 +677,13 @@ export escaped class DebugSession
 			&& this.execution.stopBreakpoint(stopped.stopId) == entry.identifier)
 			reason = DebugStopReason.ENTRY;
 		DocumentId document = this.sourceDocument(stopped.module, stopped.generation, stopped.sourceFile);
+		DebugSourceLocation source = this.statementLocation(stopped);
+		if ((uint)source.document != 0)
+		{
+			document = source.document;
+			stopped.line = source.line;
+			stopped.column = source.column;
+		}
 		this.releaseUnusedGenerations();
 		return { status, reason, stopped.stopId, stopped.module, stopped.generation,
 			document, stopped.line, stopped.column, stopped.runtime.returnValue, output.error };
@@ -960,8 +1041,8 @@ export escaped class DebugSession
 			Wstn::RuntimeReplacementIssue[] runtimeIssues = new Wstn::RuntimeReplacementIssue[issues.length] finally delete;
 			if (issues.length != 0 && runtimeIssues.elements == null)
 				return result;
-			Wstn::RuntimeReplacement replaced = this.program.replaceCode(this.entryModule, image, candidate.core.inputs.at(0).facts,
-				candidate.core.verify, runtimeIssues);
+			Wstn::RuntimeReplacement replaced = this.program.replaceCodeWithExternalSourceMap(this.entryModule, image,
+				candidate.core.inputs.at(0).facts, candidate.core.verify, runtimeIssues);
 			result.status = projectDebugReplacementStatus(replaced.status);
 			result.replacedFunctions = replaced.replacedFunctions;
 			result.issueCount = replaced.issueCount;
@@ -969,17 +1050,28 @@ export escaped class DebugSession
 			for (uint index = 0; index < result.issuesWritten; index++)
 				issues[index] = { (DebugReplacementIssueKind)(uint)runtimeIssues[index].kind,
 					runtimeIssues[index].function, runtimeIssues[index].entity };
-			if (result.status == REPLACED)
+			bool refreshed = result.status == NO_CHANGE
+				&& !sameProjectDebugSource(this.sourceDocuments(this.currentGeneration), candidate.core.documents);
+			if (result.status == REPLACED || refreshed)
 			{
-				this.currentGeneration = replaced.generation;
-				result.generation = replaced.generation;
-				this.generations.items[this.generations.count++] = { replaced.generation, documents, variables, functions, instructions,
-					valueMetadata };
+				if (!refreshed)
+					this.currentGeneration = replaced.generation;
+				result.status = REPLACED;
+				result.generation = this.currentGeneration;
+				DebugGeneration generation = { this.currentGeneration, documents, variables, functions, instructions, valueMetadata };
+				uint index = this.generationIndex(this.currentGeneration);
+				if (index < this.generations.count)
+					this.releaseGeneration(this.generations.items[index]);
+				else
+					this.generations.count++;
+				this.generations.items[index] = generation;
 				kept = true;
-				for (uint index = 0; index < this.breakpoints.count; index++)
+				for (uint breakpointIndex = 0; breakpointIndex < this.breakpoints.count; breakpointIndex++)
 				{
-					DebugSourceBreakpoint breakpoint = this.breakpoints.items[index];
-					this.execution.rebindSourceBreakpoint(breakpoint.identifier, this.findSourceFile(breakpoint.document));
+					DebugSourceBreakpoint breakpoint = this.breakpoints.items[breakpointIndex];
+					uint source = this.findSourceFile(breakpoint.document);
+					if (source != 0)
+						this.execution.rebindSourceBreakpoint(breakpoint.runtimeId, source);
 				}
 				this.releaseUnusedGenerations();
 			}
@@ -1034,63 +1126,84 @@ export escaped class DebugSession
 
 	scoped(this) const DebugGeneration* findGeneration(const this, uint generation)
 	{
+		uint index = this.generationIndex(generation);
+		return index == this.generations.count ? null : this.generations.at(index);
+	}
+
+	uint generationIndex(const this, uint generation)
+	{
 		for (uint index = 0; index < this.generations.count; index++)
-		{
-			const DebugGeneration* entry = this.generations.at(index);
-			if (entry.identifier == generation)
-				return entry;
-		}
-		return null;
+			if (this.generations.items[index].identifier == generation)
+				return index;
+		return this.generations.count;
 	}
 
 	scoped(this) const ProjectDebugVariable[] sourceVariables(const this, uint generation)
 	{
-		if (generation <= 1)
-			return this.core.variables;
 		const DebugGeneration* retained = this.findGeneration(generation);
-		return retained == null ? default : retained.variables;
+		return retained != null ? retained.variables : generation <= 1 ? this.core.variables : default;
 	}
 
 	scoped(this) const DebugDocument[] sourceDocuments(const this, uint generation)
 	{
-		if (generation <= 1)
-			return this.core.documents;
 		const DebugGeneration* retained = this.findGeneration(generation);
-		return retained == null ? default : retained.documents;
+		return retained != null ? retained.documents : generation <= 1 ? this.core.documents : default;
 	}
 
 	scoped(this) const ProjectDebugInstruction[] sourceInstructions(const this, uint generation)
 	{
-		if (generation <= 1)
-			return this.core.instructions;
 		const DebugGeneration* retained = this.findGeneration(generation);
-		return retained == null ? default : retained.instructions;
+		return retained != null ? retained.instructions : generation <= 1 ? this.core.instructions : default;
 	}
 
 	scoped(this) const ProjectDebugFunction[] sourceFunctions(const this, uint generation)
 	{
-		if (generation <= 1)
-			return this.core.functions;
 		const DebugGeneration* retained = this.findGeneration(generation);
-		return retained == null ? default : retained.functions;
+		return retained != null ? retained.functions : generation <= 1 ? this.core.functions : default;
 	}
 
 	ProjectDebugValueMetadata* sourceValueMetadata(const this, uint generation)
 	{
-		if (generation <= 1)
-			return this.core.valueMetadata;
 		const DebugGeneration* retained = this.findGeneration(generation);
-		return retained == null ? null : retained.valueMetadata;
+		return retained != null ? retained.valueMetadata : generation <= 1 ? this.core.valueMetadata : null;
 	}
 
 	DocumentId sourceDocument(const this, uint module, uint generation, uint sourceFile)
 	{
-		if (module != this.entryModule || sourceFile == 0)
+		if (sourceFile == 0)
 			return (DocumentId)0;
+		if (module != this.entryModule)
+		{
+			for (uint index = 0; index < this.core.linkedDocuments.count; index++)
+			{
+				const DebugLinkedDocument* item = this.core.linkedDocuments.at(index);
+				uint actual;
+				if (item.sourceFile == sourceFile && this.program.findModule(item.input, out actual) && actual == module)
+					return item.source.document;
+			}
+			return (DocumentId)0;
+		}
 		const DebugDocument[] documents = this.sourceDocuments(generation);
 		return sourceFile > documents.length ? (DocumentId)0 : documents[sourceFile - 1].document;
 	}
 
+}
+
+bool debugDocumentMatches(DebugDocument document, const char[] logical, string physical)
+{
+	return (document.path != null && document.path.compareTo(logical, configured(OS_WINDOWS)) == 0)
+		|| (physical != null && document.physicalPath != null
+			&& document.physicalPath.compareTo(physical, configured(OS_WINDOWS)) == 0);
+}
+
+OperationStatus copyDebugDocumentPath(DebugDocument document, bool physical, char[] destination, out nuint required)
+{
+	const char[] text = physical && document.physicalPath != null ? (const char[])document.physicalPath : document.path;
+	required = text.length;
+	if (destination.length < required)
+		return BUFFER_TOO_SMALL;
+	text.copyTo<char>(destination[..required]);
+	return OK;
 }
 
 DebugBreakpoint describeProjectBreakpoint(Wstn::RuntimeBreakpoint placed, DocumentId document, uint line)
