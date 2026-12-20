@@ -1,0 +1,148 @@
+namespace Camp;
+
+// The native providers a saved program's modules record in `camp.imports`, decided on the host from each module's own
+// flags and the host target's facts, as `campc run` decides them. The providers serve the `extern` calls an image names
+// by alias, such as the C library calls of the standard library.
+
+inline uint LIB_MAX_NATIVE_IMPORTS = 32;
+
+bool appendNativeImportText(char[] storage, uint* cursor, const char[] text)
+{
+	if (*cursor + text.length > storage.length)
+		return false;
+	for (nuint index = 0; index < text.length; index++)
+		storage[(*cursor)++] = text[index];
+	return true;
+}
+
+bool appendNativeImportBytes(char[] storage, uint* cursor, const byte[] text)
+{
+	if (*cursor + text.length > storage.length)
+		return false;
+	for (nuint index = 0; index < text.length; index++)
+		storage[(*cursor)++] = (char)text[index];
+	return true;
+}
+
+bool nativeImportTextEquals(const char[] left, const char[] right) => left.compareTo(right) == 0;
+
+// Gives the file the host loader opens for the logical library [name]: `c`, `m` and `kernel32` are the loader's own names
+// and any other name is the platform's file name for it.
+bool logicalNativeImportPath(ResolvedTarget* target, const char[] name, char[] storage, uint* cursor,
+	out scoped(name, storage) const char[] path)
+{
+	path = name;
+	if (!buildNativeImportIsLogical(name) || (name.length == 1 && (name[0] == 'c' || name[0] == 'm'))
+		|| nativeImportTextEquals(name, "kernel32"))
+		return true;
+	bool windows = target.isFactEnabled("OS_WINDOWS");
+	uint start = *cursor;
+	if ((!windows && !appendNativeImportText(storage, cursor, "lib")) || !appendNativeImportText(storage, cursor, name)
+		|| !appendNativeImportText(storage, cursor, windows ? ".dll" : target.isFactEnabled("SYSABI_DARWIN") ? ".dylib" : ".so"))
+		return false;
+	path = storage[start..*cursor];
+	return true;
+}
+
+/// Opens the native providers that the loaded modules of [inputs] record and gives them to [execution].
+internal OperationStatus applyRecordedNativeImports(Table<ProjectRuntimeInput>* inputs, ResolvedTarget* target,
+	Wstn::RuntimeExecution* execution, within allocator)
+{
+	TargetCatalog* catalog = target.getCatalog();
+	if (catalog == null)
+		return OK;
+	uint factCount = catalog.getFactCount();
+	if (factCount > 128)
+		return RESOURCE_LIMIT;
+	fixed TargetFactDescriptor[128] facts = default;
+	fixed ConfigurationAtomValueInput[128] values = default;
+	fixed ConfigurationImportedAtomInput[128] importedAtoms = default;
+	for (uint index = 0; index < factCount; index++)
+	{
+		if (!catalog.getFact(index, out facts[index]))
+			return INCOMPATIBLE;
+		const char[] name = facts[index].name.characters[..facts[index].name.length];
+		importedAtoms[index] = { name };
+		values[index] = { name, target.isFactEnabled(name) };
+	}
+	fixed Wstn::RuntimeNativeImport[LIB_MAX_NATIVE_IMPORTS] providers = default;
+	uint providerCount = 0;
+	fixed char[8192] text = default;
+	uint cursor = 0;
+	for (uint input = 0; input < inputs.count; input++)
+	{
+		const ProjectRuntimeInput* source = inputs.at(input);
+		CampMetadataAccess access;
+		OperationStatus opened = openCampMetadataAccess(source.image, false, out access, false);
+		finally access.release();
+		if (opened != OK || access.reader.getImportCount() == 0)
+			continue;
+		CampMetadataReader* reader = &access.reader;
+		fixed ConfigurationDefinitionInput[256] definitions = default;
+		uint definitionCount = 0;
+		uint flagCount = reader.getFlagCount();
+		if (flagCount > definitions.length)
+			return RESOURCE_LIMIT;
+		for (uint row = 1; row <= flagCount; row++)
+		{
+			CampMetadataFlagView flag;
+			if (!reader.flagAt(row, out flag))
+				return INCOMPATIBLE;
+			uint start = cursor;
+			if (!appendNativeImportBytes(text, &cursor, flag.getName()) || !appendNativeImportText(text, &cursor, "=")
+				|| !appendNativeImportBytes(text, &cursor, flag.getActiveFormula()))
+				return RESOURCE_LIMIT;
+			definitions[definitionCount++] = { ConfigurationDefinitionKind.DECLARE, text[start..cursor],
+				default, default, default, COMMAND_LINE };
+		}
+		ConfigurationResolveResult resolved = resolveConfiguration(definitions[..definitionCount], importedAtoms[..factCount]);
+		if (!resolved.succeeded())
+			return INCOMPATIBLE;
+		ResolvedConfiguration* configuration = resolved.configuration;
+		finally delete configuration;
+		for (uint row = 1; row <= reader.getImportCount(); row++)
+		{
+			CampMetadataImportView line;
+			if (!reader.importAt(row, out line))
+				return INCOMPATIBLE;
+			uint start = cursor;
+			if (!appendNativeImportBytes(text, &cursor, line.getCondition()))
+				return RESOURCE_LIMIT;
+			bool selected = true;
+			if (!configuration.evaluateNativeImportCondition(text[start..cursor], values[..factCount], false, out selected))
+				return INCOMPATIBLE;
+			if (!selected)
+				continue;
+			start = cursor;
+			if (!appendNativeImportBytes(text, &cursor, line.getAlias()))
+				return RESOURCE_LIMIT;
+			const char[] providerAlias = text[start..cursor];
+			start = cursor;
+			if (!appendNativeImportBytes(text, &cursor, line.getLibrary()))
+				return RESOURCE_LIMIT;
+			const char[] library = text[start..cursor];
+			// A line the program has no way to resolve here is an error, as `campc run` reports it.
+			if (line.isPath() || library.length == 0)
+				return INCOMPATIBLE;
+			const char[] path = default;
+			if (!logicalNativeImportPath(target, library, text, &cursor, out path))
+				return RESOURCE_LIMIT;
+			uint bound = providerCount;
+			for (uint existing = 0; existing < providerCount; existing++)
+				if (nativeImportTextEquals(providers[existing].name, providerAlias))
+					bound = existing;
+			if (bound < providerCount)
+			{
+				if (!nativeImportTextEquals(providers[bound].path, path))
+					return INCOMPATIBLE;
+				continue;
+			}
+			if (providerCount == providers.length)
+				return RESOURCE_LIMIT;
+			providers[providerCount++] = { providerAlias, path };
+		}
+	}
+	if (providerCount != 0 && !execution.useNativeImports(providers[..providerCount]))
+		return NOT_FOUND;
+	return OK;
+}
