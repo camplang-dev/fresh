@@ -1,0 +1,280 @@
+namespace Camp;
+
+/// Names one native library provider a program runs on: the alias its native calls use and the file the host loader opens.
+public struct CampNativeImportProvider
+{
+	const char[] name;
+	const char[] path;
+}
+
+/// Reports whether a native library can be opened on the host. Selection asks it once for each provider it adds.
+public newtype CampNativeImportProbe: delegate bool(const char[] name, const char[] path);
+
+/// Says why [selectCampRecordedNativeImports] stopped. The texts are borrowed from the storage it was given.
+public enum CampRecordedImportFailureKind: byte
+{
+	NONE,
+	/// The host's facts, the module's flags or its import lines cannot be read.
+	UNREADABLE,
+	/// The module's flags cannot be resolved into a configuration.
+	FLAGS_UNRESOLVED,
+	/// The condition of a line cannot be decided on this host.
+	CONDITION_UNDECIDED,
+	/// A line has an alias and no library, because its build named a file that nobody supplies.
+	NO_LIBRARY,
+	/// The providers or the text storage are full.
+	TOO_MANY,
+	/// A second module binds an alias to a different library; [provider] is the index of the first binding.
+	CONFLICT,
+	/// The host cannot open the library of the line.
+	LIBRARY_NOT_FOUND,
+}
+
+/// Locates a text a selection copied into its storage.
+public struct CampRecordedImportText
+{
+	uint start;
+	uint length;
+
+	/// Returns the text in the storage the selection was given.
+	public scoped(storage) const char[] of(const char[] storage) => storage[this.start..this.start + this.length];
+}
+
+/// Describes the line a selection stopped at. Its texts are in the storage the selection was given.
+public struct CampRecordedImportFailure
+{
+	CampRecordedImportFailureKind kind;
+	uint provider;
+	CampRecordedImportText providerAlias;
+	CampRecordedImportText condition;
+	CampRecordedImportText library;
+	CampRecordedImportText path;
+
+	public bool failed() => this.kind != CampRecordedImportFailureKind.NONE;
+}
+
+// Names the file the host loader opens for the logical library [name]: `c`, `m` and `kernel32` are the loader's own
+// names for the host C and math libraries and the Windows system library, and any other name is the platform's file
+// name for it, found in the loader's standard search path only.
+public bool campLogicalLibraryPath(ResolvedTarget* target, const char[] name, char[] storage, uint* cursor,
+	out scoped(name, storage) const char[] path)
+{
+	path = name;
+	if (!buildNativeImportIsLogical(name)
+		|| (name.length == 1 && (name[0] == 'c' || name[0] == 'm')) || name.compareTo("kernel32") == 0)
+		return true;
+	bool windows = target.isFactEnabled("OS_WINDOWS");
+	uint start = *cursor;
+	if (!windows && !campAppendText(storage, cursor, "lib"))
+		return false;
+	if (!campAppendText(storage, cursor, name)
+		|| !campAppendText(storage, cursor, windows ? ".dll" : target.isFactEnabled("SYSABI_DARWIN") ? ".dylib" : ".so"))
+		return false;
+	path = storage[start..*cursor];
+	return true;
+}
+
+/// Appends [text] to [storage] at [cursor]; false when it does not fit.
+public bool campAppendText(char[] storage, uint* cursor, const char[] text)
+{
+	if (*cursor + text.length > storage.length)
+		return false;
+	for (nuint index = 0; index < text.length; index++)
+		storage[(*cursor)++] = text[index];
+	return true;
+}
+
+bool campAppendBytes(char[] storage, uint* cursor, const byte[] text)
+{
+	if (*cursor + text.length > storage.length)
+		return false;
+	for (nuint index = 0; index < text.length; index++)
+		storage[(*cursor)++] = (char)text[index];
+	return true;
+}
+
+/// Adds the lines of the `camp.imports` of [reader] that [target] selects to [providers].
+/// @remarks The module's flags, each with the formula in force when it was built, are the flags the line conditions
+/// name. A provider the command line binds (the first [consumerCount] of [providers]) or an earlier line already
+/// serves an alias: the line is skipped, or with [rejectConflicts] a different library for it is a CONFLICT. Names and
+/// paths are copied into [text] at [cursor]. [probe] is asked once for each provider added.
+public bool selectCampRecordedNativeImports(
+	TargetCatalog* catalog,
+	ResolvedTarget* target,
+	CampMetadataReader* reader,
+	CampNativeImportProvider[] providers,
+	uint* count,
+	uint consumerCount,
+	unscoped(providers) char[] text,
+	uint* cursor,
+	bool rejectConflicts,
+	out CampRecordedImportFailure failure,
+	CampNativeImportProbe probe = default,
+	within allocator)
+{
+	failure = default;
+	uint factCount = catalog == null || target == null ? 0 : catalog.getFactCount();
+	if (target == null || factCount > 128)
+	{
+		failure.kind = UNREADABLE;
+		return false;
+	}
+	fixed TargetFactDescriptor[128] facts = default;
+	fixed ConfigurationAtomValueInput[128] values = default;
+	fixed ConfigurationImportedAtomInput[128] importedAtoms = default;
+	for (uint index = 0; index < factCount; index++)
+	{
+		if (!catalog.getFact(index, out facts[index]))
+		{
+			failure.kind = UNREADABLE;
+			return false;
+		}
+		const char[] name = facts[index].name.characters[..facts[index].name.length];
+		importedAtoms[index] = { name };
+		values[index] = { name, target.isFactEnabled(name) };
+	}
+	fixed ConfigurationDefinitionInput[256] definitions = default;
+	uint definitionCount = 0;
+	uint flagCount = reader.getFlagCount();
+	if (flagCount > definitions.length)
+	{
+		failure.kind = UNREADABLE;
+		return false;
+	}
+	nuint required = 0;
+	for (uint index = 1; index <= flagCount; index++)
+	{
+		CampMetadataFlagView flag;
+		if (!reader.flagAt(index, out flag))
+		{
+			failure.kind = UNREADABLE;
+			return false;
+		}
+		required += flag.getName().length + flag.getActiveFormula().length + 1;
+	}
+	char[] flagText = default;
+	finally delete flagText;
+	if (required != 0)
+	{
+		flagText = new char[required];
+		if (flagText.elements == null)
+		{
+			failure.kind = TOO_MANY;
+			return false;
+		}
+	}
+	uint flagCursor = 0;
+	for (uint index = 1; index <= flagCount; index++)
+	{
+		CampMetadataFlagView flag;
+		if (!reader.flagAt(index, out flag))
+		{
+			failure.kind = UNREADABLE;
+			return false;
+		}
+		uint start = flagCursor;
+		campAppendBytes(flagText, &flagCursor, flag.getName());
+		campAppendText(flagText, &flagCursor, "=");
+		campAppendBytes(flagText, &flagCursor, flag.getActiveFormula());
+		definitions[definitionCount++] = { ConfigurationDefinitionKind.DECLARE, flagText[start..flagCursor],
+			default, default, default, COMMAND_LINE };
+	}
+	ConfigurationResolveResult resolved = resolveConfiguration(definitions[..definitionCount], importedAtoms[..factCount]);
+	if (!resolved.succeeded())
+	{
+		failure.kind = FLAGS_UNRESOLVED;
+		return false;
+	}
+	ResolvedConfiguration* configuration = resolved.configuration;
+	finally delete configuration;
+	uint rows = reader.getImportCount();
+	for (uint row = 1; row <= rows; row++)
+	{
+		CampMetadataImportView line;
+		if (!reader.importAt(row, out line))
+		{
+			failure.kind = UNREADABLE;
+			return false;
+		}
+		uint start = *cursor;
+		if (!campAppendBytes(text, cursor, line.getCondition()))
+		{
+			failure.kind = TOO_MANY;
+			return false;
+		}
+		const char[] condition = text[start..*cursor];
+		bool selected = true;
+		if (!configuration.evaluateNativeImportCondition(condition, values[..factCount], false, out selected))
+		{
+			failure.kind = CONDITION_UNDECIDED;
+			failure.condition = { start, *cursor - start };
+			return false;
+		}
+		if (!selected)
+			continue;
+		start = *cursor;
+		uint aliasStart = start;
+		if (!campAppendBytes(text, cursor, line.getAlias()))
+		{
+			failure.kind = TOO_MANY;
+			return false;
+		}
+		const char[] providerAlias = text[start..*cursor];
+		uint aliasEnd = *cursor;
+		start = *cursor;
+		if (!campAppendBytes(text, cursor, line.getLibrary()))
+		{
+			failure.kind = TOO_MANY;
+			return false;
+		}
+		const char[] library = text[start..*cursor];
+		failure.providerAlias = { aliasStart, aliasEnd - aliasStart };
+		failure.library = { aliasEnd, *cursor - aliasEnd };
+		uint bound = *count;
+		for (uint existing = 0; existing < *count; existing++)
+			if (providers[existing].name.compareTo(providerAlias) == 0)
+				bound = existing;
+		if (bound < consumerCount || bound < *count && !rejectConflicts)
+			continue;
+		if (line.isPath() || library.length == 0)
+		{
+			failure.kind = NO_LIBRARY;
+			return false;
+		}
+		if (bound == *count && *count == providers.length)
+		{
+			failure.kind = TOO_MANY;
+			return false;
+		}
+		const char[] path = default;
+		if (!campLogicalLibraryPath(target, library, text, cursor, out path))
+		{
+			failure.kind = TOO_MANY;
+			return false;
+		}
+		// A name that needs no decoration is the library's own text, which the image's metadata owns; keep a copy.
+		uint pathStart = *cursor;
+		if (!campAppendText(text, cursor, path))
+		{
+			failure.kind = TOO_MANY;
+			return false;
+		}
+		path = text[pathStart..*cursor];
+		failure.path = { pathStart, *cursor - pathStart };
+		if (bound < *count)
+		{
+			if (providers[bound].path.compareTo(path) == 0)
+				continue;
+			failure.kind = CONFLICT;
+			failure.provider = bound;
+			return false;
+		}
+		if (probe != default && !probe(providerAlias, path))
+		{
+			failure.kind = LIBRARY_NOT_FOUND;
+			return false;
+		}
+		providers[(*count)++] = { providerAlias, path };
+	}
+	return true;
+}
