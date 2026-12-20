@@ -5,16 +5,6 @@ internal OperationStatus publishProjectCTree(const Project* project, const Build
 {
 	if (options != null && options.output.length != 0)
 		return INVALID_ARGUMENT;
-	OperationStatus status;
-	CompilerDiagnosticSet* diagnostics;
-	BuildArtifact artifact = options == null ? project.requestedArtifact : options.artifact;
-	ProjectCompilationOptions request = { .artifact = artifact, .verify = project.verifyOutput || (options != null && options.verify) };
-	result.compilation = compileCapturedProject(project, out status, out diagnostics, request);
-	result.errors = diagnostics;
-	if (status != OK)
-		return status;
-	if (result.compilation.programImage() == null)
-		return INCOMPLETE;
 	const char[] name = buildDeclaredModuleName(project.graph, project.rootModule);
 	if (name.length == 0)
 		return INVALID_ARGUMENT;
@@ -25,36 +15,12 @@ internal OperationStatus publishProjectCTree(const Project* project, const Build
 	uint folderLength = 3;
 	if (!appendBuildArtifactFlags(folder[..], &folderLength, project.configuration))
 		return RESOURCE_LIMIT;
-	result.product = new $"{root}/{folder[..folderLength]}/{name}";
+	if (projectUsesDirectOutput(project))
+		result.product = new $"{root}/build/{folder[..folderLength]}/{name}";
+	else
+		result.product = new $"{root}/{folder[..folderLength]}/{name}";
 	if (result.product == null)
 		return RESOURCE_LIMIT;
-	Wstn::AotDeliveryRequest* delivery = Wstn::AotDeliveryRequest.begin() finally delete;
-	if (delivery == null)
-		return RESOURCE_LIMIT;
-	status = addProjectNativeImage(delivery, name, result.compilation.programImage());
-	if (status != OK)
-		return status;
-	ProjectProviderSet* providers = result.compilation.providers;
-	for (uint index = 0; providers != null && index < providers.visibleCount(); index++)
-	{
-		const ProjectProvider* provider = providers.visibleAt(index);
-		if (provider.apiOnly || provider.apiReference || provider.metadataOnly)
-			continue;
-		status = addProjectNativeImage(delivery, provider.name, provider.image);
-		if (status != OK)
-			return status;
-	}
-	uint entry = result.compilation.entryFunction();
-	Wstn::TargetAotArtifactKind kind = artifact == BuildArtifact.SHARED_LIBRARY ? Wstn::TargetAotArtifactKind.SHARED_LIBRARY
-		: entry == 0 ? Wstn::TargetAotArtifactKind.STATIC_LIBRARY : Wstn::TargetAotArtifactKind.EXECUTABLE;
-	Wstn::AotDeliveryOptions deliveryOptions = { .entryFunction = entry, .artifact = kind, .name = campNativeDeliveryText(name) };
-	delivery.setCatalog(project.core.borrowWaystoneCatalog());
-	delivery.setOptions(&deliveryOptions);
-	return replaceProjectCTree(delivery, result);
-}
-
-OperationStatus replaceProjectCTree(Wstn::AotDeliveryRequest* delivery, BuildResult* result, within allocator)
-{
 	string parent = buildFileParentPath(result.product) finally delete;
 	if (parent == null)
 		return RESOURCE_LIMIT;
@@ -72,6 +38,70 @@ OperationStatus replaceProjectCTree(Wstn::AotDeliveryRequest* delivery, BuildRes
 	if (!tryHoldBuildCache(lockPath, out lock))
 		return BUSY;
 	finally lock.close();
+
+	BuildArtifact artifact = options != null && options.artifact != BuildArtifact.DEFAULT
+		? options.artifact : project.artifactKind();
+	ProjectCompilationOptions request = { .artifact = artifact, .verify = project.verifyOutput || (options != null && options.verify) };
+	CompilerDiagnosticSet* diagnostics = createCompilerDiagnosticSet();
+	if (diagnostics == null)
+		return RESOURCE_LIMIT;
+	OperationStatus status;
+	ProjectProviderSet* providers = loadProjectProviders(project, request.verify, null, &diagnostics.store, out status);
+	fixed char[64] fingerprint;
+	bool reusable = status == OK && providers != null && fingerprintPortableBuild(project, providers, artifact, fingerprint[..]);
+	if (reusable && (options == null || !options.rebuild) && reuseProjectCTree(result.product, fingerprint[..]))
+	{
+		delete providers;
+		delete diagnostics;
+		result.reused = true;
+		return OK;
+	}
+	result.compilation = compileProjectWithProviders(project, (escaped ProjectProviderSet*)providers,
+		(escaped CompilerDiagnosticSet*)diagnostics, status, out diagnostics, out status, request);
+	result.errors = diagnostics;
+	if (status != OK)
+		return status;
+	if (result.compilation.programImage() == null)
+		return INCOMPLETE;
+	Wstn::AotDeliveryRequest* delivery = Wstn::AotDeliveryRequest.begin() finally delete;
+	if (delivery == null)
+		return RESOURCE_LIMIT;
+	status = addProjectNativeImage(delivery, name, result.compilation.programImage());
+	if (status != OK)
+		return status;
+	providers = result.compilation.providers;
+	for (uint index = 0; providers != null && index < providers.visibleCount(); index++)
+	{
+		const ProjectProvider* provider = providers.visibleAt(index);
+		if (provider.apiOnly || provider.apiReference || provider.metadataOnly)
+			continue;
+		status = addProjectNativeImage(delivery, provider.name, provider.image);
+		if (status != OK)
+			return status;
+	}
+	uint entry = result.compilation.entryFunction();
+	Wstn::TargetAotArtifactKind kind = artifact == BuildArtifact.SHARED_LIBRARY ? Wstn::TargetAotArtifactKind.SHARED_LIBRARY
+		: entry == 0 ? Wstn::TargetAotArtifactKind.STATIC_LIBRARY : Wstn::TargetAotArtifactKind.EXECUTABLE;
+	Wstn::AotDeliveryOptions deliveryOptions = { .entryFunction = entry, .artifact = kind, .name = campNativeDeliveryText(name) };
+	delivery.setCatalog(project.core.borrowWaystoneCatalog());
+	delivery.setOptions(&deliveryOptions);
+	return replaceProjectCTree(delivery, result, parent, reusable ? fingerprint[..] : default);
+}
+
+bool reuseProjectCTree(string product, const char[] fingerprint, within allocator)
+{
+	if (!FileSystem.isDirectory(product, noFollow: true))
+		return false;
+	string stamp = new $"{product}/stamp" finally delete;
+	fixed char[64] digest;
+	return stamp != null && readProjectBuildReceipt(stamp, "camp-c-tree 1\n", fingerprint, digest[..])
+		&& Wstn::verifyAotDeliveryTree(campNativeDeliveryText(product), campNativeDeliveryText(digest[..]));
+}
+
+OperationStatus replaceProjectCTree(Wstn::AotDeliveryRequest* delivery, BuildResult* result, string parent,
+	const char[] fingerprint, within allocator)
+{
+	IoError error = default;
 	string stage = reserveBuildStagingDirectory(parent, ".camp-c99-", out error) finally delete;
 	if (stage == null)
 	{
@@ -101,6 +131,12 @@ OperationStatus replaceProjectCTree(Wstn::AotDeliveryRequest* delivery, BuildRes
 	Wstn::AotTreeResult emitted = delivery.writeTree(campNativeDeliveryText(tree));
 	if (emitted.status != Wstn::TargetAotStatus.OK)
 		return campNativeDeliveryStatus(emitted.status);
+	string stamp = new $"{tree}/stamp" finally delete;
+	if (stamp == null)
+		return RESOURCE_LIMIT;
+	OperationStatus stamped = writeProjectBuildReceipt(stamp, "camp-c-tree 1\n", fingerprint, emitted.digest[..], out result.fileError);
+	if (stamped != OK)
+		return stamped;
 	if (replacing)
 	{
 		FileSystem.moveFile(result.product, backup, catch error);
