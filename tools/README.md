@@ -40,9 +40,11 @@ Fixture runners build copies under their own `tmp/` directory. See
 ## Tool reference
 
 `run-tests.sh` and its PowerShell twin select `golden`, `scenario`, `module`,
-`changed`, `bootstrap` or `gate`. They print the bootstrap test command and
-one line per group and keep the run log in `tmp/run-tests/`. `run-tests.sh`
-and `bootstrap-golden.sh` look for the bootstrap in `CAMP_BOOTSTRAP_TOOL`,
+`changed`, `bootstrap` or `gate`. They print the selected test command and
+one line per group and keep the run log in `tmp/run-tests/`. Language goldens
+and scenarios in `camp-scenarios` use the installed Fresh compiler. Tests
+that still use Bootstrap, including language-server transcripts,
+look for it in `CAMP_BOOTSTRAP_TOOL`,
 the first line of the ignored `local/bootstrap-tool` and then `PATH`.
 
 For the `camp-cli` unit suite only, the launcher hashes the selected compiler

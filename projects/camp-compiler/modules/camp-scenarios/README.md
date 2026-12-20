@@ -1,8 +1,9 @@
 # camp-scenarios
 
 The test-only module that runs scenarios: folders of real files and a script of command steps, compared with an
-expected transcript (`TESTING.md` section 5). It links the command-line library `camp-cli`, so a `CAMPC` step runs
-`campc` in process; nothing here is shipped.
+expected transcript (`TESTING.md` section 5). It links the distributed Camp and Waystone libraries.
+A `CAMPC` step launches the installed `campc` and captures its output and exit status. The test module
+is not shipped.
 
 ## Layout
 

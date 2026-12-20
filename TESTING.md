@@ -406,13 +406,11 @@ tools/run-tests.sh gate                   # everything this host runs; only when
   ticket.
 
 **Keeping rebuilds down:**
-- Every test harness links the compiler through the shared `camp-service`
-  library, as `camp-testsuite` does. A compiler edit rebuilds that library;
-  a fixture edit rebuilds nothing, because fixtures are found on disk at run
-  time.
-- The command-line logic lives in a library (`camp-cli`), not in the `campc`
-  executable project. `camp-scenarios` links that library, so command-line
-  tests do not relink a test build of `campc`.
+- `camp-testsuite` and `camp-scenarios` link the distributed Camp and
+  Waystone libraries. A fixture edit rebuilds nothing because the harnesses
+  find fixtures on disk at run time.
+- `campc` handles command-line dispatch and calls the distributed Camp API.
+  `camp-scenarios` launches the installed `campc` for command-line steps.
 - Two loop times are recorded in the B9.T outcome and must not get worse
   without a stated reason:
   - "edit one camp-semantics file, then run one golden";

@@ -12,8 +12,9 @@
 #   tools/run-tests.sh bootstrap 12-1-26      the bootstrap-first check of a golden (tools/bootstrap-golden.sh)
 #   tools/run-tests.sh gate                   everything this host runs; only when steering asks
 #
-# The golden and scenario suites use the installed Fresh compiler. Other suites use the Release bootstrap from CAMP_BOOTSTRAP_TOOL,
-# the first line of local/bootstrap-tool, or campc on the path. The log of a run is
+# The golden suite and camp-scenarios use the installed Fresh compiler. Language-server transcript tests
+# and other Bootstrap suites use the Release bootstrap from CAMP_BOOTSTRAP_TOOL, the first line of
+# local/bootstrap-tool, or campc on the path. The log of a run is
 # tmp/run-tests/LAST.log; `gate` keeps its own log, so a first full run is never repeated for more detail.
 set -uo pipefail
 repo_root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
@@ -52,6 +53,8 @@ campc_test() {
 		if [ "$build" = camp-scenarios.campbuild ]; then
 			scenario_compiler="$tool"
 		fi
+	else
+		need_tool
 	fi
 	local camp_cli_identity=""
 	if [ "$dir" = "$modules/camp-cli" ] && [ "$build" = camp-cli.campbuild ]; then
@@ -132,7 +135,6 @@ case "$command" in
 		summary ;;
 	scenario)
 		[ $# -eq 1 ] || usage
-		need_tool
 		case "$1" in
 			editor/0[234]*) group="${1#*/}"; campc_test "$lsp" camp-lsp.campbuild --filter "scenariosEditor$group*" ;;
 			editor-0[234]*) campc_test "$lsp" camp-lsp.campbuild --filter "*/$1*" ;;

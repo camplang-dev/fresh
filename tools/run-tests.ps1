@@ -38,6 +38,9 @@ function Invoke-CampcTest([string]$Dir, [string]$Build, [string[]]$Options = @()
 			return
 		}
 		$Options = @('--target', 'host', '--profile', 'RELEASE') + $Options
+	} elseif (-not $compiler -or -not (Test-Path -LiteralPath $compiler -PathType Leaf)) {
+		Write-Error "run-tests: no bootstrap compiler at $compiler (set CAMP_BOOTSTRAP_TOOL)"
+		exit 2
 	}
 	$isCampCli = $Dir -eq "$modules/camp-cli" -and $Build -eq 'camp-cli.campbuild'
 	if ($isCampCli) {
@@ -87,7 +90,7 @@ function Write-Summary {
 	if ($script:failed -eq 0) { Write-Output 'result: passed' } else { Write-Output "result: $($script:failed) group(s) failed"; exit 1 }
 }
 
-if ($Command -notin @('bootstrap', 'golden') -and (-not $tool -or -not (Test-Path -LiteralPath $tool -PathType Leaf))) { Write-Error "run-tests: no bootstrap compiler at $tool (set CAMP_BOOTSTRAP_TOOL)"; exit 2 }
+if ($Command -notin @('bootstrap', 'golden', 'scenario') -and (-not $tool -or -not (Test-Path -LiteralPath $tool -PathType Leaf))) { Write-Error "run-tests: no bootstrap compiler at $tool (set CAMP_BOOTSTRAP_TOOL)"; exit 2 }
 $suite = "$modules/camp-testsuite"
 $scenarios = "$modules/camp-scenarios"
 $lsp = "$modules/camp-lsp"

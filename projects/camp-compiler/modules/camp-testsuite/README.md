@@ -45,16 +45,9 @@ covers it.
 (no target selection, cause-specific error diagnostics, headers), with a fixed
 allowlist for pre-existing transcripts pending diagnostic migration.
 
-The module links `camp-service` and `camp-build` statically for compiler
-execution and build-model inspection. Its harness source under
-`src/camp_testsuite_*.camp` is an independent implementation, not a consumer
-of the now-removed `camp-test-support` module: `camp-service`'s and
-`camp-syntax`'s own former asset-based module-local golden fixtures and
-discovery runners were both fully migrated/retired before this suite took
-over their coverage, leaving `camp-test-support` with no remaining consumer
-(BETA-013 removed it; see `standards/factorytest-golden-testing.md`
-to reinstate the pattern if a future module needs it). No production module
-references this suite.
+The module links the distributed Camp and Waystone libraries. Its harness under
+`src/camp_testsuite_*.camp` uses the Camp API for compiler execution and
+build-model inspection. No production module references this suite.
 
 `TESTING.md` is the testing policy: which kind of test to write, the golden
 files, headers and modes, the bootstrap oracle, how to run one group or one
@@ -72,7 +65,7 @@ expected file are named like the folder, and each module is a subfolder with its
 harness (`src/camp_testsuite_crossmodule.camp`) loads the folder into one closed in-memory universe, plans
 the projects below the root in dependency order, and runs the root once for each reference kind:
 
-- `source`: every helper project is built as a library with `CompilationReferenceSet.build` (camp-service)
+- `source`: every helper project is built as a library with `Project.compileLibraryReference`
   into an in-memory `.wir` with its interface, in dependency order; the root is compiled against those
   modules and run with them linked, as `campc run` does;
 - `wir`: the same, with the `--project-reference` lines removed from the build files, so the helpers
