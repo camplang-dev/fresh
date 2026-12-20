@@ -25,7 +25,8 @@ $script:lines = @()
 
 function Invoke-CampcTest([string]$Dir, [string]$Build, [string[]]$Options = @()) {
 	$compiler = $tool
-	if ("$Dir/$Build" -eq "$modules/camp-testsuite/camp-testsuite.campbuild") {
+	$isScenario = "$Dir/$Build" -eq "$modules/camp-scenarios/camp-scenarios.campbuild"
+	if ("$Dir/$Build" -eq "$modules/camp-testsuite/camp-testsuite.campbuild" -or $isScenario) {
 		$installed = if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) { 'bin/campc.exe' } else { 'bin/campc' }
 		$compiler = Join-Path $repoRoot $installed
 		if (-not (Test-Path -LiteralPath $compiler -PathType Leaf)) {
@@ -53,16 +54,22 @@ function Invoke-CampcTest([string]$Dir, [string]$Build, [string[]]$Options = @()
 	$savedHome = $env:CAMP_HOME
 	$hadIdentity = Test-Path Env:CAMP_COMPILER_IDENTITY
 	$savedIdentity = $env:CAMP_COMPILER_IDENTITY
+	$savedScenarioCompiler = $env:CAMP_SCENARIO_COMPILER
 	Push-Location (Join-Path $repoRoot $Dir)
 	try {
 		Remove-Item Env:CAMP_HOME -ErrorAction SilentlyContinue
 		if ($isCampCli) { $env:CAMP_COMPILER_IDENTITY = $campCliIdentity }
+		if ($isScenario) { $env:CAMP_SCENARIO_COMPILER = $compiler }
 		$out = & $compiler test $Build @Options 2>&1 | ForEach-Object { "$_" }
 		$status = $LASTEXITCODE
 	} finally {
 		if ($hadHome) { $env:CAMP_HOME = $savedHome } else { Remove-Item Env:CAMP_HOME -ErrorAction SilentlyContinue }
 		if ($isCampCli) {
 			if ($hadIdentity) { $env:CAMP_COMPILER_IDENTITY = $savedIdentity } else { Remove-Item Env:CAMP_COMPILER_IDENTITY -ErrorAction SilentlyContinue }
+		}
+		if ($isScenario) {
+			if ($null -ne $savedScenarioCompiler) { $env:CAMP_SCENARIO_COMPILER = $savedScenarioCompiler }
+			else { Remove-Item Env:CAMP_SCENARIO_COMPILER -ErrorAction SilentlyContinue }
 		}
 		Pop-Location
 	}

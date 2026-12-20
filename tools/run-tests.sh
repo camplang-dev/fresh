@@ -12,7 +12,7 @@
 #   tools/run-tests.sh bootstrap 12-1-26      the bootstrap-first check of a golden (tools/bootstrap-golden.sh)
 #   tools/run-tests.sh gate                   everything this host runs; only when steering asks
 #
-# The golden suite uses the installed Fresh compiler. Other suites use the Release bootstrap from CAMP_BOOTSTRAP_TOOL,
+# The golden and scenario suites use the installed Fresh compiler. Other suites use the Release bootstrap from CAMP_BOOTSTRAP_TOOL,
 # the first line of local/bootstrap-tool, or campc on the path. The log of a run is
 # tmp/run-tests/LAST.log; `gate` keeps its own log, so a first full run is never repeated for more detail.
 set -uo pipefail
@@ -38,7 +38,8 @@ campc_test() {
 	# The library's `std-beta.campbuild` uses the beta's own options, so the installed beta campc runs its suite.
 	local tool="$tool"
 	if [ "$build" = std-lib.campbuild ] && [ -x "$repo_root/bin/campc" ]; then tool="$repo_root/bin/campc"; fi
-	if [ "$dir/$build" = "$modules/camp-testsuite/camp-testsuite.campbuild" ]; then
+	local scenario_compiler=""
+	if [ "$dir/$build" = "$modules/camp-testsuite/camp-testsuite.campbuild" ] || [ "$dir/$build" = "$modules/camp-scenarios/camp-scenarios.campbuild" ]; then
 		tool="$repo_root/bin/campc"
 		if [ ! -x "$tool" ] && [ -x "$tool.exe" ]; then tool="$tool.exe"; fi
 		if [ ! -x "$tool" ]; then
@@ -48,6 +49,9 @@ campc_test() {
 			return 2
 		fi
 		set -- --target host --profile RELEASE "$@"
+		if [ "$build" = camp-scenarios.campbuild ]; then
+			scenario_compiler="$tool"
+		fi
 	fi
 	local camp_cli_identity=""
 	if [ "$dir" = "$modules/camp-cli" ] && [ "$build" = camp-cli.campbuild ]; then
@@ -81,6 +85,9 @@ PY
 	if [ -n "$camp_cli_identity" ]; then
 		echo "+ (cd $dir && env -u CAMP_HOME CAMP_COMPILER_IDENTITY=$camp_cli_identity $tool test $build $*)" | tee -a "$log"
 		(cd "$repo_root/$dir" && env -u CAMP_HOME CAMP_COMPILER_IDENTITY="$camp_cli_identity" "$tool" test "$build" "$@") > "$out" 2>&1
+	elif [ -n "$scenario_compiler" ]; then
+		echo "+ (cd $dir && env -u CAMP_HOME CAMP_SCENARIO_COMPILER=$scenario_compiler $tool test $build $*)" | tee -a "$log"
+		(cd "$repo_root/$dir" && env -u CAMP_HOME CAMP_SCENARIO_COMPILER="$scenario_compiler" "$tool" test "$build" "$@") > "$out" 2>&1
 	else
 		echo "+ (cd $dir && env -u CAMP_HOME $tool test $build $*)" | tee -a "$log"
 		(cd "$repo_root/$dir" && env -u CAMP_HOME "$tool" test "$build" "$@") > "$out" 2>&1
