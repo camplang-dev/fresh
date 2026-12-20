@@ -234,6 +234,17 @@ internal OperationStatus applyRecordedNativeImports(Table<ProjectRuntimeInput>* 
 	uint consumerCount = consumer == null ? 0 : consumer.importCount;
 	for (uint index = 0; index < consumerCount; index++)
 		providers[index] = { consumer.names[index].of(consumer.text[..]), consumer.paths[index].of(consumer.text[..]) };
+	// An alias the command line or root build binds to a logical library is bound to the host loader's file for it.
+	fixed char[1024] logicalText = default;
+	uint logicalCursor = 0;
+	for (uint index = 0; consumer != null && index < consumer.logicalCount && consumerCount < providers.length; index++)
+	{
+		const char[] library = consumer.logicalLibraries[index].of(consumer.text[..]);
+		const char[] hostPath;
+		if (!campLogicalLibraryPath(target, library, logicalText[..], &logicalCursor, out hostPath))
+			return RESOURCE_LIMIT;
+		providers[consumerCount++] = { consumer.logicalNames[index].of(consumer.text[..]), hostPath };
+	}
 	count = consumerCount;
 	OperationStatus selected = collectRecordedNativeImports(inputs, target, providers[..], &count, text[..], path, report,
 		consumerCount: consumerCount);
@@ -265,6 +276,8 @@ OperationStatus collectRecordedNativeImports(Table<ProjectRuntimeInput>* inputs,
 	PortableFileProblemSink report, CampNativeImportProbe probe = default, uint consumerCount = 0, within allocator)
 {
 	uint cursor = 0;
+	// The module that first bound each provider, for the message of a conflicting second binding.
+	fixed uint[64] owners = default;
 	for (uint index = 0; index < inputs.count; index++)
 	{
 		CampMetadataAccess access;
@@ -273,15 +286,37 @@ OperationStatus collectRecordedNativeImports(Table<ProjectRuntimeInput>* inputs,
 		if (status != OK || access.reader.getImportCount() == 0)
 			continue;
 		CampRecordedImportFailure failure;
+		uint before = *count;
 		if (selectCampRecordedNativeImports(target.getCatalog(), target, &access.reader, providers, count, consumerCount, text,
 			&cursor, true, out failure, probe))
+		{
+			for (uint added = before; added < *count && added < owners.length; added++)
+				owners[added] = index;
 			continue;
+		}
 		if (report != default)
 		{
 			const byte[] identity;
 			const char[] moduleName = access.reader.getIdentity(out identity)
 				? { .elements = (const char*)identity.elements, .length = identity.length } : default;
-			string detail = describeCampRecordedImportFailure(failure, text, moduleName) finally delete;
+			fixed char[256] firstModuleText = default;
+			const char[] firstModule = default;
+			if (failure.kind == CampRecordedImportFailureKind.CONFLICT && failure.provider < owners.length)
+			{
+				CampMetadataAccess first;
+				const byte[] firstIdentity;
+				bool opened = openCampMetadataAccess(inputs.at(owners[failure.provider]).image, false, out first, false) == OK;
+				finally first.release();
+				if (opened && first.reader.getIdentity(out firstIdentity))
+				{
+					nuint length = firstIdentity.length < firstModuleText.length ? firstIdentity.length : firstModuleText.length;
+					for (nuint at = 0; at < length; at++)
+						firstModuleText[at] = (char)firstIdentity[at];
+					firstModule = firstModuleText[..length];
+				}
+			}
+			string detail = describeCampRecordedImportFailure(failure, text, moduleName, firstModule,
+				failure.kind == CampRecordedImportFailureKind.CONFLICT ? providers[failure.provider].path : default) finally delete;
 			if (detail != null)
 				report(PortableFileProblem.NATIVE_IMPORT, path, detail);
 		}
@@ -301,6 +336,11 @@ internal struct ProjectConsumerNatives
 	fixed CampRecordedImportText[16] names;
 	fixed CampRecordedImportText[16] paths;
 	uint importCount;
+	// Aliases the root build or the command line binds to a host library by its logical name (`natlib=c`): an override of a
+	// module's recorded alias for the interpreter, and nothing to link for a native build.
+	fixed CampRecordedImportText[16] logicalNames;
+	fixed CampRecordedImportText[16] logicalLibraries;
+	uint logicalCount;
 	fixed CampRecordedImportText[16] links;
 	uint linkCount;
 	fixed CampRecordedImportText[16] runtimeDirectories;
@@ -340,30 +380,13 @@ internal OperationStatus collectProjectConsumerNatives(const Project* project, c
 				consumer.runtimeDirectories[consumer.runtimeDirectoryCount++] = { start, cursor - start };
 				continue;
 			}
-			// `[NAME=]LIBRARY`: the name defaults to the library's file name without its directory and extension.
-			nuint equals = value.length;
 			if (directive.kind == BuildDirectiveKind.NATIVE_IMPORT)
-				for (nuint position = 0; position < value.length; position++)
-					if (value[position] == '=')
-					{
-						equals = position;
-						break;
-					}
-			const char[] library = equals == value.length ? value : value[equals + 1..];
-			if (directive.kind == BuildDirectiveKind.NATIVE_IMPORT && buildNativeImportIsLogical(library))
+			{
+				if (!appendConsumerImport(consumer, &cursor, value, directory, module == project.rootModule))
+					return RESOURCE_LIMIT;
 				continue;
-			nuint nameStart = 0;
-			for (nuint position = 0; position < library.length; position++)
-				if (library[position] == '/' || library[position] == '\\')
-					nameStart = position + 1;
-			nuint nameEnd = library.length;
-			for (nuint position = nameStart; position < library.length; position++)
-				if (library[position] == '.')
-				{
-					nameEnd = position;
-					break;
-				}
-			const char[] providerAlias = equals == value.length ? library[nameStart..nameEnd] : value[..equals];
+			}
+			const char[] library = value;
 			// A relative file is the build file's neighbor, as it is on the command line from the build file's directory.
 			bool rooted = library.length != 0 && (library[0] == '/' || library[0] == '\\'
 				|| (library.length > 1 && library[1] == ':'));
@@ -382,14 +405,72 @@ internal OperationStatus collectProjectConsumerNatives(const Project* project, c
 				consumer.links[consumer.linkCount++] = { start, cursor - start };
 				continue;
 			}
-			if (consumer.importCount == 16 || !campAppendText(consumer.text[..], &cursor, providerAlias))
-				return RESOURCE_LIMIT;
-			consumer.names[consumer.importCount] = { start, cursor - start };
-			start = cursor;
-			if (!campAppendText(consumer.text[..], &cursor, absolute))
-				return RESOURCE_LIMIT;
-			consumer.paths[consumer.importCount++] = { start, cursor - start };
 		}
 	}
 	return OK;
+}
+
+/// Records one `[NAME=]LIBRARY` import for a program's consumer: a file is the build file's neighbor (or [directory]'s), a
+/// logical name (`c`, `m`) is recorded in the program's `camp.imports` and is collected here only as an alias override
+/// from the root build or the command line.
+internal bool appendConsumerImport(ProjectConsumerNatives* consumer, uint* cursor, const char[] value, const char[] directory,
+	bool overrides, within allocator)
+{
+	nuint equals = value.length;
+	for (nuint position = 0; position < value.length; position++)
+		if (value[position] == '=')
+		{
+			equals = position;
+			break;
+		}
+	const char[] library = equals == value.length ? value : value[equals + 1..];
+	uint start = *cursor;
+	if (buildNativeImportIsLogical(library))
+	{
+		if (!overrides || equals == value.length)
+			return true;
+		if (consumer.logicalCount == 16 || !campAppendText(consumer.text[..], cursor, value[..equals]))
+			return false;
+		consumer.logicalNames[consumer.logicalCount] = { start, *cursor - start };
+		start = *cursor;
+		if (!campAppendText(consumer.text[..], cursor, library))
+			return false;
+		consumer.logicalLibraries[consumer.logicalCount++] = { start, *cursor - start };
+		return true;
+	}
+	// The alias defaults to the library's file name without its directory and extension.
+	nuint nameStart = 0;
+	for (nuint position = 0; position < library.length; position++)
+		if (library[position] == '/' || library[position] == '\\')
+			nameStart = position + 1;
+	nuint nameEnd = library.length;
+	for (nuint position = nameStart; position < library.length; position++)
+		if (library[position] == '.')
+		{
+			nameEnd = position;
+			break;
+		}
+	const char[] providerAlias = equals == value.length ? library[nameStart..nameEnd] : value[..equals];
+	bool rooted = library.length != 0 && (library[0] == '/' || library[0] == '\\'
+		|| (library.length > 1 && library[1] == ':'));
+	string absolute = rooted || directory.length == 0 ? new $"{library}" : new $"{directory}/{library}" finally delete;
+	if (absolute == null || consumer.importCount == 16 || !campAppendText(consumer.text[..], cursor, providerAlias))
+		return false;
+	consumer.names[consumer.importCount] = { start, *cursor - start };
+	start = *cursor;
+	if (!campAppendText(consumer.text[..], cursor, absolute))
+		return false;
+	consumer.paths[consumer.importCount++] = { start, *cursor - start };
+	return true;
+}
+
+/// Collects the `--import` values of a command line that runs a saved program, resolving files from [directory].
+internal bool collectCommandConsumerImports(const string[] imports, const char[] directory, ProjectConsumerNatives* consumer,
+	within allocator)
+{
+	uint cursor = 0;
+	foreach (string value in imports)
+		if (!appendConsumerImport(consumer, &cursor, value, directory, true))
+			return false;
+	return true;
 }
