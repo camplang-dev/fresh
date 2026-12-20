@@ -1,22 +1,25 @@
 namespace Camp;
 
-internal OperationStatus loadProjectPackages(const Project* project, const Wstn::WaystoneTargetContext* target, bool verify,
+internal OperationStatus loadProjectPackages(const Project* project, uint module, const Wstn::WaystoneTargetContext* target, bool verify,
 	ConfigurationAtomValueInput[] imports,
 	CompilerDiagnosticStore* diagnostics,
 	ProjectProviderSet** providers, within allocator)
 {
-	uint directives = project.graph.getDirectiveCount(project.rootModule);
+	uint directives = project.graph.getDirectiveCount(module);
 	BuildBinaryReadResult lock = default;
 	finally { delete lock.bytes; }
 	const char[] lockText = default;
 	const char[] directory = default;
+	bool staticChild = module != project.rootModule;
+	string childDirectory = null;
+	finally delete childDirectory;
 	for (uint index = 0; index < directives; index++)
 	{
-		BuildDirectiveDescriptor directive = project.graph.getDirective(project.rootModule, index);
+		BuildDirectiveDescriptor directive = project.graph.getDirective(module, index);
 		if (directive.kind != PACKAGE_REFERENCE)
 			continue;
 		bool active;
-		if (!project.graph.selectDirective(project.rootModule, index, project.configuration, imports, out active))
+		if (!project.graph.selectDirective(module, index, project.configuration, imports, out active))
 		{
 			appendCompilerCatalogDiagnostic(diagnostics, CompilerDiagnosticCode.SEMANTIC_INVALID, directive.location,
 				origin: "the package reference condition could not be evaluated");
@@ -29,6 +32,16 @@ internal OperationStatus loadProjectPackages(const Project* project, const Wstn:
 		if (directory.length == 0)
 		{
 			directory = project.physicalRoot.physicalInitialDirectory;
+			if (staticChild)
+			{
+				string manifest = project.physicalPath(project.graph.getModule(module).buildPath) finally delete;
+				if (manifest == null)
+					return RESOURCE_LIMIT;
+				childDirectory = buildFileParentPath(manifest);
+				if (childDirectory == null)
+					return RESOURCE_LIMIT;
+				directory = childDirectory;
+			}
 			string path = joinBuildFilePath(directory, "packages.ini") finally delete;
 			if (path == null)
 				return RESOURCE_LIMIT;
@@ -49,9 +62,23 @@ internal OperationStatus loadProjectPackages(const Project* project, const Wstn:
 			if (*providers == null)
 				return RESOURCE_LIMIT;
 		}
-		LockedProjectPackages locked = { directory, lockText, target, verify };
+		LockedProjectPackages locked = { directory, lockText, target, verify, staticChild };
 		const char[] problem;
-		OperationStatus status = appendLockedProjectPackage(&locked, *providers, directive.value, out problem);
+		string duplicate;
+		OperationStatus status = appendLockedProjectPackage(&locked, *providers, directive.value, out problem, out duplicate);
+		if (duplicate != null)
+		{
+			string consumer = project.physicalPath(project.graph.getModule(project.rootModule).buildPath) finally delete;
+			if (consumer == null)
+				return RESOURCE_LIMIT;
+			fixed char[4096] working;
+			nuint length = Env.getCurrentDirectory(buffer: working[..]);
+			const char[] workingDirectory = length <= working.length ? working[..length] : default;
+			CompilerDiagnosticArgument path = compilationTextArgument(projectBuildPathRelativeTo(duplicate, workingDirectory));
+			appendCompilerCatalogDiagnostic(diagnostics, BUILD_NATIVE_PRODUCER_COLLISION, directive.location,
+				firstArgument: path, secondArgument: compilationTextArgument(projectBuildPathRelativeTo(consumer, workingDirectory)));
+			return status;
+		}
 		if (status != OK)
 		{
 			string detail = new $"{directive.value}: {problem}" finally delete;
@@ -68,6 +95,7 @@ struct LockedProjectPackages
 	const char[] lock;
 	const Wstn::WaystoneTargetContext* target;
 	bool verify;
+	bool mergeDuplicates;
 }
 
 struct LockedProjectPackageVisit
@@ -80,14 +108,14 @@ struct LockedProjectPackageVisit
 }
 
 OperationStatus appendLockedProjectPackage(const LockedProjectPackages* locked, ProjectProviderSet* providers,
-	const char[] reference, out escaped const char[] problem, within allocator)
+	const char[] reference, out escaped const char[] problem, out escaped string duplicate, within allocator)
 {
 	// The existing nesting limit bounds pending manifest reads. Their storage
 	// follows the explicit traversal stack instead of a chain of compiler calls.
 	fixed LockedProjectPackageVisit[17] pending = default;
 	uint count = 0;
 	finally for (uint index = 0; index < count; index++) delete pending[index].storage;
-	OperationStatus status = registerLockedProjectPackage(locked, providers, reference, false, &pending[0], out problem);
+	OperationStatus status = registerLockedProjectPackage(locked, providers, reference, false, &pending[0], out problem, out duplicate);
 	if (status != OK)
 		return status;
 	if (pending[0].uses.length != 0)
@@ -111,7 +139,7 @@ OperationStatus appendLockedProjectPackage(const LockedProjectPackages* locked, 
 			problem = "the package dependency nesting limit was exceeded";
 			return RESOURCE_LIMIT;
 		}
-		status = registerLockedProjectPackage(locked, current.scope, next, current.api, &pending[count], out problem);
+		status = registerLockedProjectPackage(locked, current.scope, next, current.api, &pending[count], out problem, out duplicate);
 		if (status != OK)
 			return status;
 		if (pending[count].uses.length != 0)
@@ -121,8 +149,10 @@ OperationStatus appendLockedProjectPackage(const LockedProjectPackages* locked, 
 }
 
 OperationStatus registerLockedProjectPackage(const LockedProjectPackages* locked, ProjectProviderSet* providers,
-	const char[] reference, bool inheritedApi, LockedProjectPackageVisit* visit, out escaped const char[] problem, within allocator)
+	const char[] reference, bool inheritedApi, LockedProjectPackageVisit* visit, out escaped const char[] problem,
+	out escaped string duplicate, within allocator)
 {
+	duplicate = default;
 	problem = "the package reference is invalid";
 	const char[] name;
 	const char[] requested;
@@ -182,11 +212,29 @@ OperationStatus registerLockedProjectPackage(const LockedProjectPackages* locked
 
 	ProjectProvider* existing = null;
 	for (uint index = 0; index < providers.entries.count; index++)
-		if (providers.entries.at(index).path.compareTo(path) == 0)
+	{
+		ProjectProvider* candidate = providers.entries.at(index);
+		if (candidate.path.compareTo(path, configured(OS_WINDOWS)) == 0)
 		{
-			existing = providers.entries.at(index);
+			existing = candidate;
 			break;
 		}
+		if (!locked.mergeDuplicates || candidate.name.compareTo(name) != 0)
+			continue;
+		nuint candidateLength;
+		nuint providerLength;
+		const byte* candidateBytes = candidate.image.getBytes(out candidateLength);
+		const byte* providerBytes = provider.image.getBytes(out providerLength);
+		const char[] previous = { .elements = (const char*)candidateBytes, .length = candidateLength };
+		const char[] current = { .elements = (const char*)providerBytes, .length = providerLength };
+		if (previous.compareTo(current) != 0)
+		{
+			duplicate = (escaped string)candidate.path;
+			return INCOMPATIBLE;
+		}
+		existing = candidate;
+		break;
+	}
 	bool api = provider.apiReference || access.reader.getApiOnly();
 	if (existing != null)
 	{
