@@ -10,6 +10,7 @@ export enum DebugStopReason
 	RETURNED,
 	TRAP,
 	LIMIT,
+	ENTRY,
 }
 
 /// How the next debugger segment advances.
@@ -280,6 +281,12 @@ export escaped class DebugSession
 
 	/// Copies the logical path of a source document retained by this session.
 	export OperationStatus copyDocumentPath(this, DocumentId document, char[] destination, out nuint required)
+		=> this.copySourcePath(document, 0, false, destination, out required);
+
+	/// Copies a source path from the specified code generation. Zero selects the current generation.
+	/// @remarks When a physical path is requested, a document with no file on disk supplies its logical path.
+	export OperationStatus copySourcePath(this, DocumentId document, uint generation, bool physical,
+		char[] destination, out nuint required)
 	{
 		required = 0;
 		if (!this.tryEnter())
@@ -287,11 +294,11 @@ export escaped class DebugSession
 		finally this.leave();
 		if ((uint)document == 0)
 			return NOT_FOUND;
-		foreach (DebugDocument item in this.sourceDocuments(this.currentGeneration))
+		foreach (DebugDocument item in this.sourceDocuments(generation == 0 ? this.currentGeneration : generation))
 		{
 			if (item.document != document || item.path == null)
 				continue;
-			const char[] text = item.path;
+			const char[] text = physical && item.physicalPath != null ? (const char[])item.physicalPath : item.path;
 			required = text.length;
 			if (destination.length < required)
 				return BUFFER_TOO_SMALL;
@@ -299,6 +306,24 @@ export escaped class DebugSession
 			return OK;
 		}
 		return NOT_FOUND;
+	}
+
+	/// Finds a source in the current generation by its physical or logical path.
+	export DocumentId findSourceDocument(this, const char[] path, within allocator)
+	{
+		if (path.length == 0 || !this.tryEnter())
+			return (DocumentId)0;
+		finally this.leave();
+		fixed char[4096] working;
+		nuint length = Env.getCurrentDirectory(buffer: working[..]);
+		const char[] directory = length <= working.length ? working[..length] : default;
+		string absolute = lexicalBuildFilePath(directory, path) finally delete;
+		foreach (DebugDocument item in this.sourceDocuments(this.currentGeneration))
+			if ((item.path != null && item.path.compareTo(path, configured(OS_WINDOWS)) == 0)
+				|| (absolute != null && item.physicalPath != null
+					&& item.physicalPath.compareTo(absolute, configured(OS_WINDOWS)) == 0))
+				return item.document;
+		return (DocumentId)0;
 	}
 
 	/// Removes a previously added breakpoint.
@@ -321,12 +346,36 @@ export escaped class DebugSession
 	/// Requests a cooperative pause at the next safe point.
 	export bool requestPause(this) => this.execution.requestPause();
 
+	/// Enables stops in interpreted callbacks reached through this session's native libraries.
+	/// @remarks Resume a stopped callback or end the process before destroying the session.
+	export bool enableNativeCallbackDebugging(this)
+		=> !this.program.hasNativeLibraries() || this.execution.enableNativeCallbackDebugging();
+
+	/// Reports whether a native caller is waiting for a paused interpreted callback.
+	export bool nativeCallbackPaused(this) => this.execution.nativeCallbackPaused();
+
 	/// Runs the requested segment and streams log output to the provided writer.
 	export DebugStop advance(this, DebugAdvance action, CharWriter writer, within allocator)
+		=> this.runSegment(action, false, writer);
+
+	/// Starts a prepared program, optionally stopping at the first instruction of its entry.
+	export DebugStop start(this, bool stopAtEntry, CharWriter writer, within allocator)
+		=> this.runSegment(DebugAdvance.START, stopAtEntry, writer);
+
+	DebugStop runSegment(DebugAdvance action, bool stopAtEntry, CharWriter writer, within allocator)
 	{
 		if (!this.tryEnter())
 			return { .status = BUSY };
 		finally this.leave();
+		uint entryFunction = this.core.compilation.entryFunction();
+		Wstn::RuntimeBreakpoint entry = default;
+		finally if (entry.identifier != 0) this.execution.removeBreakpoint(entry.identifier);
+		if (stopAtEntry)
+		{
+			entry = this.execution.addInstructionBreakpoint(entryFunction, 0);
+			if (entry.status != Wstn::WirRuntimeBreakpointStatus.BOUND)
+				return { .status = entry.status == Wstn::WirRuntimeBreakpointStatus.LIMIT_REACHED ? RESOURCE_LIMIT : NOT_FOUND };
+		}
 		DebugLogOutput output = { writer, IoError.OK };
 		Wstn::RuntimeCallbacks callbacks = { &output, default, (fn bool(void*, const char*, nuint))writeDebugLog };
 		const Wstn::RuntimeCallbacks* callback = writer == default ? null : &callbacks;
@@ -334,7 +383,7 @@ export escaped class DebugSession
 		switch (action)
 		{
 			case DebugAdvance.START:
-				stopped = this.execution.start(this.core.compilation.entryFunction(), 0, callback);
+				stopped = this.execution.start(entryFunction, 0, callback);
 				break;
 			case DebugAdvance.CONTINUE:
 				stopped = this.execution.resume(callback);
@@ -351,9 +400,13 @@ export escaped class DebugSession
 		}
 		OperationStatus status = stopped.status == Wstn::WirRuntimeDebugStatus.OK ? OK
 			: stopped.status == Wstn::WirRuntimeDebugStatus.ALLOCATION_FAILED ? RESOURCE_LIMIT : FAILED;
+		DebugStopReason reason = projectDebugStopReason(stopped.stopReason);
+		if (stopAtEntry && reason == DebugStopReason.BREAKPOINT && stopped.module == this.entryModule
+			&& stopped.function == entry.function && stopped.pc == entry.pc)
+			reason = DebugStopReason.ENTRY;
 		DocumentId document = this.sourceDocument(stopped.module, stopped.generation, stopped.sourceFile);
 		this.releaseUnusedGenerations();
-		return { status, projectDebugStopReason(stopped.stopReason), stopped.stopId, stopped.module, stopped.generation,
+		return { status, reason, stopped.stopId, stopped.module, stopped.generation,
 			document, stopped.line, stopped.column, stopped.runtime.returnValue, output.error };
 	}
 
