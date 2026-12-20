@@ -87,12 +87,15 @@ internal struct ProjectTestPreparation
 export escaped class ProjectTestSuite
 {
 	escaped Compilation* compilation;
-	escaped Wstn::RuntimeProgram* runtime;
+	escaped Wstn::RuntimeProgram* firstProgram;
+	escaped Wstn::RuntimeLinkRequest* link;
+	Table<ProjectRuntimeInput> runtimeInputs;
+	escaped string moduleName;
 	escaped ResolvedTarget* target;
 	ProjectTestPreparation catalog;
 	escaped CompilationCoverage* coverage;
 	CompilationTestRunState runs;
-	uint entryModule;
+	bool verify;
 	escaped string nativeFile;
 	escaped string reportRoot;
 
@@ -104,7 +107,10 @@ export escaped class ProjectTestSuite
 		within (this.allocator)
 		{
 			this.runs.release();
-			delete this.runtime;
+			delete this.firstProgram;
+			delete this.link;
+			releaseProjectRuntimeInputs(&this.runtimeInputs);
+			delete this.moduleName;
 			delete this.nativeFile;
 			delete this.reportRoot;
 			delete this.compilation;
@@ -328,27 +334,44 @@ OperationStatus assembleProjectTestSuite(const Project* project, ProjectTestSuit
 		if (suite.coverage == null)
 			return RESOURCE_LIMIT;
 	}
-	Table<ProjectRuntimeInput> inputs = default;
-	finally releaseProjectRuntimeInputs(&inputs);
-	status = prepareProjectRuntimeInputs(image, suite.compilation.providers, suite.target, &inputs);
+	status = prepareProjectRuntimeInputs(image, suite.compilation.providers, suite.target, &suite.runtimeInputs);
 	if (status != OK)
 		return status;
 	const char[] name = buildDeclaredModuleName(project.graph, project.rootModule);
-	suite.runtime = linkProjectRuntimeImages(&inputs, name, suite.compilation.entryFunction(), project.verifyOutput, out status);
-	if (suite.runtime == null)
+	suite.moduleName = new $"{name}";
+	if (suite.moduleName == null)
+		return RESOURCE_LIMIT;
+	suite.link = prepareProjectRuntimeLink(&suite.runtimeInputs, suite.moduleName, suite.compilation.entryFunction(), out status);
+	if (suite.link == null)
 		return status;
-	return suite.runtime.findModule(0, out suite.entryModule) ? OK : INCOMPATIBLE;
+	suite.verify = project.verifyOutput;
+	suite.firstProgram = linkProjectRuntimeRequest(suite.link, suite.verify, out status);
+	return status;
 }
 
 OperationStatus runProjectSuiteTest(ProjectTestSuite* suite, CompilationTest* test, uint ordinal,
 	ProjectTestOptions options, out CompilationTestResult result, within allocator)
 {
 	result = { .outcome = CompilationTestOutcome.ERROR };
+	// A program owns initialized globals. Reuse the immutable link request and give each test a fresh program.
+	Wstn::RuntimeProgram* program = suite.firstProgram finally delete;
+	suite.firstProgram = null;
+	OperationStatus status = OK;
+	if (program == null)
+		program = linkProjectRuntimeRequest(suite.link, suite.verify, out status);
+	if (program == null)
+		return status;
+	uint entryModule;
+	if (!program.findModule(0, out entryModule))
+		return INCOMPATIBLE;
 	const Wstn::WaystoneTargetContext* target = (const Wstn::WaystoneTargetContext*)borrowResolvedTargetWaystoneContext(suite.target);
 	Wstn::WirRuntimeOwnershipStatus opened;
-	Wstn::RuntimeExecution* execution = suite.runtime.createTargetExecution(suite.entryModule, target, out opened) finally delete;
+	Wstn::RuntimeExecution* execution = program.createTargetExecution(entryModule, target, out opened) finally delete;
 	if (execution == null)
 		return opened == Wstn::WirRuntimeOwnershipStatus.ALLOCATION_FAILED ? RESOURCE_LIMIT : FAILED;
+	status = applyRecordedNativeImports(&suite.runtimeInputs, suite.target, execution, suite.moduleName, default);
+	if (status != OK)
+		return status;
 	InterpretedOutputBox output = { options.output };
 	fn bool(void*, const char*, nuint) forward = default;
 	if (options.output != default)
@@ -361,13 +384,13 @@ OperationStatus runProjectSuiteTest(ProjectTestSuite* suite, CompilationTest* te
 	Wstn::RuntimeRunOptions request = { .entryFunction = suite.compilation.entryFunction(), .logInputLimit = options.logInputLimit,
 		.arguments = arguments[..] };
 	Wstn::RuntimeCallbacks callbacks = { .context = collector, .log = writeProjectTestRecord };
-	if (suite.coverage != null && (suite.runtime.enableCoverage(suite.entryModule) != Wstn::WirRuntimeCoverageStatus.OK
-		|| suite.runtime.resetCoverage(suite.entryModule) != Wstn::WirRuntimeCoverageStatus.OK))
+	if (suite.coverage != null && program.enableCoverage(entryModule) != Wstn::WirRuntimeCoverageStatus.OK)
 		return FAILED;
 	Wstn::RuntimeInvocationResult invoked = execution.run(&request, &callbacks);
 	if (suite.coverage != null)
 	{
-		CompilationCoverageCounters counters = { suite, readProjectCoverageCounters, readProjectSwitchCoverage };
+		ProjectCoverageSource source = { program, entryModule };
+		CompilationCoverageCounters counters = { &source, readProjectCoverageCounters, readProjectSwitchCoverage };
 		collectCompilationCoveragePlan(suite.catalog.coveragePlan, &counters, suite.coverage);
 	}
 	if (!compilationFinishChildren(&suite.runs, suite.runs.children.count))
@@ -393,16 +416,22 @@ OperationStatus runProjectSuiteTest(ProjectTestSuite* suite, CompilationTest* te
 bool writeProjectTestRecord(void* context, const char* text, nuint length)
 	=> ((CompilationTestCollector*)context).write({ .elements = text, .length = length });
 
+struct ProjectCoverageSource
+{
+	Wstn::RuntimeProgram* program;
+	uint module;
+}
+
 Wstn::WirRuntimeCoverageStatus readProjectCoverageCounters(void* context, uint function, uint pc,
 	Wstn::WirRuntimeCoverageCounter[] destination, out uint written)
 {
-	ProjectTestSuite* suite = (ProjectTestSuite*)context;
-	return suite.runtime.copyCoverage(suite.entryModule, function, pc, destination, out written);
+	ProjectCoverageSource* source = (ProjectCoverageSource*)context;
+	return source.program.copyCoverage(source.module, function, pc, destination, out written);
 }
 
 Wstn::WirRuntimeCoverageStatus readProjectSwitchCoverage(void* context, uint function, uint pc, uint arm,
 	uint[] destination, out uint written)
 {
-	ProjectTestSuite* suite = (ProjectTestSuite*)context;
-	return suite.runtime.copySwitchCoverage(suite.entryModule, function, pc, arm, destination, out written);
+	ProjectCoverageSource* source = (ProjectCoverageSource*)context;
+	return source.program.copySwitchCoverage(source.module, function, pc, arm, destination, out written);
 }
