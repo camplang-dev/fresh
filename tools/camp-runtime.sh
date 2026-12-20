@@ -15,7 +15,7 @@ copy_camp_runtime() {
 	local folder="${target}_shared_${profile}"
 	local camp="$root/projects/camp-compiler/bin/lib/$folder/$camp_name"
 	local waystone="$root/projects/wstn-waystone/bin/lib/$folder/$waystone_name"
-	if [[ "$target" = *-windows-* && -f "$bin_dir/$camp_name" && -f "$bin_dir/$waystone_name" ]]; then
+	if [[ "$target" != *-macos-* && -f "$bin_dir/$camp_name" && -f "$bin_dir/$waystone_name" ]]; then
 		camp="$bin_dir/$camp_name"
 		waystone="$bin_dir/$waystone_name"
 	elif [[ "$target" = *-macos-* ]]; then

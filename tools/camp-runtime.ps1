@@ -17,7 +17,7 @@ function Copy-CampRuntime([string] $Root, [System.IO.FileInfo] $Artifact, [strin
 	}
 	$camp = Join-Path $Root "projects/camp-compiler/bin/lib/$folder/$campName"
 	$waystone = Join-Path $Root "projects/wstn-waystone/bin/lib/$folder/$waystoneName"
-	if ($target -like '*-windows-*') {
+	if ($target -notlike '*-macos-*') {
 		$neighborCamp = Join-Path $Artifact.DirectoryName $campName
 		$neighborWaystone = Join-Path $Artifact.DirectoryName $waystoneName
 		if ((Test-Path -LiteralPath $neighborCamp -PathType Leaf) -and (Test-Path -LiteralPath $neighborWaystone -PathType Leaf)) {
