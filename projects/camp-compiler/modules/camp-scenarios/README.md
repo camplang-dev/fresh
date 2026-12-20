@@ -32,7 +32,7 @@ lower-case command is an error in the scenario. `CAMPC` passes `--quiet` for bui
 image an installation holds, and points `CAMP_HOME` at it, for the scenarios that run on the real library; every other scenario
 builds with `--nostdlib` or its own fixture library.
 
-The scenario folder is copied to `tmp/camp-scenarios/NAME` below this module and becomes the current directory. The
+The scenario folder is copied to `tmp/scenarios/camp-scenarios/KIND/NAME` at the checkout root and becomes the current directory. The
 transcript holds each step, the exit code and the output, with paths relative to that folder; hashes of twelve or more
 hexadecimal digits, the compiler's install folder (`<compiler>`, its executable's folder `<compiler>/bin`) and parenthesized byte sizes are masked.
 In a final CLI `--timing` report, well-formed nonnegative seconds are masked as `<seconds>`; module and phase names,
