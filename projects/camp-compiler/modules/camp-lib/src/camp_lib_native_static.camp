@@ -1,0 +1,254 @@
+namespace Camp;
+
+struct ProjectPrivateStaticBuild
+{
+	const Project* owner;
+	const ProjectCompilationOptions* options;
+	ProjectProviderSet* providers;
+	ConfigurationAtomValueInput[] facts;
+	byte[] visit;
+}
+
+internal OperationStatus loadProjectPrivateStaticImages(const Project* project, const ProjectCompilationOptions* options,
+	ProjectProviderSet** providers, out escaped CompilerDiagnosticSet* failure, within allocator)
+{
+	failure = null;
+	uint count = project.graph.getModuleCount();
+	if (count <= 1)
+		return OK;
+	fixed ConfigurationAtomValueInput[128] facts = default;
+	uint factCount;
+	if (!fillProjectReferenceFacts(project.configuration, options.providerTarget, facts[..], out factCount))
+		return RESOURCE_LIMIT;
+	byte[] visit = new byte[count] {} finally delete;
+	if (visit.elements == null)
+		return RESOURCE_LIMIT;
+	if (*providers == null)
+		*providers = new ProjectProviderSet();
+	if (*providers == null)
+		return RESOURCE_LIMIT;
+	ProjectPrivateStaticBuild build = { project, options, *providers, facts[..factCount], visit };
+	return loadProjectPrivateStaticChildren(&build, project.rootModule, out failure);
+}
+
+OperationStatus loadProjectPrivateStaticChildren(ProjectPrivateStaticBuild* build, uint module,
+	out escaped CompilerDiagnosticSet* failure, within allocator)
+{
+	failure = null;
+	BuildGraph* graph = build.owner.graph;
+	build.visit[module] = 1;
+	for (uint edge = 0; edge < graph.getReferenceCount(module); edge++)
+	{
+		if (graph.getReferenceMode(module, edge) != DependencyLinkMode.STATIC)
+			continue;
+		string condition = graph.getReferenceCondition(module, edge);
+		bool active;
+		if (condition != null)
+		{
+			if (!build.owner.configuration.evaluateExpression(condition, build.facts, out active))
+				return INCOMPATIBLE;
+			if (!active)
+				continue;
+		}
+		const char[] path = graph.getReference(module, edge);
+		int child = findBuildModule(build.owner.graph, path);
+		if (child < 0)
+			return NOT_FOUND;
+		uint index = (uint)child;
+		if (build.visit[index] == 1)
+			return INCOMPATIBLE;
+		if (build.visit[index] == 2)
+			continue;
+		OperationStatus status = loadProjectPrivateStaticChildren(build, index, out failure);
+		if (status == OK)
+			status = compileProjectPrivateStaticImage(build, index, path, out failure);
+		if (status != OK)
+			return status;
+	}
+	build.visit[module] = 2;
+	return OK;
+}
+
+OperationStatus compileProjectPrivateStaticImage(ProjectPrivateStaticBuild* build, uint module, const char[] path,
+	out escaped CompilerDiagnosticSet* failure, within allocator)
+{
+	OperationStatus status;
+	Project* child = captureNativeReferenceScope(build.owner, build.options.providerTarget, out status, out failure, module)
+		finally delete;
+	if (child == null)
+		return status;
+	ProjectProviderSet* selected = new ProjectProviderSet();
+	if (selected == null)
+		return RESOURCE_LIMIT;
+	for (uint index = 0; index < build.providers.visibleCount(); index++)
+	{
+		ProjectProvider* provider = build.providers.visibleAt(index);
+		if (projectUsesPrivateStaticProvider(child.graph, provider)
+			&& !selected.exposed.append({ (escaped ProjectProvider*)provider }))
+		{
+			delete selected;
+			return RESOURCE_LIMIT;
+		}
+	}
+	fixed char[64] key;
+	string directory = privateStaticImageCacheDirectory(build, path) finally delete;
+	FileHandle lock = (FileHandle)(nint)-1;
+	finally lock.close();
+	bool cached = directory != null && fingerprintPrivateStaticImage(child, selected, build.options, key[..])
+		&& openCampNativeCache(directory, out lock);
+	string cachedImage = (cached ? joinBuildFilePath(directory, "module.wir") : null) finally delete;
+	string receipt = (cached ? joinBuildFilePath(directory, "module.stamp") : null) finally delete;
+	const char[] name = child.moduleName();
+	if (cachedImage != null && receipt != null && !build.options.rebuildProviders)
+	{
+		Wstn::WirModuleImage* image = reusePrivateStaticImage(cachedImage, receipt, key[..]);
+		if (image != null)
+		{
+			delete selected;
+			observeProjectBuild(build.options.observer, name, ProjectBuildPhase.UP_TO_DATE, true);
+			return keepProjectPrivateStaticImage(build.providers, path, image);
+		}
+	}
+	CompilerDiagnosticSet* diagnostics = createCompilerDiagnosticSet();
+	if (diagnostics == null)
+	{
+		delete selected;
+		return RESOURCE_LIMIT;
+	}
+	ProjectCompilationOptions request = { .artifact = BuildArtifact.STATIC_LIBRARY, .native = true,
+		.privateStaticConfigurationGraph = build.owner.graph,
+		.verify = build.options.verify, .target = build.options.target, .providerTarget = build.options.providerTarget,
+		.publishModule = true, .observer = build.options.observer };
+	observeProjectBuild(request.observer, name, ProjectBuildPhase.COMPILE, true);
+	Compilation* compiled = compileProjectWithProviders(child, selected, diagnostics, OK, out failure, out status, request)
+		finally delete;
+	if (compiled == null)
+	{
+		string detail = new $"could not compile static module '{name}' ({(uint)status})" finally delete;
+		appendCompilerCatalogDiagnostic(&failure.store, CompilerDiagnosticCode.SEMANTIC_INVALID, origin: detail);
+		return status;
+	}
+	if (compiled.metadata == null)
+		return INCOMPLETE;
+	nuint length;
+	const byte* bytes = compiled.metadata.getImage().getBytes(out length);
+	if (cachedImage != null && receipt != null)
+	{
+		IoError error;
+		if (writeBuildOutput(cachedImage, { .elements = bytes, .length = length }, out error) == OK)
+		{
+			Wstn::Sha256Digest digest;
+			Wstn::digestText((const char*)bytes, length, out digest);
+			fixed char[64] hex;
+			copyCampNativeDigestHex(&digest, hex[..]);
+			writeProjectBuildReceipt(receipt, "camp-private-static 1\n", key[..], hex[..], out error);
+		}
+	}
+	Wstn::WirModuleImage* image = Wstn::openWirImage(bytes, length);
+	return image == null ? RESOURCE_LIMIT : keepProjectPrivateStaticImage(build.providers, path, image);
+}
+
+OperationStatus keepProjectPrivateStaticImage(ProjectProviderSet* providers, const char[] path,
+	escaped Wstn::WirModuleImage* image, within allocator)
+{
+	within (providers.allocator)
+	{
+		ProjectProvider provider = { .path = new $"{path}", .buildPath = new $"{path}", .image = image };
+		bool kept = false;
+		finally if (!kept) provider.release();
+		if (provider.path == null || provider.buildPath == null)
+			return RESOURCE_LIMIT;
+		CampMetadataAccess access;
+		OperationStatus status = openCampMetadataAccess(provider.image, false, out access);
+		finally access.release();
+		if (status == OK)
+			status = describeProjectProvider(&provider, access.reader, importFlags: false);
+		if (status == OK)
+			status = providers.keep(provider);
+		kept = status == OK;
+		return status;
+	}
+}
+
+escaped string privateStaticImageCacheDirectory(const ProjectPrivateStaticBuild* build, const char[] path, within allocator)
+{
+	string root = projectBuildOutputRoot(build.owner) finally delete;
+	if (root == null)
+		return null;
+	Wstn::Sha256* digest = Wstn::Sha256.begin() finally delete;
+	if (digest == null)
+		return null;
+	appendProjectBuildText(digest, build.owner.describe().rootPath);
+	appendProjectBuildText(digest, build.owner.physicalRoot.physicalInitialDirectory);
+	appendProjectBuildText(digest, path);
+	appendProjectBuildText(digest, build.options.target.name);
+	appendProjectBuildNumber(digest, (uint)build.options.providerProfile);
+	Wstn::Sha256Digest hash;
+	digest.finish(out hash);
+	fixed char[64] hex;
+	copyCampNativeDigestHex(&hash, hex[..]);
+	return new $"{root}/.camp-native-cache/static-{hex[..]}";
+}
+
+bool fingerprintPrivateStaticImage(const Project* child, ProjectProviderSet* providers, const ProjectCompilationOptions* options,
+	char[] key, within allocator)
+{
+	fixed char[64] portable;
+	if (!fingerprintPortableBuild(child, providers, BuildArtifact.STATIC_LIBRARY, portable[..]))
+		return false;
+	fixed byte[32] target;
+	if (!options.providerTarget.copyConfigurationFingerprint(target[..].elements, target.length))
+		return false;
+	uint count;
+	child.configuration.copyNormalized(default, out count);
+	byte[] configuration = new byte[count] finally delete;
+	if ((count != 0 && configuration.elements == null) || child.configuration.copyNormalized(configuration, out count) != OK)
+		return false;
+	Wstn::Sha256* digest = Wstn::Sha256.begin() finally delete;
+	if (digest == null)
+		return false;
+	appendProjectBuildText(digest, "camp-private-static 1");
+	appendProjectBuildText(digest, portable[..]);
+	appendProjectBuildNumber(digest, (uint)options.providerProfile);
+	appendProjectBuildNumber(digest, options.verify ? 1 : 0);
+	digest.append(target[..].elements, target.length);
+	digest.append(configuration.elements, count);
+	Wstn::Sha256Digest hash;
+	digest.finish(out hash);
+	copyCampNativeDigestHex(&hash, key);
+	return true;
+}
+
+escaped Wstn::WirModuleImage* reusePrivateStaticImage(string path, string receipt, const char[] key, within allocator)
+{
+	fixed char[64] expected;
+	if (!readProjectBuildReceipt(receipt, "camp-private-static 1\n", key, expected[..]))
+		return null;
+	BuildBinaryReadResult read = readBuildBinaryFile(path);
+	if (read.status != OK)
+		return null;
+	Wstn::Sha256Digest digest;
+	Wstn::digestText((const char*)read.bytes.elements, read.bytes.length, out digest);
+	fixed char[64] actual;
+	copyCampNativeDigestHex(&digest, actual[..]);
+	if (actual[..].compareTo(expected[..]) != 0)
+	{
+		delete read.bytes;
+		return null;
+	}
+	Wstn::WirModuleImage* image = Wstn::adoptWirImage(read.bytes);
+	if (image == null)
+		delete read.bytes;
+	return image;
+}
+
+bool projectUsesPrivateStaticProvider(BuildGraph* graph, const ProjectProvider* provider)
+{
+	if (provider.buildPath == null || findBuildModule(graph, provider.buildPath) >= 0)
+		return true;
+	for (uint module = 0; module < graph.getModuleCount(); module++)
+		for (uint edge = 0; edge < graph.getReferenceCount(module); edge++)
+			if (graph.getReference(module, edge).compareTo(provider.buildPath) == 0)
+				return true;
+	return false;
+}
