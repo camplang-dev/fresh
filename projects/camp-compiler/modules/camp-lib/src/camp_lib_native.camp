@@ -167,9 +167,9 @@ OperationStatus publishCapturedProject(const Project* project, const BuildOption
 
 	const Wstn::WirModuleImage* metadata = result.compilation.metadata == null
 		? null : result.compilation.metadata.getImage();
-	ProjectNativeBuild build = { context, project.core.borrowWaystoneCatalog(), platformName,
-		project.physicalRoot.physicalInitialDirectory == null ? default : project.physicalRoot.physicalInitialDirectory,
-		profile, options != null && options.rebuild };
+	ProjectNativeBuild build = { .target = context, .catalog = project.core.borrowWaystoneCatalog(),
+		.platform = platformName, .directory = project.projectDirectory(), .profile = profile,
+		.rebuild = options != null && options.rebuild, .identity = project.core.buildIdentity() };
 	status = publishProjectSharedPackages(&build, result.compilation.providers, result);
 	if (status != OK)
 		return status;
@@ -185,6 +185,7 @@ internal struct ProjectNativeBuild
 	const char[] directory;
 	BuildProfile profile;
 	bool rebuild;
+	const char[] identity;
 }
 
 internal OperationStatus publishProjectNativeImage(const ProjectNativeBuild* build, const char[] name,
@@ -240,7 +241,59 @@ internal OperationStatus publishProjectNativeImage(const ProjectNativeBuild* bui
 		.name = campNativeDeliveryText(name), .runtimeSearchDirectories = runtimePaths[..nativeCount] };
 	delivery.setOptions(&deliveryOptions);
 	ProjectNativeLinkCheck validation = { native[..nativeCount], build.target, name, result, allocator, OK };
-	return publishCampNativeProduct(delivery, build, result, metadata, links[..linkCount], &validation, name);
+	fixed char[64] fingerprint;
+	bool cacheTree = nativeCount == 0 && fingerprintNativeCTree(build, image, providers, name, entry, result.artifact, fingerprint[..]);
+	return publishCampNativeProduct(delivery, build, result, metadata, links[..linkCount], &validation, name,
+		cacheTree ? fingerprint[..] : default);
+}
+
+bool fingerprintNativeCTree(const ProjectNativeBuild* build, const Wstn::WirModuleImage* image, ProjectProviderSet* providers,
+	const char[] name, uint entry, BuildArtifact artifact, char[] destination, within allocator)
+{
+	if (build.identity.length == 0)
+		return false;
+	fixed byte[32] target = default;
+	if (!build.target.copyConfigurationFingerprint(target[..].elements, target.length))
+		return false;
+	Wstn::Sha256* digest = Wstn::Sha256.begin() finally delete;
+	if (digest == null)
+		return false;
+	appendProjectBuildText(digest, "camp-native-tree 1");
+	appendProjectBuildText(digest, build.identity);
+	appendProjectBuildText(digest, name);
+	appendProjectBuildNumber(digest, entry);
+	appendProjectBuildNumber(digest, (uint)artifact);
+	digest.append(target[..].elements, target.length);
+	appendNativeCTreeImage(digest, image);
+	for (uint index = 0; providers != null && index < providers.visibleCount(); index++)
+	{
+		ProjectProvider* provider = providers.visibleAt(index);
+		if (provider.apiOnly || provider.apiReference)
+			continue;
+		appendProjectBuildText(digest, provider.name);
+		appendNativeCTreeImage(digest, provider.image);
+	}
+	Wstn::Sha256Digest key;
+	digest.finish(out key);
+	copyCampNativeDigestHex(&key, destination);
+	return true;
+}
+
+void appendNativeCTreeImage(Wstn::Sha256* digest, const Wstn::WirModuleImage* image)
+{
+	fixed char[64] identity;
+	if (formatProjectBuildImageIdentity(image, identity[..]))
+	{
+		appendProjectBuildText(digest, "published image");
+		appendProjectBuildText(digest, identity[..]);
+		return;
+	}
+	// The root is an in-memory program image and may have no publication record yet.
+	appendProjectBuildText(digest, "program image");
+	nuint length;
+	const byte* bytes = image.getBytes(out length);
+	appendProjectBuildNumber(digest, length);
+	digest.append(bytes, length);
 }
 
 internal OperationStatus addProjectNativeImage(Wstn::AotDeliveryRequest* delivery, const char[] name, const Wstn::WirModuleImage* image)
@@ -281,10 +334,22 @@ OperationStatus resolveCampNativeOutput(const Project* project, ResolvedTarget* 
 	const char[] extension = artifact == BuildArtifact.STATIC_LIBRARY ? (windows ? ".lib" : ".a")
 		: artifact == BuildArtifact.SHARED_LIBRARY ? (windows ? ".dll" : target.isFactEnabled("OS_MACOSX") ? ".dylib" : ".so")
 		: (windows ? ".exe" : "");
-	const char[] profileName = profile == BuildProfile.RELEASE ? "RELEASE" : "DEBUG";
-	const char[] mode = artifact == BuildArtifact.SHARED_LIBRARY ? "_shared"
-		: artifact == BuildArtifact.STATIC_LIBRARY ? "_static" : "";
-	string relative = new $"{directory}/{platform}{mode}_{profileName}/{prefix}{name}{extension}" finally delete;
+	string relative = null finally delete;
+	if (projectUsesDirectOutput(project))
+		relative = new $"{directory}/{prefix}{name}{extension}";
+	else
+	{
+		fixed char[1024] folder = default;
+		uint folderLength = Wstn::copyAotNativeToolchainName(platform, folder[..]);
+		if (folderLength == 0)
+			return INCOMPATIBLE;
+		if (!appendBuildArtifactFlags(folder[..], &folderLength, project.configuration))
+			return RESOURCE_LIMIT;
+		const char[] profileName = profile == BuildProfile.RELEASE ? "RELEASE" : "DEBUG";
+		const char[] mode = artifact == BuildArtifact.SHARED_LIBRARY ? "_shared"
+			: artifact == BuildArtifact.STATIC_LIBRARY ? "_static" : "";
+		relative = new $"{directory}/{folder[..folderLength]}{mode}_{profileName}/{prefix}{name}{extension}";
+	}
 	if (relative == null)
 		return RESOURCE_LIMIT;
 	path = lexicalBuildFilePath(cwd, relative);
@@ -293,7 +358,7 @@ OperationStatus resolveCampNativeOutput(const Project* project, ResolvedTarget* 
 
 OperationStatus publishCampNativeProduct(Wstn::AotDeliveryRequest* delivery, const ProjectNativeBuild* build,
 	BuildResult* result, const Wstn::WirModuleImage* metadata, const Wstn::AotNativeLinkInput[] links,
-	ProjectNativeLinkCheck* validation, const char[] name, within Allocator* allocator)
+	ProjectNativeLinkCheck* validation, const char[] name, const char[] fingerprint, within Allocator* allocator)
 {
 	string parent = buildFileParentPath(result.product) finally delete;
 	if (parent == null)
@@ -326,17 +391,26 @@ OperationStatus publishCampNativeProduct(Wstn::AotDeliveryRequest* delivery, con
 	string product = joinBuildFilePath(stage, buildFileName(result.product)) finally delete;
 	if (tree == null || work == null || product == null)
 		return RESOURCE_LIMIT;
-	// Retained objects reference the stable tree path. Clear only its generated
-	// sources under the cache lock and retain the independently checked objects.
-	if (cached && FileSystem.exists(tree))
+	// Keep the generated sources at a stable path for the compiler's object receipts.
+	bool reusedTree = cached && !build.rebuild && fingerprint.length != 0 && reuseProjectCTree(tree, fingerprint);
+	if (!reusedTree)
 	{
-		FileSystem.deleteDirectory(tree, true, catch error);
-		if (error != default)
-			return FAILED;
+		if (cached && FileSystem.exists(tree))
+		{
+			FileSystem.deleteDirectory(tree, true, catch error);
+			if (error != default)
+				return FAILED;
+		}
+		Wstn::AotTreeResult emitted = delivery.writeTree(campNativeDeliveryText(tree));
+		if (emitted.status != Wstn::TargetAotStatus.OK)
+			return campNativeDeliveryStatus(emitted.status);
+		if (cached && fingerprint.length != 0)
+		{
+			string stamp = joinBuildFilePath(tree, "stamp") finally delete;
+			if (stamp != null)
+				writeProjectBuildReceipt(stamp, "camp-c-tree 1\n", fingerprint, emitted.digest[..], out error);
+		}
 	}
-	Wstn::AotTreeResult emitted = delivery.writeTree(campNativeDeliveryText(tree));
-	if (emitted.status != Wstn::TargetAotStatus.OK)
-		return campNativeDeliveryStatus(emitted.status);
 	fixed char[64] context = default;
 	bool reuseObjects = cached && fingerprintProjectNativeObjects(build, cacheKey[..], context[..]);
 	Wstn::AotNativeTreeOptions nativeOptions = {
