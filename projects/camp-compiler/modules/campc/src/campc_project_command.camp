@@ -1,0 +1,270 @@
+using Ext;
+
+namespace Camp;
+
+internal int runProjectCommand(ProjectCommand command, string[] arguments, Std::CharWriter output, Std::CharWriter error,
+	within allocator)
+{
+	string[] programArguments = default;
+	if (command == ProjectCommand.RUN)
+		for (nuint index = 0; index < arguments.length; index++)
+			if (arguments[index].compareTo("--") == 0)
+			{
+				programArguments = arguments[index + 1..];
+				arguments = arguments[..index];
+				break;
+			}
+	CommandArguments* storage = new CommandArguments() finally delete;
+	if (storage == null)
+		return 2;
+	ProjectCommandOptions options = { .command = command, .budget = 256 * 1024 * 1024 };
+	ArgParseResult parsed = readProjectCommandArguments(arguments, storage, &options, output, error);
+	if (parsed.status == HELP_REQUESTED)
+		return 0;
+	if (storage.exhausted)
+	{
+		error.writeLine("campc: unable to keep the command-line values.");
+		return 2;
+	}
+	if (parsed.status != OK)
+		return parsed.exitCode == 0 ? 2 : parsed.exitCode;
+	if (storage.conflict != null)
+	{
+		error.write("campc: --");
+		error.write(storage.conflict);
+		error.write(" conflicts with --");
+		error.write(storage.conflict);
+		error.writeLine(" given earlier on the command line");
+		return 1;
+	}
+	return executeProjectCommand(storage, &options, programArguments, output, error);
+}
+
+int executeProjectCommand(CommandArguments* storage, const ProjectCommandOptions* options, string[] programArguments,
+	Std::CharWriter output, Std::CharWriter error, within allocator)
+{
+	string implicitInput = null finally delete;
+	if (options.inputCount == 0)
+	{
+		ImplicitProjectSelection selection;
+		implicitInput = discoverImplicitProject(".", out selection);
+		if (implicitInput == null)
+		{
+			writeMissingCommandInput(selection, error);
+			return 1;
+		}
+	}
+	string input = implicitInput == null ? options.inputs[0] : implicitInput;
+	const char[] target = options.target == null ? "wir" : (const char[])options.target;
+	if (!checkProjectCommandTarget(options, target, programArguments, error))
+		return 2;
+	OperationStatus status;
+	bool builds = options.command == ProjectCommand.BUILD || options.command == ProjectCommand.REBUILD;
+	string buildIdentity = builds ? commandBuildIdentity() : null finally delete;
+	ServiceOptions serviceOptions = { .memoryBudget = options.budget };
+	if (buildIdentity != null)
+		serviceOptions.suppliedIdentity = buildIdentity;
+	CompilerService* service = CompilerService.begin(serviceOptions, out status) finally delete;
+	if (service == null)
+	{
+		writeCommandFailure(error, "service creation", status);
+		return 1;
+	}
+	if (options.command == ProjectCommand.RUN && metadataPathEndsWith(input, ".wir"))
+		return runCommandSavedProgram(service, input, options, programArguments, error);
+	return executeCapturedCommand(service, storage, options, input, target, programArguments, output, error);
+}
+
+bool checkProjectCommandTarget(const ProjectCommandOptions* options, const char[] target, string[] arguments,
+	Std::CharWriter error)
+{
+	if (target.compareTo("wir") == 0)
+		return true;
+	if (options.command == ProjectCommand.RUN && arguments.length != 0)
+	{
+		error.writeLine("campc: program arguments after -- require interpreted run.");
+		return false;
+	}
+	if (options.command == ProjectCommand.COVER)
+	{
+		error.writeLine("campc: native coverage is not available yet; use --target wir.");
+		return false;
+	}
+	if (target.compareTo("c99") != 0)
+		return true;
+	if (options.command == ProjectCommand.TEST)
+	{
+		error.writeLine("campc: test --target c99 has no program to run; use --target host.");
+		return false;
+	}
+	if (options.command == ProjectCommand.RUN)
+	{
+		error.writeLine("campc: `run --target c99` has nothing to run: `c99` only generates the C tree. Use `campc build --target c99`, or run a native target.");
+		return false;
+	}
+	if (options.output != null)
+	{
+		error.writeLine("campc: `-o` does not apply to `--target c99`, which writes the C tree to `bin/c99/<module-name>` in the output root.");
+		return false;
+	}
+	return true;
+}
+
+int executeCapturedCommand(CompilerService* service, CommandArguments* storage, const ProjectCommandOptions* options,
+	string input, const char[] target, string[] programArguments, Std::CharWriter output, Std::CharWriter error, within allocator)
+{
+	OperationStatus status;
+	bool portable = target.compareTo("wir") == 0;
+	BuildOptions* build = service.newBuildOptions() finally delete;
+	if (build == null)
+		return 1;
+	uint rejected = 0;
+	status = build.readArguments(storage.buildTokens[..storage.buildCount], out rejected);
+	if (status != OK)
+	{
+		if (rejected < storage.buildCount)
+		{
+			error.write("campc: invalid build option ");
+			error.writeLine(storage.buildTokens[rejected]);
+		}
+		else
+			writeCommandFailure(error, "build options", status);
+		return 2;
+	}
+	status = build.setTarget(target);
+	if (status == OK && options.output != null)
+		status = build.setOutput(options.output);
+	if (status == OK)
+		status = build.setProfile(options.profile);
+	if (status != OK)
+	{
+		writeCommandFailure(error, "build options", status);
+		return 1;
+	}
+	build.setVerify(options.verify);
+	build.setRebuild(options.command == ProjectCommand.REBUILD);
+	CompilerDiagnosticSet* diagnostics = null finally delete;
+	Project* project = openCommandProject(service, build, input, options, out status, out diagnostics) finally delete;
+	if (project == null)
+	{
+		writeCommandProjectFailure(input, diagnostics, status, error);
+		return 1;
+	}
+	if (options.command == ProjectCommand.RUN && portable)
+		return runCommandProjectProgram(project, input, programArguments, options.logLimit, error);
+	if (isProjectTestCommand(options.command))
+		return runProjectTests(project, build, input, options, output, error);
+	if (options.command == ProjectCommand.CLEAN)
+	{
+		writeCommandFailure(error, "project operation", OperationStatus.INCOMPLETE);
+		return 1;
+	}
+	return buildCommandProduct(project, build, options.command, portable, programArguments, error);
+}
+
+int buildCommandProduct(Project* project, BuildOptions* build, ProjectCommand command, bool portable,
+	string[] programArguments, Std::CharWriter error, within allocator)
+{
+	OperationStatus status;
+	BuildResult* result = project.build(build, out status) finally delete;
+	if (result != null && result.diagnostics() != null)
+		writePhysicalCommandDiagnostics(result.diagnostics(), error);
+	if (result == null || !result.succeeded())
+	{
+		writeCommandFailure(error, portable ? "WIR build" : "native build", status);
+		if (result != null)
+		{
+			nuint length;
+			const char* detail = result.toolchainDetail(out length);
+			if (length != 0)
+				{
+				const char[] message = { .elements = detail, .length = length };
+				error.writeLine(message);
+			}
+		}
+		return 1;
+	}
+	if (command != ProjectCommand.RUN)
+		return 0;
+	int exitCode;
+	status = result.run(programArguments, out exitCode);
+	if (status != OK)
+	{
+		writeCommandFailure(error, "native execution", status);
+		return 1;
+	}
+	return exitCode;
+}
+
+escaped Project* openCommandProject(CompilerService* service, BuildOptions* build, string input,
+	const ProjectCommandOptions* options, out OperationStatus status, out escaped CompilerDiagnosticSet* diagnostics,
+	within allocator)
+{
+	if (metadataPathEndsWith(input, ".campbuild") && options.inputCount <= 1)
+		return openProject(service, input, build, out status, out diagnostics);
+	diagnostics = null;
+	status = RESOURCE_LIMIT;
+	List<char>* manifest = new List<char>() finally delete;
+	if (manifest == null)
+		return null;
+	for (uint index = 0; index < options.inputCount; index++)
+	{
+		const char[] source = options.inputs[index];
+		if (metadataPathEndsWith(source, ".campbuild"))
+			manifest.add('@');
+		manifest.add('"');
+		foreach (char character in source)
+		{
+			if (character == '"' || character == '\\')
+				manifest.add('\\');
+			manifest.add(character);
+		}
+		manifest.add('"');
+		manifest.add('\n');
+	}
+	const char[] file = Path.fileNameSpan(input);
+	nuint extension = metadataPathEndsWith(file, ".camp") ? 5 : 0;
+	string synthetic = new $"{file[..file.length - extension]}.campbuild" finally delete;
+	char[] request = manifest.takeBuffer() finally delete;
+	if (synthetic == null || request.elements == null)
+		return null;
+	return openProjectText(service, synthetic, request, build, out status, out diagnostics);
+}
+
+void writeCommandProjectFailure(string input, const CompilerDiagnosticSet* diagnostics, OperationStatus status,
+	Std::CharWriter error, within allocator)
+{
+	if (diagnostics != null && diagnostics.count() != 0)
+	{
+		writePhysicalCommandDiagnostics(diagnostics, error);
+		return;
+	}
+	if (status == NOT_FOUND && metadataPathEndsWith(input, ".campbuild") && !FileSystem.exists(input))
+	{
+		error.write("campc: the build file ");
+		error.write(input);
+		error.writeLine(" was not found. Check the path, or create the file.");
+		return;
+	}
+	writeCommandFailure(error, "build model loading", status);
+}
+
+void writeMissingCommandInput(ImplicitProjectSelection selection, Std::CharWriter error)
+{
+	switch (selection)
+	{
+		case ImplicitProjectSelection.LOOSE_SOURCES:
+			error.writeLine("Specify a .campbuild file or source file. The current directory contains .camp source files, so no implicit .campbuild target was selected.");
+			break;
+		case ImplicitProjectSelection.NO_BUILD_FILE:
+			error.writeLine("Specify a .campbuild file or source file. The current directory does not contain a .campbuild file.");
+			break;
+		case ImplicitProjectSelection.MULTIPLE_BUILD_FILES:
+			error.writeLine("Specify a .campbuild file. The current directory contains multiple .campbuild files.");
+			break;
+		case ImplicitProjectSelection.UNREADABLE_DIRECTORY:
+			error.writeLine("campc: the current directory could not be read.");
+			break;
+		default: error.writeLine("campc: out of memory"); break;
+	}
+}

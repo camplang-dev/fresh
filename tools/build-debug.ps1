@@ -40,6 +40,8 @@ if (($selected -contains 'campc') -or ($selected -contains 'std-lib')) {
 	if ($null -eq $artifact) { throw "build-debug: no Debug campc under $compilerBin; build the campc module first" }
 	$copy = Join-Path $compilerBin $artifact.Name
 	if ($selected -contains 'campc') {
+		. (Join-Path $PSScriptRoot 'camp-runtime.ps1')
+		Copy-CampRuntime $repoRoot $artifact $compilerBin
 		Copy-Item -LiteralPath $artifact.FullName -Destination $copy -Force
 		& (Join-Path $PSScriptRoot 'stamp-compiler.ps1') -Compiler $copy
 		& (Join-Path $PSScriptRoot 'stamp-compiler.ps1') -Compiler $artifact.FullName

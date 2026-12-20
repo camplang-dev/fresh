@@ -67,6 +67,8 @@ if wanted campc || wanted std-lib; then
 	[ -n "$artifact" ] || { echo "build-debug: no Debug campc under $compiler_bin; build the campc module first" >&2; exit 1; }
 	case "$artifact" in *.exe) name='campc.exe' ;; *) name='campc' ;; esac
 	if wanted campc; then
+		source "$repo_root/tools/camp-runtime.sh"
+		copy_camp_runtime "$repo_root" "$artifact" "$compiler_bin"
 		cp "$artifact" "$compiler_bin/$name"
 		"$repo_root/tools/stamp-compiler.sh" "$compiler_bin/$name"
 		"$repo_root/tools/stamp-compiler.sh" "$artifact"

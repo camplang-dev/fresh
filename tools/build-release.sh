@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Promotes the working tree to the installed release: builds the Release `campc` with the bootstrap compiler, builds the
 # standard library image with it, checks that nothing is newly broken, and only then replaces bin/campc,
-# bin/campc.stamp, lib/std/std.wir, the language server bin/camp-lsp and the debug adapter bin/camp-dap below the repository root. Afterwards
+# bin/campc.stamp, the Camp and Waystone runtime libraries, lib/std/std.wir, the language server bin/camp-lsp and the debug adapter bin/camp-dap below the repository root. Afterwards
 # `bin/campc` needs no environment variable: it
 # finds `lib/std/std.wir` beside its own `bin` directory.
 #
@@ -69,6 +69,8 @@ case "$dap_artifact" in *.exe) dap_name='camp-dap.exe' ;; *) dap_name='camp-dap'
 staging="$repo_root/tmp/build-release/staging"
 rm -rf "$staging"
 mkdir -p "$staging/bin" "$staging/lib/std"
+source "$repo_root/tools/camp-runtime.sh"
+copy_camp_runtime "$repo_root" "$artifact" "$staging/bin"
 cp "$artifact" "$staging/bin/$name"
 cp "$lsp_artifact" "$staging/bin/$lsp_name"
 cp "$dap_artifact" "$staging/bin/$dap_name"
@@ -111,6 +113,12 @@ echo "build-release: camp-dap smoke"
 
 # --- replace the installation ------------------------------------------------------------------------------------
 mkdir -p "$repo_root/bin" "$repo_root/lib"
+for runtime in "$staging/bin"/*.dylib "$staging/bin"/*.so "$staging/bin"/*.dll; do
+	[ ! -f "$runtime" ] || cp "$runtime" "$repo_root/bin/${runtime##*/}.installing"
+done
+for runtime in "$staging/bin"/*.dylib "$staging/bin"/*.so "$staging/bin"/*.dll; do
+	[ ! -f "$runtime" ] || mv -f "$repo_root/bin/${runtime##*/}.installing" "$repo_root/bin/${runtime##*/}"
+done
 cp "$staging/bin/$name" "$repo_root/bin/$name.installing"
 mv -f "$repo_root/bin/$name.installing" "$repo_root/bin/$name"
 cp "$staging/bin/campc.stamp" "$repo_root/bin/campc.stamp"

@@ -1,6 +1,6 @@
 # The PowerShell twin of build-release.sh: promotes the working tree to the installed release. It builds the Release
 # `campc` with the bootstrap compiler and the standard library image with it, checks that nothing is newly broken, and
-# only then replaces bin\campc.exe, bin\campc.stamp, lib\std\std.wir the language server bin\camp-lsp.exe and the debug adapter bin\camp-dap.exe below the
+# only then replaces bin\campc.exe, bin\campc.stamp, the Camp and Waystone runtime libraries, lib\std\std.wir, the language server bin\camp-lsp.exe and the debug adapter bin\camp-dap.exe below the
 # repository root. The Release camp-lsp must pass tools\smoke-lsp.ps1 over real pipes before it is installed. It refuses a tree
 # with uncommitted changes under projects/ or tools/. The bootstrap is the first of CAMP_BOOTSTRAP_TOOL, the first line
 # of local/bootstrap-tool, and campc on the path.
@@ -60,6 +60,8 @@ try {
 	$staging = Join-Path $repoRoot 'tmp/build-release/staging'
 	if (Test-Path -LiteralPath $staging) { Remove-Item -Recurse -Force -LiteralPath $staging }
 	New-Item -ItemType Directory -Force -Path (Join-Path $staging 'bin'), (Join-Path $staging 'lib/std') | Out-Null
+	. (Join-Path $PSScriptRoot 'camp-runtime.ps1')
+	Copy-CampRuntime $repoRoot $artifact (Join-Path $staging 'bin')
 	Copy-Item -LiteralPath $artifact.FullName -Destination (Join-Path $staging "bin/$name")
 	Copy-Item -LiteralPath (Join-Path $artifact.DirectoryName 'campc.stamp') -Destination (Join-Path $staging 'bin/campc.stamp')
 	Copy-Item -LiteralPath $lspArtifact.FullName -Destination (Join-Path $staging "bin/$lspName")
@@ -97,6 +99,9 @@ try {
 	if ($LASTEXITCODE -ne 0) { throw 'build-release: the staged camp-dap failed its smoke test; nothing was installed' }
 
 	New-Item -ItemType Directory -Force -Path (Join-Path $repoRoot 'bin'), (Join-Path $repoRoot 'lib') | Out-Null
+	Get-ChildItem -LiteralPath (Join-Path $staging 'bin') -File |
+		Where-Object { $_.Extension -in '.dll', '.dylib', '.so' } |
+		ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $repoRoot 'bin') -Force }
 	Copy-Item -LiteralPath $staged -Destination (Join-Path $repoRoot "bin/$name") -Force
 	Copy-Item -LiteralPath (Join-Path $staging 'bin/campc.stamp') -Destination (Join-Path $repoRoot 'bin/campc.stamp') -Force
 	Copy-Item -LiteralPath (Join-Path $staging "bin/$lspName") -Destination (Join-Path $repoRoot "bin/$lspName") -Force

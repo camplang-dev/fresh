@@ -1,0 +1,483 @@
+namespace Camp;
+
+/// The most coverage records one [CompilationCoverage] keeps; more are dropped and reported as an overflow.
+public inline uint COVERAGE_RECORD_LIMIT = 1048576;
+
+/// Says what one coverage record counts.
+public enum CompilationCoverageKind: byte
+{
+	/// A source line: [CompilationCoverageRecord.hits] is how often it ran.
+	LINE,
+	/// A function: [CompilationCoverageRecord.hits] is how often it was entered.
+	FUNCTION,
+	/// A conditional branch or one outcome of a switch.
+	BRANCH,
+}
+
+/// Says where code came from.
+public enum CompilationCoverageOrigin: byte
+{
+	/// Code the author wrote.
+	AUTHORED,
+	/// Code the compiler generated from a declaration, such as a constructor or an iterator state.
+	EXPANDED,
+	/// Hidden implementation code, such as a lowering helper.
+	IMPLEMENTATION,
+}
+
+/// Holds one counted source region.
+public struct CompilationCoverageRecord
+{
+	CompilationCoverageKind kind;
+	CompilationCoverageOrigin origin;
+	/// The file, as a number [CompilationCoverage.pathOf] resolves.
+	uint file;
+	/// The 1-based source line.
+	uint line;
+	/// The 1-based column of a branch; for a function, one more than the number of its qualified name in
+	/// [CompilationCoverage.pathOf]; zero for a line.
+	uint column;
+	/// How often the region ran; for a branch, how often it was taken.
+	uint hits;
+	/// For a branch, how often it was not taken; zero otherwise.
+	uint other;
+	/// A switch outcome's one-based ordinal at this location. Source arms have their own locations.
+	/// Zero identifies a conditional branch.
+	uint switchArm;
+}
+
+/// Accumulates source coverage over many test runs and merges the results deterministically.
+/// @remarks A record is identified by its kind, origin, file, line and column, so the same source counted by
+/// two runs adds up on one record and a merge gives the same totals in any order. Counts stop at the largest
+/// 32-bit value, and the number of records stops at [COVERAGE_RECORD_LIMIT]; a run that would pass it is
+/// reported by [getOverflowed] and the records it could not add are dropped and counted by [getDroppedCount].
+/// Counts into records that exist keep adding after the limit. A full accumulator therefore depends on the order
+/// in which regions arrived, which is the order of the runs; the same runs in the same order always give the same
+/// records, and the overflow flag says the order now matters.
+public escaped class CompilationCoverage
+{
+	Table<CompilationCoverageRecord> records;
+	Table<char> pathCharacters;
+	Table<uint> pathStarts;
+	Table<uint> pathLengths;
+	escaped uint[] slots;
+	uint slotMask;
+	escaped uint[] order;
+	bool orderValid;
+	bool overflowed;
+	uint runs;
+	uint limit;
+	uint dropped;
+
+	/// Creates an empty accumulator whose storage comes from the creating allocator.
+	public CompilationCoverage(within this.allocator)
+	{
+	}
+
+	/// Releases the records, the file names and the lookup tables.
+	public ~CompilationCoverage()
+	{
+		within (this.allocator)
+		{
+			this.records.release();
+			this.pathCharacters.release();
+			this.pathStarts.release();
+			this.pathLengths.release();
+			if (this.slots.elements != null)
+				delete this.slots;
+			if (this.order.elements != null)
+				delete this.order;
+		}
+	}
+
+	/// Returns how many runs were added.
+	public uint getRunCount() => this.runs;
+
+	/// Reports whether a run could not add every record because the limit was reached.
+	public bool getOverflowed() => this.overflowed;
+
+	/// Lowers the number of records this accumulator keeps below [COVERAGE_RECORD_LIMIT]; zero or more selects the default.
+	public void setRecordLimit(uint count)
+	{
+		this.limit = count;
+	}
+
+	/// Returns how many records were dropped because the limit was reached.
+	public uint getDroppedCount() => this.dropped;
+
+	/// Returns the number of records.
+	public uint getRecordCount() => this.records.count;
+
+	/// Returns the path of a file number a record carries, or an empty text for a number that is not one.
+	public const char[] pathOf(uint file)
+	{
+		if (file >= this.pathStarts.count)
+			return default;
+		uint start = (*this.pathStarts.at(file));
+		uint length = (*this.pathLengths.at(file));
+		return this.pathCharacters.range(start, length);
+	}
+
+	/// Copies the record at [position] of the order every consumer sees: by path, then line, column, kind and origin.
+	/// - position: The zero-based position, below [getRecordCount].
+	/// - record: Receives the record.
+	/// @returns False when [position] is out of range.
+	public bool readRecord(uint position, out CompilationCoverageRecord record)
+	{
+		record = default;
+		if (position >= this.records.count)
+			return false;
+		if (!this.orderValid && !this.sortOrder())
+			return false;
+		record = (*this.records.at(this.order[position]));
+		return true;
+	}
+
+	/// Adds the records of [other] to this accumulator, summing records that name the same region.
+	/// @returns False when this accumulator reached its record limit.
+	public bool merge(CompilationCoverage* other)
+	{
+		bool complete = true;
+		for (uint index = 0; index < other.records.count; index++)
+		{
+			CompilationCoverageRecord record = (*other.records.at(index));
+			record.file = this.findPath(other.pathOf(record.file), true);
+			if (record.kind == CompilationCoverageKind.FUNCTION && record.column != 0)
+				record.column = this.findPath(other.pathOf(record.column - 1), true) + 1;
+			if (!this.add(record))
+				complete = false;
+		}
+		this.runs += other.runs;
+		return complete;
+	}
+
+	/// Counts one finished run, whose records were added; the run number only reports how much was merged.
+	public void finishRun()
+	{
+		this.runs++;
+	}
+
+	// Returns the file number of [path], adding it when [create] is set, and the largest number for an unknown path.
+	public uint findPath(const char[] path, bool create)
+	{
+		for (uint file = 0; file < this.pathStarts.count; file++)
+		{
+			const char[] known = this.pathOf(file);
+			if (known.length == path.length && coverageTextEquals(known, path))
+				return file;
+		}
+		if (!create)
+			return uint.MAX;
+		within (this.allocator)
+		{
+			uint start = this.pathCharacters.count;
+			if (!this.pathCharacters.reserve((uint)path.length) || !this.pathStarts.reserve(1) || !this.pathLengths.reserve(1))
+				return uint.MAX;
+			for (nuint index = 0; index < path.length; index++)
+				this.pathCharacters.append(path[index]);
+			this.pathStarts.append(start);
+			this.pathLengths.append((uint)path.length);
+		}
+		return this.pathStarts.count - 1;
+	}
+
+	// Adds one record, summing it into an existing record of the same region.
+	public bool add(CompilationCoverageRecord record)
+	{
+		if (!this.ensureSlots())
+			return false;
+		uint slot = coverageHash(record) & this.slotMask;
+		while (this.slots[slot] != 0)
+		{
+			CompilationCoverageRecord* known = this.records.at(this.slots[slot] - 1);
+			if (known.kind == record.kind && known.origin == record.origin && known.file == record.file
+				&& known.line == record.line && known.column == record.column && known.switchArm == record.switchArm)
+			{
+				known.hits = coverageSaturatingAdd(known.hits, record.hits);
+				known.other = coverageSaturatingAdd(known.other, record.other);
+				return true;
+			}
+			slot = (slot + 1) & this.slotMask;
+		}
+		if (this.records.count >= COVERAGE_RECORD_LIMIT || (this.limit != 0 && this.records.count >= this.limit))
+		{
+			this.overflowed = true;
+			this.dropped = coverageSaturatingAdd(this.dropped, 1);
+			return false;
+		}
+		bool appended = false;
+		within (this.allocator) appended = this.records.append(record);
+		if (!appended)
+		{
+			this.overflowed = true;
+			return false;
+		}
+		this.slots[slot] = this.records.count;
+		this.orderValid = false;
+		return true;
+	}
+
+	// Keeps the hash slots at most half full, rebuilding them when the records outgrow them.
+	bool ensureSlots()
+	{
+		if (this.slots.elements != null && (this.records.count + 1) * 2 <= this.slots.length)
+			return true;
+		uint capacity = this.slots.elements == null ? 64 : (uint)this.slots.length * 2;
+		uint[] grown = within (this.allocator) new uint[capacity];
+		if (grown.elements == null)
+			return false;
+		uint mask = capacity - 1;
+		for (uint index = 0; index < this.records.count; index++)
+		{
+			CompilationCoverageRecord stored = (*this.records.at(index));
+			uint slot = coverageHash(stored) & mask;
+			while (grown[slot] != 0)
+				slot = (slot + 1) & mask;
+			grown[slot] = index + 1;
+		}
+		if (this.slots.elements != null)
+			within (this.allocator) delete this.slots;
+		this.slots = (escaped uint[])grown;
+		this.slotMask = mask;
+		return true;
+	}
+
+	// Orders the record numbers by path text, line, column, kind and origin, so a result never depends on the order in
+	// which runs were added or on the numbers files were given.
+	bool sortOrder()
+	{
+		uint count = this.records.count;
+		uint[] first = within (this.allocator) new uint[count];
+		uint[] second = within (this.allocator) new uint[count];
+		if (first.elements == null || second.elements == null)
+		{
+			within (this.allocator)
+			{
+				if (first.elements != null)
+					delete first;
+				if (second.elements != null)
+					delete second;
+			}
+			return false;
+		}
+		for (uint index = 0; index < count; index++)
+			first[index] = index;
+		// A bottom-up merge sort; it is stable and needs no recursion.
+		for (uint width = 1; width < count; width *= 2)
+		{
+			for (uint start = 0; start < count; start += 2 * width)
+			{
+				uint middle = start + width < count ? start + width : count;
+				uint end = start + 2 * width < count ? start + 2 * width : count;
+				uint left = start;
+				uint right = middle;
+				uint out_ = start;
+				while (left < middle && right < end)
+				{
+					if (this.recordPrecedes(first[right], first[left]))
+						second[out_++] = first[right++];
+					else
+						second[out_++] = first[left++];
+				}
+				while (left < middle)
+					second[out_++] = first[left++];
+				while (right < end)
+					second[out_++] = first[right++];
+			}
+			uint[] swap = first;
+			first = second;
+			second = swap;
+		}
+		within (this.allocator)
+		{
+			if (this.order.elements != null)
+				delete this.order;
+			delete second;
+		}
+		this.order = (escaped uint[])first;
+		this.orderValid = true;
+		return true;
+	}
+
+	bool recordPrecedes(uint left, uint right)
+	{
+		CompilationCoverageRecord a = (*this.records.at(left));
+		CompilationCoverageRecord b = (*this.records.at(right));
+		int path = coverageTextCompare(this.pathOf(a.file), this.pathOf(b.file));
+		if (path != 0)
+			return path < 0;
+		if (a.line != b.line)
+			return a.line < b.line;
+		if (a.kind != b.kind)
+			return (byte)a.kind < (byte)b.kind;
+		if (a.kind == CompilationCoverageKind.FUNCTION)
+		{
+			// A function's column is the number of its name, which depends on arrival order; its name does not.
+			const char[] leftName = default;
+			const char[] rightName = default;
+			if (a.column != 0)
+				leftName = this.pathOf(a.column - 1);
+			if (b.column != 0)
+				rightName = this.pathOf(b.column - 1);
+			int name = coverageTextCompare(leftName, rightName);
+			if (name != 0)
+				return name < 0;
+		}
+		else if (a.column != b.column)
+			return a.column < b.column;
+		if (a.origin != b.origin)
+			return (byte)a.origin < (byte)b.origin;
+		return a.switchArm < b.switchArm;
+	}
+}
+
+uint coverageSaturatingAdd(uint left, uint right) => right > uint.MAX - left ? uint.MAX : left + right;
+
+uint coverageHash(CompilationCoverageRecord record)
+{
+	uint hash = 2166136261;
+	hash = (hash ^ (uint)record.kind) * 16777619;
+	hash = (hash ^ (uint)record.origin) * 16777619;
+	hash = (hash ^ record.file) * 16777619;
+	hash = (hash ^ record.line) * 16777619;
+	hash = (hash ^ record.column) * 16777619;
+	hash = (hash ^ record.switchArm) * 16777619;
+	return hash;
+}
+
+bool coverageTextEquals(const char[] left, const char[] right)
+{
+	if (left.length != right.length)
+		return false;
+	for (nuint index = 0; index < left.length; index++)
+		if (left[index] != right[index])
+			return false;
+	return true;
+}
+
+// Compares two paths byte by byte; a shorter path that is a prefix of the other comes first.
+int coverageTextCompare(const char[] left, const char[] right)
+{
+	nuint shared = left.length < right.length ? left.length : right.length;
+	for (nuint index = 0; index < shared; index++)
+		if (left[index] != right[index])
+			return (byte)left[index] < (byte)right[index] ? -1 : 1;
+	if (left.length == right.length)
+		return 0;
+	return left.length < right.length ? -1 : 1;
+}
+
+// Maps the origin of the symbol that caused an instruction to the category a coverage record reports.
+public CompilationCoverageOrigin coverageOriginOf(const SymbolIndex* symbols, SymbolId cause)
+{
+	if ((uint)cause == 0 || (uint)cause > symbols.getSymbolCount())
+		return CompilationCoverageOrigin.AUTHORED;
+	SymbolOriginKind kind = symbols.getSymbol((uint)cause - 1).getContract().getOrigin();
+	if (kind == SymbolOriginKind.AUTHORED)
+		return CompilationCoverageOrigin.AUTHORED;
+	if (kind == SymbolOriginKind.DECLARATION_EXPANSION || kind == SymbolOriginKind.ABI_EXPANSION)
+		return CompilationCoverageOrigin.EXPANDED;
+	return CompilationCoverageOrigin.IMPLEMENTATION;
+}
+
+inline uint COVERAGE_NAME_CAPACITY = 256;
+
+// Reports whether [symbol] or a declaration enclosing it is one of the symbols marked as test code.
+public bool coverageIsTestCode(const SymbolIndex* symbols, bool[] marked, SymbolId symbol)
+{
+	SymbolId current = symbol;
+	for (uint depth = 0; depth < 8 && (uint)current != 0 && (uint)current <= symbols.getSymbolCount(); depth++)
+	{
+		if (marked[(uint)current - 1])
+			return true;
+		current = symbols.getSymbol((uint)current - 1).owner;
+	}
+	return false;
+}
+
+// Returns the offset of the `{` or `=>` that starts a body, or of the `;` that ends a declaration, after the parameters.
+public uint coverageBodyStart(const char[] source, uint from)
+{
+	uint depth = 0;
+	for (nuint index = from; index < source.length; index++)
+	{
+		char value = source[index];
+		if (value == '(')
+			depth++;
+		else if (value == ')' && depth != 0)
+			depth--;
+		else if (depth == 0 && (value == '{' || value == ';' || (value == '=' && index + 1 < source.length && source[index + 1] == '>')))
+			return (uint)index;
+	}
+	return from;
+}
+
+// The records of the function being read, kept until its last instruction is seen.
+public struct CompilationCoverageGroup
+{
+	uint function;
+	Table<CompilationCoverageRecord> lines;
+	// The count of the entry instruction, which is the function's count.
+	uint entryHits;
+	// The first located instruction names the function.
+	bool located;
+	CompilationCoverageRecord named;
+	// The offset where the function's body starts; what the function located before it is entry work.
+	uint bodyStart;
+	// The opening of the user body, where the compiler locates async frame bookkeeping.
+	SourceLocation asyncBody;
+	// Set for a test declaration, which no coverage counts.
+	bool skip;
+	fixed char[COVERAGE_NAME_CAPACITY] nameCharacters;
+	uint nameLength;
+}
+
+// Keeps the largest count seen for one line of the function being read.
+public bool compilationRaiseCoverageLine(
+	CompilationCoverageGroup* group,
+	CompilationCoverageOrigin origin,
+	uint file,
+	uint line,
+	uint hits,
+	within Allocator* allocator)
+{
+	for (uint index = group.lines.count; index > 0; index--)
+	{
+		CompilationCoverageRecord* known = group.lines.at(index - 1);
+		if (known.line == line && known.file == file && known.origin == origin)
+		{
+			if (hits > known.hits)
+				known.hits = hits;
+			return true;
+		}
+	}
+	CompilationCoverageRecord record = { CompilationCoverageKind.LINE, origin, file, line, 0, hits, 0 };
+	return group.lines.append(record);
+}
+
+// Adds the finished function's records to the accumulator and starts the next group.
+public bool compilationFlushCoverageGroup(CompilationCoverage* coverage, CompilationCoverageGroup* group)
+{
+	bool complete = true;
+	if (group.located)
+	{
+		CompilationCoverageRecord function = group.named;
+		function.hits = group.entryHits;
+		uint name = coverage.findPath(group.nameCharacters[..group.nameLength], true);
+		function.column = name == uint.MAX ? 0 : name + 1;
+		if (!coverage.add(function))
+			complete = false;
+	}
+	for (uint index = 0; index < group.lines.count; index++)
+	{
+		CompilationCoverageRecord line = (*group.lines.at(index));
+		if (!coverage.add(line))
+			complete = false;
+	}
+	group.lines.clear();
+	group.located = false;
+	group.skip = false;
+	group.asyncBody = default;
+	group.entryHits = 0;
+	return complete;
+}

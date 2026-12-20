@@ -1,0 +1,283 @@
+namespace Camp;
+
+internal enum MetadataCommandKind
+{
+	JSON,
+	CAMP_SOURCE,
+	COMPARE,
+	EMIT,
+}
+
+internal struct MetadataCommandOptions
+{
+	MetadataCommandKind kind;
+	const char[] input;
+	const char[] comparisonInput;
+	const char[] identity;
+	const char[] outputPath;
+	uint maxDeclarations;
+	ulong maxBytes;
+	bool exportedOnly;
+	bool omitDocumentation;
+	bool compareConditions;
+	bool compareSourceProjection;
+}
+
+internal bool metadataPathEndsWith(const char[] path, const char[] suffix)
+{
+	return path.length >= suffix.length && path[path.length - suffix.length..].compareTo(suffix) == 0;
+}
+
+internal void writeCommandSourceDiagnostics(const CompilerDiagnosticSet* diagnostics, const char[] path, const char[] source,
+	Std::CharWriter output, within allocator)
+{
+	if (diagnostics == null)
+		return;
+	for (uint index = 0; index < diagnostics.count(); index++)
+	{
+		CompilerDiagnostic diagnostic;
+		uint length = 0;
+		if (!diagnostics.read(index, out diagnostic) || diagnostics.format(index, default, out length) != BUFFER_TOO_SMALL)
+			continue;
+		char[] message = new char[length] finally delete;
+		if (message.elements == null || diagnostics.format(index, message, out length) != OK)
+			continue;
+		writeLocatedDiagnostic((const char[] text, thrown Camp::IoError failure) =>
+		{
+			Std::IoError localFailure = default;
+			output.writeAll(text, catch localFailure);
+			if (localFailure != Std::IoError.OK)
+				throw (Camp::IoError)(uint)localFailure;
+			return text.length;
+		}, path, source, &diagnostic, message[..length], false, false);
+	}
+}
+
+escaped MetadataArtifact* openCommandMetadata(CompilerService* service, BuildOptions* buildOptions,
+	const char[] path, const char[] identity, const char[] phase, Std::CharWriter error, within allocator)
+{
+	OperationStatus status;
+	const char[] moduleIdentity = identity.length == 0 ? path : identity;
+	if (metadataPathEndsWith(path, ".camp"))
+	{
+		byte[] bytes = readCommandSourceFile(path, out status) finally delete;
+		if (status != OK)
+		{
+			writeCommandFailure(error, phase, status == NOT_FOUND ? FAILED : status);
+			return null;
+		}
+		CompilerDiagnosticSet* diagnostics;
+		SourceAnalysis* analyzed = service.analyzeSourceSnapshot(path, bytes, out status, out diagnostics) finally delete;
+		finally delete diagnostics;
+		if (analyzed == null)
+		{
+			writeCommandFailure(error, phase, status);
+			writeCommandSourceDiagnostics(diagnostics, path,
+				{ .elements = (const char*)bytes.elements, .length = bytes.length }, error);
+			return null;
+		}
+		const CompilerDiagnosticSet* notices = analyzed.diagnostics();
+		if (notices.count() != 0)
+		{
+			uint length = 0;
+			analyzed.copySource(default, out length);
+			char[] text = new char[length] finally delete;
+			if ((length != 0 && text.elements == null) || analyzed.copySource(text, out length) != OK)
+			{
+				writeCommandFailure(error, phase, RESOURCE_LIMIT);
+				return null;
+			}
+			writeCommandSourceDiagnostics(notices, path, text[..length], error);
+		}
+		MetadataArtifact* artifact = analyzed.metadata(moduleIdentity, out status);
+		if (artifact == null)
+			writeCommandFailure(error, phase, status);
+		return artifact;
+	}
+	if (metadataPathEndsWith(path, ".campbuild"))
+	{
+		CompilerDiagnosticSet* diagnostics;
+		Project* project = openProject(service, path, buildOptions, out status, out diagnostics) finally delete;
+		if (project == null)
+		{
+			delete diagnostics;
+			writeCommandFailure(error, phase, status);
+			return null;
+		}
+		MetadataArtifact* artifact = project.metadataFromSources(moduleIdentity, out status, out diagnostics);
+		finally delete diagnostics;
+		if (artifact == null)
+			writeCommandFailure(error, phase, status);
+		return artifact;
+	}
+	MetadataArtifact* artifact = openMetadataFile(path, false, out status);
+	if (artifact == null)
+		writeCommandFailure(error, phase, status);
+	return artifact;
+}
+
+int writeCommandMetadataProjection(const MetadataArtifact* artifact, const MetadataCommandOptions* options,
+	Std::CharWriter output, Std::CharWriter error, within allocator)
+{
+	bool json = options.kind == MetadataCommandKind.JSON;
+	bool save = !json && options.outputPath.length != 0;
+	List<char>* buffer = (save ? new List<char>() : null) finally delete;
+	if (save && buffer == null)
+		return 1;
+	Std::CharWriter projection = save ? buffer.CharWriter : output;
+	Camp::IoError writeError;
+	MetadataOutputResult result;
+	if (json)
+		result = artifact.writeJson({ options.maxDeclarations, options.maxBytes },
+			(const char[] text, thrown Camp::IoError failure) => writeCommandText(output, text), out writeError);
+	else
+		result = artifact.writeSource({ options.exportedOnly, !options.omitDocumentation, options.maxDeclarations, options.maxBytes },
+			(const char[] text, thrown Camp::IoError failure) => writeCommandText(projection, text), out writeError);
+	if (result.status != OK)
+	{
+		writeCommandFailure(error, json ? "metadata json" : "metadata camp", result.status);
+		return 1;
+	}
+	if (json)
+		output.newLine();
+	if (save)
+	{
+		char[] text = buffer.copyArray() finally delete;
+		if (text.length != buffer.Length)
+			return 1;
+		const byte[] bytes = { .elements = (const byte*)text.elements, .length = text.length };
+		if (!writeCommandMetadataFile(options.outputPath, bytes, error))
+			return 1;
+	}
+	if (result.unspelled == 0)
+		return 0;
+	error.write("campc: metadata camp could not spell ");
+	error.write(result.unspelled);
+	error.write(" facts; they are marked in the output");
+	error.newLine();
+	return 3;
+}
+
+bool writeCommandMetadataFile(const char[] path, const byte[] bytes, Std::CharWriter error, within allocator)
+{
+	string fileName = new $"{path}" finally delete;
+	const char[] directory = Path.directoryNameSpan(path);
+	string parent = new $"{directory}" finally delete;
+	if (fileName == null || parent == null)
+	{
+		writeCommandFailure(error, "metadata output", FAILED);
+		return false;
+	}
+	Std::IoError reason = default;
+	if (directory.length != 0 && !FileSystem.isDirectory(parent))
+	{
+		if (FileSystem.exists(parent))
+			reason = Std::IoError.NOT_DIRECTORY;
+		else
+			FileSystem.createDirectory(parent, true, catch reason);
+	}
+	if (reason == Std::IoError.OK)
+	{
+		FileHandle file = FileHandle.open(fileName, WRITE, CREATE_OR_TRUNCATE, SHARE_READ, catch reason);
+		if (reason == Std::IoError.OK)
+		{
+			file.write(bytes, catch reason);
+			file.close();
+		}
+	}
+	if (reason == Std::IoError.OK)
+		return true;
+	error.write("campc: error: cannot write metadata output ");
+	error.write(path);
+	error.write(": ");
+	error.writeLine(commandMetadataOutputError(reason));
+	return false;
+}
+
+const char[] commandMetadataOutputError(Std::IoError reason)
+{
+	switch (reason)
+	{
+		case Std::IoError.NOT_FOUND: return "a directory in the path does not exist";
+		case Std::IoError.PERMISSION_DENIED: return "permission denied";
+		case Std::IoError.NOT_DIRECTORY: return "a parent of the path is a file, not a directory";
+		case Std::IoError.IS_DIRECTORY: return "the path is a directory";
+		case Std::IoError.READ_ONLY: return "the file system is read-only";
+		case Std::IoError.NO_SPACE: return "no space left on the device";
+		case Std::IoError.PATH_TOO_LONG: return "the path is too long";
+		case Std::IoError.ALREADY_EXISTS: return "a file with that name already exists";
+		case Std::IoError.BUSY: return "the file is in use";
+		default: return "the file system reported an error";
+	}
+}
+
+internal nuint writeCommandText(Std::CharWriter output, const char[] text, thrown Camp::IoError failure)
+{
+	Std::IoError localFailure = default;
+	output.writeAll(text, catch localFailure);
+	if (localFailure != Std::IoError.OK)
+		throw (Camp::IoError)(uint)localFailure;
+	return text.length;
+}
+
+internal int runCommandMetadata(CompilerService* service, BuildOptions* buildOptions,
+	const MetadataCommandOptions* options, Std::CharWriter output, Std::CharWriter error, within allocator)
+{
+	bool comparison = options.kind == MetadataCommandKind.COMPARE;
+	bool emit = options.kind == MetadataCommandKind.EMIT;
+	if (emit && options.outputPath.length == 0)
+	{
+		error.writeLine("campc: metadata emit requires --output FILE");
+		return 2;
+	}
+	const char[] phase = comparison ? "API input" : emit ? "metadata emission" : "metadata input";
+	MetadataArtifact* artifact = openCommandMetadata(service, buildOptions, options.input, options.identity,
+		phase, error) finally delete;
+	if (artifact == null)
+		return 1;
+	if (emit)
+	{
+		nuint length;
+		const byte* storage = artifact.getImage().getBytes(out length);
+		const byte[] bytes = { .elements = storage, .length = length };
+		if (storage == null || !writeCommandMetadataFile(options.outputPath, bytes, error))
+			return 1;
+		output.write("metadata bytes ");
+		output.write(length);
+		output.newLine();
+		return 0;
+	}
+	if (!comparison)
+		return writeCommandMetadataProjection(artifact, options, output, error);
+
+	MetadataArtifact* candidate = openCommandMetadata(service, buildOptions, options.comparisonInput,
+		options.identity, phase, error) finally delete;
+	if (candidate == null)
+		return 1;
+	ApiConformanceOptions policy = { options.compareConditions, false, options.compareSourceProjection,
+		options.exportedOnly ? MetadataView.EXPORT : MetadataView.PUBLIC };
+	OperationStatus status;
+	ApiComparison* compared = compareMetadata(artifact, candidate, policy, out status) finally delete;
+	if (compared == null || status != OK)
+	{
+		writeCommandFailure(error, "API comparison", status);
+		return 1;
+	}
+	for (uint index = 0; index < compared.differenceCount(); index++)
+	{
+		ApiDifference difference;
+		if (!compared.readDifference(index, out difference))
+			return 1;
+		output.write("difference kind ");
+		output.write((uint)difference.kind);
+		output.write(" module ");
+		output.write(difference.module);
+		output.write(" declaration ");
+		output.write(difference.declaration);
+		output.newLine();
+	}
+	if (compared.differenceCount() != 0)
+		return 3;
+	output.write("conforms\n");
+	return 0;
+}
