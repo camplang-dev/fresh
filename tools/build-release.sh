@@ -45,8 +45,6 @@ while IFS= read -r -d '' candidate; do
 done < <(find "$compiler_bin" -mindepth 2 -maxdepth 2 -type f \( -path '*_RELEASE/campc' -o -path '*_RELEASE/campc.exe' \) -print0)
 [ -n "$artifact" ] || { echo "build-release: the Release build did not produce a campc under $compiler_bin" >&2; exit 1; }
 case "$artifact" in *.exe) name='campc.exe' ;; *) name='campc' ;; esac
-"$repo_root/tools/stamp-compiler.sh" "$artifact"
-
 echo "build-release: Release camp-lsp"
 (cd "$modules/camp-lsp-main" && "$tool" build camp-lsp-main.campbuild --profile RELEASE)
 lsp_artifact=''
@@ -74,7 +72,8 @@ copy_camp_runtime "$repo_root" "$artifact" "$staging/bin"
 cp "$artifact" "$staging/bin/$name"
 cp "$lsp_artifact" "$staging/bin/$lsp_name"
 cp "$dap_artifact" "$staging/bin/$dap_name"
-cp "$(dirname "$artifact")/campc.stamp" "$staging/bin/campc.stamp"
+relocate_camp_runtime "$artifact" "$staging/bin/$name" "$staging/bin/$lsp_name" "$staging/bin/$dap_name"
+"$repo_root/tools/stamp-compiler.sh" "$staging/bin/$name"
 echo "build-release: standard library image"
 (cd "$repo_root/projects/std-lib" && env -u CAMP_HOME "$staging/bin/$name" build std-lib.campbuild -o "$staging/lib/std/std.wir")
 

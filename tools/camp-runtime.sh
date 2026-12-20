@@ -15,9 +15,51 @@ copy_camp_runtime() {
 	local folder="${target}_shared_${profile}"
 	local camp="$root/projects/camp-compiler/bin/lib/$folder/$camp_name"
 	local waystone="$root/projects/wstn-waystone/bin/lib/$folder/$waystone_name"
+	if [[ "$target" = *-macos-* ]]; then
+		local dependency dependencies
+		dependencies="$(camp_macos_dependencies "$artifact")" || return
+		while IFS= read -r dependency; do
+			case "$dependency" in
+				/*/libcamp.dylib) camp="$dependency" ;;
+				/*/libwaystone.dylib) waystone="$dependency" ;;
+			esac
+		done <<< "$dependencies"
+	fi
 	if [ ! -f "$camp" ] || [ ! -f "$waystone" ]; then
 		printf 'camp runtime: missing one of the matching runtime libraries:\n%s\n%s\n' "$camp" "$waystone" >&2
 		return 1
 	fi
-	cp "$camp" "$waystone" "$destination/"
+	cp "$camp" "$waystone" "$destination/" || return
+	relocate_camp_runtime "$artifact" "$destination/$camp_name" "$destination/$waystone_name"
+}
+
+camp_macos_dependencies() {
+	local listing
+	listing="$(otool -L "$1")" || return
+	sed -En 's/^[[:space:]]*(.*\/lib(camp|waystone)\.dylib) \(compatibility version .*/\1/p' <<< "$listing"
+}
+
+# Keeps staged tools and their libraries usable after the build directories are removed.
+relocate_camp_runtime() {
+	local artifact="$1"
+	shift
+	case "${artifact%/*}" in *-macos-*) ;; *) return 0 ;; esac
+	local file dependency dependencies replacement
+	local -a changes
+	for file in "$@"; do
+		changes=()
+		dependencies="$(camp_macos_dependencies "$file")" || return
+		while IFS= read -r dependency; do
+			[ -n "$dependency" ] || continue
+			replacement="@loader_path/${dependency##*/}"
+			[ "$dependency" = "$replacement" ] || changes+=(-change "$dependency" "$replacement")
+		done <<< "$dependencies"
+		case "$file" in
+			*.dylib) changes+=(-id "@rpath/${file##*/}") ;;
+		esac
+		if [ "${#changes[@]}" -ne 0 ]; then
+			install_name_tool "${changes[@]}" "$file" || return
+			codesign --force --sign - "$file" || return
+		fi
+	done
 }

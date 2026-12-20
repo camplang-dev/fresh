@@ -70,6 +70,7 @@ if wanted campc || wanted std-lib; then
 		source "$repo_root/tools/camp-runtime.sh"
 		copy_camp_runtime "$repo_root" "$artifact" "$compiler_bin"
 		cp "$artifact" "$compiler_bin/$name"
+		relocate_camp_runtime "$artifact" "$compiler_bin/$name"
 		"$repo_root/tools/stamp-compiler.sh" "$compiler_bin/$name"
 		"$repo_root/tools/stamp-compiler.sh" "$artifact"
 	fi
