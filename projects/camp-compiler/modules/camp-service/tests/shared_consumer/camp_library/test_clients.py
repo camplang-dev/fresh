@@ -44,7 +44,7 @@ def check_native_cache(root, dist, rpath, campc):
     compile_client(cache_root / "client.c", client, dist, rpath)
     env = os.environ.copy()
     env.pop("CAMP_TEST_REFRESH_NATIVE_OBJECTS", None)
-    cache = output / ".nc"
+    cache = output / ".cache"
 
     def objects():
         return {file: file.stat().st_mtime_ns for file in cache.rglob("*.o")}
