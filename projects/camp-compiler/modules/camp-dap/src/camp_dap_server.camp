@@ -14,6 +14,12 @@ internal inline uint DAP_PAGE_LIMIT = 100;
 /// The most inactive lines one `camp/inactiveLines` answer lists.
 internal inline uint DAP_INACTIVE_LINE_LIMIT = 1024;
 
+internal inline uint DAP_NATIVE_TARGET_LIMIT = 64;
+internal inline uint DAP_PATH_LIMIT = 8;
+internal inline uint DAP_PATH_CAPACITY = 256;
+internal inline uint DAP_BREAKPOINT_LIMIT = 32;
+internal inline uint DAP_CHILD_LIMIT = 256;
+
 /// Where the adapter is in its life.
 public enum DapState
 {
@@ -41,7 +47,7 @@ internal struct DapReference
 	/// The index of the variable among the frame's variables.
 	uint variable;
 	uint pathLength;
-	fixed uint[DEBUG_PATH_LIMIT] path;
+	fixed uint[DAP_PATH_LIMIT] path;
 }
 
 /// A source breakpoint the client asked for, kept across restarts and reloads.
@@ -53,7 +59,7 @@ internal struct DapBreakpointEntry
 	/// The id the debug session gave it, or zero while it is not placed.
 	uint debugId;
 	uint line;
-	fixed char[DEBUG_TEXT_CAPACITY] pathCharacters;
+	fixed char[DAP_PATH_CAPACITY] pathCharacters;
 	uint pathLength;
 }
 
@@ -68,9 +74,8 @@ internal struct DapRequest
 
 /// The Debug Adapter Protocol server: a state machine over bytes in and bytes out.
 /// @remarks The adapter owns no thread, file or timer; a host feeds it what the client sent and drains what it queued.
-/// It maps protocol ids to the identities of a `CompilationDebugSession` (stops, logical frames, variable paths) and
-/// holds no debugging logic of its own: the program is built by `camp-cli` and run by `camp-service`. A command that
-/// runs the program returns when the program next stops, so a request that arrives meanwhile waits in the input.
+/// It maps protocol ids to the stops, frames, and variable paths of a Camp DebugSession. A command that runs the
+/// program returns when the program next stops, so a request that arrives meanwhile waits in the input.
 /// The process host checks [needsImmediateExit] after draining the last events when it ends a mixed session.
 public escaped class DapServer
 {
@@ -80,7 +85,7 @@ public escaped class DapServer
 	List<char>* output;
 	List<char>* project;
 	List<char>* testFilter;
-	fixed escaped string[CAMP_CLI_DEBUG_MAX_NATIVE_TARGETS] nativeTargets;
+	fixed escaped string[DAP_NATIVE_TARGET_LIMIT] nativeTargets;
 	uint nativeTargetCount;
 	List<char>* failure;
 	DapState state;
@@ -89,17 +94,17 @@ public escaped class DapServer
 	bool stopOnEntry;
 	bool linesStartAt1;
 	bool columnsStartAt1;
-	escaped CampCliDebugProgram* program;
-	escaped CompilationDebugSession* debug;
-	fixed escaped CampCliDebugProgram*[DEBUG_GENERATION_LIMIT] candidates;
-	uint candidateCount;
+	escaped Project* input;
+	escaped BuildOptions* build;
+	escaped DebugSession* debug;
+	List<char>* runtimeOutput;
 	/// Whether the program is paused at the stop `stopSeq` counts.
 	bool paused;
 	uint stopSeq;
 	uint stopId;
 	fixed DapReference[DAP_REFERENCE_LIMIT] references;
 	uint referenceCount;
-	fixed DapBreakpointEntry[DEBUG_BREAKPOINT_LIMIT] breakpoints;
+	fixed DapBreakpointEntry[DAP_BREAKPOINT_LIMIT] breakpoints;
 	uint nextBreakpointId;
 	/// Where the program's standard output and error are read back from, or null.
 	escaped DapProgramOutput* programOutput;
@@ -120,6 +125,7 @@ public escaped class DapServer
 		this.project = new List<char>();
 		this.testFilter = new List<char>();
 		this.failure = new List<char>();
+		this.runtimeOutput = new List<char>();
 		this.state = UNINITIALIZED;
 		this.linesStartAt1 = true;
 		this.columnsStartAt1 = true;
@@ -149,6 +155,7 @@ public escaped class DapServer
 			delete this.testFilter;
 			this.clearNativeTargets();
 			delete this.failure;
+			delete this.runtimeOutput;
 		}
 	}
 
@@ -178,14 +185,19 @@ public escaped class DapServer
 
 	/// Moves everything the server has queued for the client into [destination] and empties the queue.
 	/// - destination: Receives the framed messages in the order they were produced.
-	public void drainOutput(CharWriter destination)
+	public void drainOutput(Std::CharWriter destination)
 	{
-		if (this.output.getLength() == 0)
-			return;
-		const char[] queued = { .elements = this.output.getAddressOf(0), .length = this.output.getLength() };
-		destination.write(queued);
-		this.output.clear();
+		const char[] queued = this.pendingOutput();
+		if (queued.length != 0)
+			destination.write(queued);
+		this.clearOutput();
 	}
+
+	/// Borrows outgoing protocol bytes until the server queues more bytes or the host clears them.
+	public scoped(this) const char[] pendingOutput(const this) => this.output.view();
+
+	/// Discards the outgoing bytes after the host sends them.
+	public void clearOutput() => this.output.clear();
 
 	/// Reports whether the server has finished: `disconnect` arrived.
 	public bool hasExited() => this.state == EXITED;
@@ -194,7 +206,7 @@ public escaped class DapServer
 	public int getExitCode() => this.exitCode;
 
 	/// The process must exit without unwinding if the server stops inside a native callback.
-	public bool needsImmediateExit() => this.debug != null && this.debug.getNativeCallbackPaused();
+	public bool needsImmediateExit() => this.debug != null && this.debug.nativeCallbackPaused();
 
 	/// Returns where the server is in its life.
 	public DapState getState() => this.state;
@@ -345,43 +357,72 @@ public escaped class DapServer
 	bool openProgram()
 	{
 		this.failure.clear();
-		this.program = openCampCliDebugProgram(this.project.view(), this.testFilter.view(), this.failure,
-			nativeTargets: this.nativeTargets[..this.nativeTargetCount]);
-		if (this.program == null)
+		within (this.allocator)
 		{
-			if (this.failure.getLength() == 0)
-				this.failure.addRange("the project could not be built");
-			return false;
+			OperationStatus status;
+			CompilerService* service = CompilerService.begin({ .profile = IDE_BASIC }, out status) finally delete;
+			if (service == null)
+				return this.launchFailure(null, "the compiler service could not be opened");
+			BuildOptions* options = service.newBuildOptions();
+			if (options == null)
+				return this.launchFailure(null, "the build options could not be allocated");
+			bool adopted = false;
+			finally if (!adopted) delete options;
+			for (uint index = 0; index < this.nativeTargetCount; index++)
+			{
+				const char[] target = this.nativeTargets[index];
+				if (target.length <= 5 || target[target.length - 5..].compareTo(":host") != 0
+					|| options.selectHostModule(target[..target.length - 5]) != OK)
+					return this.launchFailure(null, "nativeTargets entries must name a module followed by :host");
+			}
+			const char[] path = this.project.view();
+			CompilerDiagnosticSet* diagnostics;
+			bool source = path.length > 5 && path[path.length - 5..].compareTo(".camp") == 0;
+			Project* input = source ? openSourceProject(service, path, options, out status, out diagnostics)
+				: openProject(service, path, options, out status, out diagnostics);
+			finally if (!adopted) delete input;
+			finally delete diagnostics;
+			if (input == null)
+				return this.launchFailure(diagnostics, "the project could not be opened");
+			DebugProgram* program = this.prepareProgram(input, options) finally delete;
+			if (program == null)
+				return false;
+			DebugSession* session = program.openSession(out status);
+			finally if (!adopted) delete session;
+			if (session == null)
+				return this.launchFailure(null, "the program has no entry the debugger can run");
+			if (!session.enableNativeCallbackDebugging())
+				return this.launchFailure(null, "could not allocate the native callback debugger worker");
+			this.build = (escaped)options;
+			this.input = (escaped)input;
+			this.debug = (escaped)session;
+			adopted = true;
+			return true;
 		}
-		if (this.testFilter.getLength() != 0 && this.program.getTestMatches() != 1)
+	}
+
+	escaped DebugProgram* prepareProgram(const Project* input, const BuildOptions* options, within allocator)
+	{
+		OperationStatus status;
+		CompilerDiagnosticSet* diagnostics;
+		DebugProgram* program = input.prepareDebugWithOptions(options, this.testFilter.view(), out status, out diagnostics);
+		finally delete diagnostics;
+		if (program == null)
+			this.launchFailure(diagnostics, this.testFilter.getLength() == 0 ? "the project could not be built"
+				: "the test filter must select exactly one test");
+		return program;
+	}
+
+	bool launchFailure(const CompilerDiagnosticSet* diagnostics, const char[] fallback, within allocator)
+	{
+		if (diagnostics != null)
 		{
-			this.failure.clear();
-			this.failure.addRange("the test filter must select exactly one test");
-			this.closeProgram();
-			return false;
+			IoError error;
+			writeDiagnostics(diagnostics, dapCompilerWriter(this.failure), out error);
 		}
-		this.debug = this.program.createDebugSession();
-		if (this.debug == null)
-		{
-			this.failure.clear();
-			this.failure.addRange("the program has no entry the debugger can run");
-			this.closeProgram();
-			return false;
-		}
-		if (!this.program.addReferences(this.debug))
-		{
-			this.failure.clear();
-			this.failure.addRange("a referenced module of the program could not be mapped to its source");
-			this.closeProgram();
-			return false;
-		}
-		if (!this.debug.enableNativeCallbackDebugging())
-		{
-			this.failure.addRange("could not allocate the native callback debugger worker");
-			this.closeProgram();
-			return false;
-		}
-		return true;
+		if (this.failure.getLength() == 0)
+			this.failure.addRange(fallback);
+		return false;
 	}
 
 	void clearNativeTargets()
@@ -416,19 +457,19 @@ public escaped class DapServer
 		return true;
 	}
 
-	// Ends the debug session and frees the program and every edit that was loaded into it.
+	// Ends the debug session and releases the project used for reloads.
 	void closeProgram()
 	{
 		within (this.allocator)
 		{
 			delete this.debug;
-			for (uint index = 0; index < this.candidateCount; index++)
-				delete this.candidates[index];
-			delete this.program;
+			delete this.input;
+			delete this.build;
 		}
 		this.debug = null;
-		this.program = null;
-		this.candidateCount = 0;
+		this.input = null;
+		this.build = null;
+		this.runtimeOutput.clear();
 		this.paused = false;
 		this.stopId = 0;
 		this.stopSeq++;
@@ -521,17 +562,10 @@ public escaped class DapServer
 	void startProgram()
 	{
 		this.state = STARTED;
-		fixed long[1] arguments = default;
-		long[] passed = default;
-		if (this.program.getIsTest())
-		{
-			arguments[0] = (long)this.program.getTestOrdinal();
-			passed = arguments[..1];
-		}
 		this.paused = false;
 		this.trapStop = false;
 		this.trapShown = false;
-		this.reportRun(this.debug.start(passed, this.stopOnEntry));
+		this.reportRun(this.debug.start(this.stopOnEntry, dapCompilerWriter(this.runtimeOutput)));
 	}
 
 	// Applies the client's exception filters: the only one is "traps", and with it off a trap ends the program as before.
@@ -579,7 +613,7 @@ public escaped class DapServer
 			this.respondError(request, "the program is not stopped at a trap");
 			return;
 		}
-		const char[] reason = this.debug.getTrapText();
+		char[] reason = this.trapText() finally delete;
 		JsonWriter writer = default;
 		this.startResponse(&writer, request, true, "");
 		writer.writeName("body");
@@ -623,6 +657,11 @@ public escaped class DapServer
 	// Sends what the program wrote to its standard output and error since the last command as `output` events.
 	void flushProgramOutput()
 	{
+		if (this.runtimeOutput.getLength() != 0)
+		{
+			this.sendOutput("stdout", this.runtimeOutput.view());
+			this.runtimeOutput.clear();
+		}
 		if (this.programOutput == null)
 			return;
 		List<char>* text = new List<char>() finally delete;
@@ -655,33 +694,28 @@ public escaped class DapServer
 		this.paused = false;
 		this.stopSeq++;
 		this.referenceCount = 0;
-		DebugEvent event = default;
-		if (kind == 0)
-			event = this.debug.resume();
-		else if (kind == 1)
-			event = this.debug.stepOver();
-		else if (kind == 2)
-			event = this.debug.stepIn();
-		else
-			event = this.debug.stepOut();
+		DebugAdvance action = kind == 1 ? DebugAdvance.STEP_OVER
+			: kind == 2 ? DebugAdvance.STEP_IN : DebugAdvance.STEP_OUT;
+		CharWriter output = dapCompilerWriter(this.runtimeOutput);
+		DebugStop event = kind == 0 ? this.debug.advance(DebugAdvance.CONTINUE, output) : this.debug.stepSource(action, output);
 		this.reportRun(event);
 	}
 
 	// Turns the end of a run command into the events the client waits for.
-	void reportRun(DebugEvent event)
+	void reportRun(DebugStop event)
 	{
 		this.flushProgramOutput();
 		this.trapStop = false;
-		if (event.getPaused() && event.reason == DebugStopReason.TRAP && !this.stopOnTrap)
+		if (event.identifier != 0 && event.reason == DebugStopReason.TRAP && !this.stopOnTrap)
 		{
 			// The client asked not to stop at traps: end the program the way a trap used to.
-			this.reportRun(this.debug.resume());
+			this.reportRun(this.debug.advance(DebugAdvance.CONTINUE, dapCompilerWriter(this.runtimeOutput)));
 			return;
 		}
-		if (event.getPaused())
+		if (event.identifier != 0)
 		{
 			this.paused = true;
-			this.stopId = event.stopId;
+			this.stopId = event.identifier;
 			this.stopSeq++;
 			this.referenceCount = 0;
 			JsonWriter writer = default;
@@ -700,13 +734,15 @@ public escaped class DapServer
 				writer.writeName("description");
 				writer.write("the program trapped");
 				writer.writeName("text");
-				writer.write(this.debug.getTrapText());
+				char[] reason = this.trapText() finally delete;
+				writer.write(reason);
 			}
 			writer.writeName("threadId");
 			writer.write(DAP_THREAD_ID);
 			writer.writeName("allThreadsStopped");
 			writer.write(true);
-			uint adapterId = event.breakpointId == 0 ? 0 : this.dapBreakpointIdOf(event.breakpointId);
+			uint hit = this.debug.stopBreakpoint(event.identifier);
+			uint adapterId = hit == 0 ? 0 : this.dapBreakpointIdOf(hit);
 			if (adapterId != 0)
 			{
 				writer.writeName("hitBreakpointIds");
@@ -721,18 +757,30 @@ public escaped class DapServer
 		this.paused = false;
 		this.stopId = 0;
 		this.state = TERMINATED;
-		if (event.kind == ExecutionEventKind.COMPLETED)
-			this.sendExited((int)event.exitCode);
-		else if (event.kind == ExecutionEventKind.TRAPPED && !this.trapShown)
+		if (event.reason == DebugStopReason.RETURNED)
+			this.sendExited((int)event.returnValue);
+		else if ((event.reason == DebugStopReason.TRAP || event.reason == DebugStopReason.LIMIT) && !this.trapShown)
 		{
 			List<char>* text = new List<char>() finally delete;
 			text.addRange("the program trapped: ");
-			const char[] reason = this.debug.getTrapText();
-			text.addRange(reason.length != 0 ? reason : compilerDiagnosticCodeText(event.diagnostic));
+			char[] reason = this.trapText() finally delete;
+			text.addRange(reason.length != 0 ? reason : "the debugger reached an execution limit");
 			text.add('\n');
 			this.sendOutput("stderr", text.view());
 		}
 		this.sendEvent("terminated");
+	}
+
+	escaped char[] trapText(within allocator)
+	{
+		nuint length;
+		if (this.debug.copyTrapText(default, out length) != BUFFER_TOO_SMALL || length == 0)
+			return default;
+		char[] text = new char[length];
+		if (text.elements != null && this.debug.copyTrapText(text, out length) == OK)
+			return text;
+		delete text;
+		return default;
 	}
 
 	void sendExited(int exitCode)
@@ -818,33 +866,41 @@ public escaped class DapServer
 			return;
 		}
 		this.failure.clear();
-		CampCliDebugProgram* candidate = openCampCliDebugProgram(this.project.view(), this.testFilter.view(), this.failure,
-			nativeTargets: this.nativeTargets[..this.nativeTargetCount]);
-		if (candidate == null)
+		within (this.allocator)
 		{
-			this.respondError(request, this.failure.getLength() == 0 ? "the edited project could not be built" : this.failure.view());
-			return;
-		}
-		DebugReplacement replaced = this.debug.replaceCode(candidate.getCompilation());
-		if (replaced.status == DebugReplacementStatus.OK)
-		{
-			// A source-only edit updates the last generation's map in place. Its earlier source is no longer needed.
-			if (replaced.replacedFunctions == 0 && this.candidateCount != 0)
+			OperationStatus status;
+			CompilerDiagnosticSet* diagnostics;
+			Project* edited = reopenProjectFromDisk(this.input, this.build, out status, out diagnostics);
+			finally delete diagnostics;
+			if (edited == null)
 			{
-				uint latest = this.candidateCount - 1;
-				within (this.allocator) delete this.candidates[latest];
-				this.candidates[latest] = (escaped)candidate;
+				this.launchFailure(diagnostics, "the edited project could not be opened");
+				this.respondError(request, this.failure.view());
+				return;
 			}
-			else
-				this.candidates[this.candidateCount++] = (escaped)candidate;
-			this.dapRefreshBreakpoints();
+			bool adopted = false;
+			finally if (!adopted) delete edited;
+			DebugProgram* candidate = this.prepareProgram(edited, this.build) finally delete;
+			if (candidate == null)
+			{
+				this.respondError(request, this.failure.view());
+				return;
+			}
+			fixed DebugReplacementIssue[8] issues;
+			DebugReplacement replaced = this.debug.replaceCode(candidate, issues[..]);
+			if (replaced.status == DebugReplacementStatus.REPLACED || replaced.status == DebugReplacementStatus.NO_CHANGE)
+			{
+				delete this.input;
+				this.input = (escaped)edited;
+				adopted = true;
+				if (replaced.status == DebugReplacementStatus.REPLACED)
+					this.dapRefreshBreakpoints();
+			}
+			this.dapReplyReload(request, &replaced, issues[..replaced.issuesWritten]);
 		}
-		else
-			within (this.allocator) delete candidate;
-		this.dapReplyReload(request, &replaced);
 	}
 
-	CharWriter beginMessage()
+	Std::CharWriter beginMessage()
 	{
 		this.message.clear();
 		return this.message.CharWriter;
@@ -853,7 +909,7 @@ public escaped class DapServer
 	// Queues the message text built since [beginMessage] as one frame.
 	internal void endMessage()
 	{
-		CharWriter queue = this.output.CharWriter;
+		Std::CharWriter queue = this.output.CharWriter;
 		queue.write("Content-Length: ");
 		queue.write((uint)this.message.getLength());
 		queue.write("\r\n\r\n");
@@ -975,7 +1031,7 @@ public escaped class DapServer
 	// Returns the id the client knows for a breakpoint the debug session placed, or zero.
 	uint dapBreakpointIdOf(uint debugId)
 	{
-		for (uint index = 0; index < DEBUG_BREAKPOINT_LIMIT; index++)
+		for (uint index = 0; index < DAP_BREAKPOINT_LIMIT; index++)
 			if (this.breakpoints[index].used && this.breakpoints[index].debugId == debugId)
 				return this.breakpoints[index].id;
 		return 0;
@@ -983,23 +1039,28 @@ public escaped class DapServer
 
 
 	// Places [entry] in the debug session and returns how the session resolved it.
-	DebugBreakpoint dapPlaceBreakpoint(DapBreakpointEntry* entry)
+	DebugBreakpointResolution dapPlaceBreakpoint(DapBreakpointEntry* entry)
 	{
 		const char[] requested = entry.pathCharacters[..entry.pathLength];
-		const char[] logical = this.program.findLogicalPath(requested);
-		const char[] chosen = requested;
-		if (logical.length != 0)
-			chosen = logical;
-		DebugBreakpoint placed = this.debug.addBreakpoint(chosen, entry.line);
-		entry.debugId = placed.id;
-		return placed;
+		DocumentId document = this.debug.findSourceDocument(requested);
+		DebugBreakpointResolution resolution = this.debug.resolveBreakpoint(document, entry.line);
+		entry.debugId = 0;
+		if (resolution.status == OK && (resolution.disposition == DebugBreakpointDisposition.EXACT
+			|| resolution.disposition == DebugBreakpointDisposition.MOVED))
+		{
+			DebugBreakpoint placed = this.debug.addBreakpoint(document, resolution.line);
+			entry.debugId = placed.identifier;
+			resolution.status = placed.status;
+		}
+		return resolution;
 	}
 
 
 	// Writes the client's view of a breakpoint: its id, whether it will stop, where, and why not.
-	void dapWriteBreakpoint(JsonWriter* writer, uint id, DebugBreakpoint placed, uint requestedLine)
+	void dapWriteBreakpoint(JsonWriter* writer, uint id, DebugBreakpointResolution placed, uint requestedLine)
 	{
-		bool verified = placed.state == DebugBreakpointState.VERIFIED || placed.state == DebugBreakpointState.MOVED;
+		bool verified = placed.status == OK && (placed.disposition == DebugBreakpointDisposition.EXACT
+			|| placed.disposition == DebugBreakpointDisposition.MOVED);
 		writer.writeObjectStart();
 		writer.writeName("id");
 		writer.write(id);
@@ -1007,21 +1068,30 @@ public escaped class DapServer
 		writer.write(verified);
 		writer.writeName("line");
 		writer.write(this.dapClientLine(verified ? placed.line : requestedLine));
-		if (placed.state != DebugBreakpointState.VERIFIED)
+		if (!verified || placed.disposition != DebugBreakpointDisposition.EXACT)
 		{
 			writer.writeName("message");
-			if (placed.state == DebugBreakpointState.INACTIVE)
+			if (placed.status != OK)
+				writer.write("the debugger could not bind the statement");
+			else if (placed.disposition == DebugBreakpointDisposition.INACTIVE)
 			{
-				// The reason names the target, so the user sees which platform leaves the code out.
 				List<char>* reason = new List<char>() finally delete;
-				reason.addRange(placed.getExplanation());
-				reason.addRange(" (");
-				reason.addRange(placed.getTarget());
+				reason.addRange("the line is not active on the executing target (");
+				fixed char[64] target;
+				nuint length;
+				if (this.debug.copyTargetName(target[..], out length) == OK)
+					reason.addRange(target[..length]);
 				reason.addRange(")");
 				writer.write(reason.view());
 			}
+			else if (placed.disposition == DebugBreakpointDisposition.MOVED)
+				writer.write("the breakpoint moved to the next statement in its function");
+			else if (placed.disposition == DebugBreakpointDisposition.OUTSIDE_FUNCTION)
+				writer.write("the line is not inside any function");
+			else if (placed.disposition == DebugBreakpointDisposition.NO_DOCUMENT)
+				writer.write("the file is not a source of the program");
 			else
-				writer.write(placed.getExplanation());
+				writer.write("no statement follows on that line or in its function");
 		}
 		writer.writeObjectEnd();
 	}
@@ -1057,13 +1127,13 @@ public escaped class DapServer
 			this.respondError(request, "setBreakpoints needs source.path: the adapter keeps no source by reference");
 			return;
 		}
-		if (path.getLength() > DEBUG_TEXT_CAPACITY)
+		if (path.getLength() > DAP_PATH_CAPACITY)
 		{
 			this.respondError(request, "the source path is too long");
 			return;
 		}
 		// The client's list replaces every breakpoint it set in this file.
-		for (uint index = 0; index < DEBUG_BREAKPOINT_LIMIT; index++)
+		for (uint index = 0; index < DAP_BREAKPOINT_LIMIT; index++)
 		{
 			DapBreakpointEntry* entry = &this.breakpoints[index];
 			if (entry.used && entry.pathLength == path.getLength()
@@ -1094,7 +1164,7 @@ public escaped class DapServer
 					continue;
 				}
 				uint slot = uint.MAX;
-				for (uint index = 0; index < DEBUG_BREAKPOINT_LIMIT && slot == uint.MAX; index++)
+				for (uint index = 0; index < DAP_BREAKPOINT_LIMIT && slot == uint.MAX; index++)
 					if (!this.breakpoints[index].used)
 						slot = index;
 				if (slot == uint.MAX || requested < 0)
@@ -1109,7 +1179,7 @@ public escaped class DapServer
 				entry.pathLength = (uint)path.getLength();
 				for (uint at = 0; at < entry.pathLength; at++)
 					entry.pathCharacters[at] = path.getItem(at);
-				DebugBreakpoint placed = this.dapPlaceBreakpoint(&entry);
+				DebugBreakpointResolution placed = this.dapPlaceBreakpoint(&entry);
 				this.breakpoints[slot] = entry;
 				this.dapWriteBreakpoint(&writer, entry.id, placed, entry.line);
 			}
@@ -1136,19 +1206,20 @@ public escaped class DapServer
 			this.respondError(request, "camp/inactiveLines needs source.path");
 			return;
 		}
-		const char[] requested = path.view();
-		const char[] logical = this.program.findLogicalPath(requested);
-		if (logical.length != 0)
-			requested = logical;
+		DocumentId document = this.debug.findSourceDocument(path.view());
 		fixed uint[DAP_INACTIVE_LINE_LIMIT] lines = default;
 		uint total = 0;
-		uint written = this.debug.copyInactiveLines(requested, lines[..], out total);
+		uint written = 0;
+		this.debug.readInactiveLines(document, lines[..], out written, out total);
 		JsonWriter writer = default;
 		this.startResponse(&writer, request, true, "");
 		writer.writeName("body");
 		writer.writeObjectStart();
 		writer.writeName("target");
-		writer.write(this.debug.getTargetName());
+		fixed char[64] target;
+		nuint targetLength;
+		const char[] targetName = this.debug.copyTargetName(target[..], out targetLength) == OK ? target[..targetLength] : default;
+		writer.write(targetName);
 		writer.writeName("lines");
 		writer.writeArrayStart();
 		for (uint index = 0; index < written; index++)
@@ -1162,7 +1233,7 @@ public escaped class DapServer
 
 
 	// Sends a `breakpoint` event that tells the client how a breakpoint stands now.
-	void dapSendBreakpointChanged(DapBreakpointEntry* entry, DebugBreakpoint placed)
+	void dapSendBreakpointChanged(DapBreakpointEntry* entry, DebugBreakpointResolution placed)
 	{
 		JsonWriter writer = default;
 		this.startEvent(&writer, "breakpoint");
@@ -1180,12 +1251,12 @@ public escaped class DapServer
 	// Places every breakpoint the client set in a new debug session and tells it how each one resolved.
 	void dapRebindBreakpoints()
 	{
-		for (uint index = 0; index < DEBUG_BREAKPOINT_LIMIT; index++)
+		for (uint index = 0; index < DAP_BREAKPOINT_LIMIT; index++)
 		{
 			DapBreakpointEntry* entry = &this.breakpoints[index];
 			if (!entry.used)
 				continue;
-			DebugBreakpoint placed = this.dapPlaceBreakpoint(entry);
+			DebugBreakpointResolution placed = this.dapPlaceBreakpoint(entry);
 			this.dapSendBreakpointChanged(entry, placed);
 		}
 	}
@@ -1194,12 +1265,15 @@ public escaped class DapServer
 	// Tells the client how each breakpoint stands after an edit moved the code under it.
 	void dapRefreshBreakpoints()
 	{
-		for (uint index = 0; index < DEBUG_BREAKPOINT_LIMIT; index++)
+		for (uint index = 0; index < DAP_BREAKPOINT_LIMIT; index++)
 		{
 			DapBreakpointEntry* entry = &this.breakpoints[index];
-			DebugBreakpoint placed = default;
-			if (entry.used && this.debug.getBreakpoint(entry.debugId, out placed))
-				this.dapSendBreakpointChanged(entry, placed);
+			if (!entry.used)
+				continue;
+			if (entry.debugId != 0)
+				this.debug.removeBreakpoint(entry.debugId);
+			DebugBreakpointResolution placed = this.dapPlaceBreakpoint(entry);
+			this.dapSendBreakpointChanged(entry, placed);
 		}
 	}
 
@@ -1239,26 +1313,42 @@ public escaped class DapServer
 		uint listed = 0;
 		while (listed < levels)
 		{
-			DebugStatus status = this.debug.copyFrames(this.stopId, true, start + listed, frames[..], out written, out total);
-			if (status != DebugStatus.OK || written == 0)
+			OperationStatus status = this.debug.readFrames(this.stopId, start + listed, frames[..], out written, out total);
+			if (status != OK || written == 0)
 				break;
 			for (uint index = 0; index < written && listed < levels; index++)
 			{
 				DebugFrame frame = frames[index];
+				fixed char[256] name;
+				nuint nameLength;
+				OperationStatus named = this.debug.copyFunctionName(frame.module, frame.generation, frame.function,
+					name[..], out nameLength);
+				DebugSourceLocation location;
+				if (this.debug.readSourceLocation(frame.module, frame.generation, frame.function, frame.instruction, out location) == OK)
+				{
+					frame.document = location.document;
+					frame.line = location.line;
+					frame.column = location.column;
+				}
+				fixed char[4096] path;
+				nuint pathLength;
+				OperationStatus mapped = this.debug.copySourcePath(frame.document, frame.generation, true, path[..], out pathLength);
 				writer.writeObjectStart();
 				writer.writeName("id");
 				writer.write(this.dapEncodeId(start + listed));
 				writer.writeName("name");
-				writer.write(frame.getName());
-				const char[] physical = this.program.findPhysicalPath(frame.getPath());
-				const char[] shown = physical.length != 0 ? physical : frame.getPath();
-				writer.writeName("source");
-				writer.writeObjectStart();
-				writer.writeName("name");
-				writer.write(dapBaseName(shown));
-				writer.writeName("path");
-				writer.write(shown);
-				writer.writeObjectEnd();
+				const char[] frameName = named == OK ? name[..nameLength] : (const char[])"<generated>";
+				writer.write(frameName);
+				if (mapped == OK)
+				{
+					writer.writeName("source");
+					writer.writeObjectStart();
+					writer.writeName("name");
+					writer.write(dapBaseName(path[..pathLength]));
+					writer.writeName("path");
+					writer.write(path[..pathLength]);
+					writer.writeObjectEnd();
+				}
 				writer.writeName("line");
 				writer.write(this.dapClientLine(frame.line));
 				writer.writeName("column");
@@ -1268,12 +1358,8 @@ public escaped class DapServer
 			}
 		}
 		writer.writeArrayEnd();
-		fixed DebugFrame[1] one = default;
-		uint count = 0;
-		uint frameTotal = 0;
-		this.debug.copyFrames(this.stopId, true, 0, one[..], out count, out frameTotal);
 		writer.writeName("totalFrames");
-		writer.write(frameTotal);
+		writer.write(total);
 		writer.writeObjectEnd();
 		this.finishMessage(&writer);
 	}
@@ -1293,7 +1379,7 @@ public escaped class DapServer
 			this.respondError(request, "the frame id is stale: the program has run since it was issued");
 			return false;
 		}
-		if (this.debug.copyFrames(this.stopId, true, frame, one[..], out written, out total) != DebugStatus.OK || written == 0)
+		if (this.debug.readFrames(this.stopId, frame, one[..], out written, out total) != OK || written == 0)
 		{
 			this.respondError(request, "the frame id names no frame of this stop");
 			return false;
@@ -1337,33 +1423,80 @@ public escaped class DapServer
 	}
 
 
-	// Writes one variable of a `variables` reply; a value with children gets a reference to expand it.
-	void dapWriteVariable(JsonWriter* writer, DebugVariable* variable, DapReference parent, uint ordinal)
+	// Writes one variable of a variables reply and retains its reference when it can expand.
+	void dapWriteVariable(JsonWriter* writer, DapReference reference)
 	{
+		fixed char[256] name;
+		fixed char[256] type;
+		DebugValueInfo value;
+		OperationStatus status = this.debug.readVariablePath(this.stopId, reference.frame, reference.variable,
+			reference.path[..reference.pathLength], name[..], type[..], out value);
+		if (status != OK)
+			return;
 		writer.writeObjectStart();
 		writer.writeName("name");
-		writer.write(variable.getName());
+		writer.write(name[..value.nameLength]);
 		writer.writeName("value");
-		dapWriteValueText(writer, variable);
+		dapWriteValueText(writer, value);
 		writer.writeName("type");
-		writer.write(variable.getType());
-		uint id = 0;
-		if (variable.childCount != 0 && variable.state != DebugValueState.CYCLE && parent.pathLength < DEBUG_PATH_LIMIT)
-		{
-			DapReference child = parent;
-			child.scope = false;
-			if (parent.scope)
-				child.variable = ordinal;
-			else
-			{
-				child.path[child.pathLength] = ordinal;
-				child.pathLength++;
-			}
-			id = this.dapAddReference(child);
-		}
+		writer.write(type[..value.typeLength]);
+		uint id = value.childCount != 0 && reference.pathLength < DAP_PATH_LIMIT ? this.dapAddReference(reference) : 0;
 		writer.writeName("variablesReference");
 		writer.write(id);
 		writer.writeObjectEnd();
+	}
+
+	void dapWriteLocals(JsonWriter* writer, DapReference scope, uint start, uint count)
+	{
+		fixed DebugVariable[4] variables;
+		uint listed = 0;
+		while (listed < count)
+		{
+			uint want = count - listed < variables.length ? count - listed : (uint)variables.length;
+			uint written;
+			uint total;
+			OperationStatus status = this.debug.readVariables(this.stopId, scope.frame, start + listed,
+				variables[..want], out written, out total);
+			if (status != OK || written == 0)
+				break;
+			for (uint index = 0; index < written; index++)
+			{
+				DapReference variable = { .frame = scope.frame, .variable = variables[index].identifier };
+				this.dapWriteVariable(writer, variable);
+			}
+			listed += written;
+		}
+	}
+
+	void dapWriteChildren(JsonWriter* writer, DapReference parent, uint start, uint count)
+	{
+		if (parent.pathLength == DAP_PATH_LIMIT)
+			return;
+		DebugValueInfo value;
+		OperationStatus status = this.debug.readVariablePath(this.stopId, parent.frame, parent.variable,
+			parent.path[..parent.pathLength], default, default, out value);
+		if (status != OK && status != BUFFER_TOO_SMALL)
+			return;
+		uint visible = value.childCount < DAP_CHILD_LIMIT ? value.childCount : DAP_CHILD_LIMIT;
+		uint written = 0;
+		while (start < visible && written < count && written < visible - start)
+		{
+			DapReference child = parent;
+			child.path[child.pathLength++] = start + written;
+			this.dapWriteVariable(writer, child);
+			written++;
+		}
+		if (value.childCount > visible && start + written >= visible)
+		{
+			writer.writeObjectStart();
+			writer.writeName("name");
+			writer.write("<truncated>");
+			writer.writeName("value");
+			writer.write("more children than the debugger lists");
+			writer.writeName("variablesReference");
+			writer.write(0);
+			writer.writeObjectEnd();
+		}
 	}
 
 
@@ -1393,38 +1526,10 @@ public escaped class DapServer
 		writer.writeObjectStart();
 		writer.writeName("variables");
 		writer.writeArrayStart();
-		fixed DebugVariable[4] variables = default;
-		uint written = 0;
-		uint total = 0;
-		uint listed = 0;
-		bool truncated = false;
-		while (listed < count)
-		{
-			uint want = count - listed < 4 ? count - listed : 4;
-			DebugStatus status = DebugStatus.OK;
-			if (reference.scope)
-				status = this.debug.copyVariables(this.stopId, reference.frame, start + listed, variables[..want], out written, out total);
-			else
-				status = this.debug.copyChildren(this.stopId, reference.frame, reference.variable,
-					reference.path[..reference.pathLength], start + listed, variables[..want], out written, out total, out truncated);
-			if (status != DebugStatus.OK || written == 0)
-				break;
-			for (uint index = 0; index < written; index++)
-				this.dapWriteVariable(&writer, &variables[index], reference, start + listed + index);
-			listed += written;
-		}
-		if (truncated && start + listed >= total)
-		{
-			// The value has more children than the debugger lists; say so in the list itself.
-			writer.writeObjectStart();
-			writer.writeName("name");
-			writer.write("<truncated>");
-			writer.writeName("value");
-			writer.write("more children than the debugger lists");
-			writer.writeName("variablesReference");
-			writer.write(0);
-			writer.writeObjectEnd();
-		}
+		if (reference.scope)
+			this.dapWriteLocals(&writer, reference, start, count);
+		else
+			this.dapWriteChildren(&writer, reference, start, count);
 		writer.writeArrayEnd();
 		writer.writeObjectEnd();
 		this.finishMessage(&writer);
@@ -1450,8 +1555,8 @@ public escaped class DapServer
 		}
 		if (!this.dapResolveFrame(request, (uint)frameId.asInt(), out frame))
 			return;
-		DebugEvaluation result = default;
-		if (this.debug.evaluate(this.stopId, frame, expression.view(), &result) != DebugStatus.OK)
+		DebugExpressionResult result;
+		if (this.debug.evaluate(this.stopId, frame, expression.view(), out result) != OK)
 		{
 			this.respondError(request, "the stop is stale: the program has run since the frame was issued");
 			return;
@@ -1466,9 +1571,11 @@ public escaped class DapServer
 		writer.writeName("body");
 		writer.writeObjectStart();
 		writer.writeName("result");
-		dapWriteValueText(&writer, &result.value);
+		List<char>* rendered = new List<char>() finally delete;
+		dapRenderScalar(rendered.CharWriter, result.value);
+		writer.write(rendered.view());
 		writer.writeName("type");
-		writer.write(result.value.getType());
+		writer.write(dapScalarType(result.value.kind));
 		writer.writeName("variablesReference");
 		writer.write(0);
 		writer.writeObjectEnd();
@@ -1477,14 +1584,14 @@ public escaped class DapServer
 
 
 	// Answers a `camp/reload` request with the outcome of the replacement.
-	void dapReplyReload(DapRequest* request, DebugReplacement* replaced)
+	void dapReplyReload(DapRequest* request, DebugReplacement* replaced, const DebugReplacementIssue[] issues)
 	{
-		const char[] status = replaced.status == DebugReplacementStatus.OK ? "ok"
+		const char[] status = replaced.status == DebugReplacementStatus.REPLACED ? "ok"
 			: replaced.status == DebugReplacementStatus.NO_CHANGE ? "noChange"
 			: replaced.status == DebugReplacementStatus.RESTART_REQUIRED ? "restartRequired"
 			: replaced.status == DebugReplacementStatus.BUSY ? "busy"
 			: replaced.status == DebugReplacementStatus.INVALID_CANDIDATE ? "invalid"
-			: replaced.status == DebugReplacementStatus.LIMIT ? "limit" : "failed";
+			: replaced.status == DebugReplacementStatus.RESOURCE_LIMIT ? "limit" : "failed";
 		JsonWriter writer = default;
 		this.startResponse(&writer, request, true, "");
 		writer.writeName("body");
@@ -1497,8 +1604,8 @@ public escaped class DapServer
 		writer.write(replaced.replacedFunctions);
 		writer.writeName("issues");
 		writer.writeArrayStart();
-		for (uint index = 0; index < replaced.issuesWritten && index < DEBUG_REPLACEMENT_ISSUE_LIMIT; index++)
-			writer.write(dapIssueName(replaced.issues[index].kind));
+		foreach (DebugReplacementIssue issue in issues)
+			writer.write(dapIssueName(issue.kind));
 		writer.writeArrayEnd();
 		writer.writeObjectEnd();
 		this.finishMessage(&writer);
@@ -1506,14 +1613,70 @@ public escaped class DapServer
 		{
 			List<char>* text = new List<char>() finally delete;
 			text.addRange("the edit needs a restart because it changes ");
-			if (replaced.issuesWritten != 0)
-				text.addRange(dapIssueName(replaced.issues[0].kind));
+			if (issues.length != 0)
+				text.addRange(dapIssueName(issues[0].kind));
 			else
 				text.addRange("the program");
 			text.addRange("; the program keeps running its old code\n");
 			this.sendOutput("console", text.view());
 		}
 	}
+}
+
+const char[] dapScalarType(DebugScalarKind kind)
+{
+	switch (kind)
+	{
+		case DebugScalarKind.BOOL: return "bool";
+		case DebugScalarKind.UINT: return "uint";
+		case DebugScalarKind.LONG: return "long";
+		case DebugScalarKind.ULONG: return "ulong";
+		case DebugScalarKind.FLOAT: return "float";
+		case DebugScalarKind.DOUBLE: return "double";
+		case DebugScalarKind.POINTER: return "void*";
+		default: return "int";
+	}
+}
+
+void dapRenderScalar(Std::CharWriter writer, DebugScalar value)
+{
+	switch (value.kind)
+	{
+		case DebugScalarKind.BOOL: writer.write(value.bits != 0); break;
+		case DebugScalarKind.UINT: writer.write((uint)value.bits); break;
+		case DebugScalarKind.LONG: writer.write(value.bits); break;
+		case DebugScalarKind.ULONG: writer.write((ulong)value.bits); break;
+		case DebugScalarKind.FLOAT: writer.write((float)value.real); break;
+		case DebugScalarKind.DOUBLE: writer.write(value.real); break;
+		case DebugScalarKind.POINTER:
+			if (value.bits == 0)
+				writer.write("null");
+			else
+			{
+				const char[] digits = "0123456789abcdef";
+				fixed char[16] rendered;
+				uint start = 16;
+				for (ulong bits = (ulong)value.bits; bits != 0; bits >>= 4)
+					rendered[--start] = digits[bits & 15];
+				writer.write("0x");
+				writer.write(rendered[start..]);
+			}
+			break;
+		default: writer.write((int)value.bits); break;
+	}
+}
+
+CharWriter dapCompilerWriter(List<char>* destination) => { dapWriteCompilerText, (void*)destination };
+
+nuint dapWriteCompilerText(void* context, const char* buffer, nuint length, thrown IoError error)
+{
+	List<char>* destination = (List<char>*)context;
+	nuint before = destination.getLength();
+	const char[] text = { .elements = buffer, .length = length };
+	destination.addRange(text);
+	if (destination.getLength() - before != length)
+		throw IoError.NO_MEMORY;
+	return length;
 }
 
 // Reports whether [path] is absolute on this host's conventions: a leading separator or a drive letter.
@@ -1548,23 +1711,22 @@ uint dapReadCount(JsonView object, const char[] name, uint fallback)
 
 
 // Writes what a value shows when it is not simply available.
-void dapWriteValueText(JsonWriter* writer, DebugVariable* variable)
+void dapWriteValueText(JsonWriter* writer, DebugValueInfo value)
 {
-	if (variable.state == DebugValueState.OUT_OF_SCOPE)
+	if (value.availability == DebugVariableAvailability.OUT_OF_SCOPE)
 		writer.write("<declaration has not run>");
-	else if (variable.state == DebugValueState.UNREADABLE)
+	else if (value.availability == DebugVariableAvailability.UNREADABLE)
 		writer.write("<unreadable>");
-	else if (variable.state == DebugValueState.UNAVAILABLE)
+	else if (value.availability != DebugVariableAvailability.AVAILABLE)
 		writer.write("<unavailable>");
-	else if (variable.state == DebugValueState.CYCLE)
+	else if (value.hasScalar)
 	{
 		List<char>* text = new List<char>() finally delete;
-		text.addRange(variable.getValue());
-		text.addRange(" <cycle>");
+		dapRenderScalar(text.CharWriter, value.scalar);
 		writer.write(text.view());
 	}
 	else
-		writer.write(variable.getValue());
+		writer.write("{...}");
 }
 
 
