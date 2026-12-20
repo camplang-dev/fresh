@@ -21,6 +21,8 @@ internal struct ProjectDebugEvaluationContext
 	DebugScalarEvaluator* evaluator;
 	Wstn::RuntimeExecution* execution;
 	const ProjectDebugVariable[] variables;
+	ProjectDebugValueMetadata* metadata;
+	uint module;
 	uint function;
 	uint pc;
 	uint stop;
@@ -28,14 +30,24 @@ internal struct ProjectDebugEvaluationContext
 	Allocator* allocator;
 }
 
+internal struct ProjectDebugOperandPart
+{
+	TextSpan name;
+	SyntaxNodeDescriptor index;
+}
+
 internal bool readProjectDebugOperand(void* pointer, SyntaxNodeDescriptor expression, uint depth, out DebugScalar result)
 {
 	result = default;
 	ProjectDebugEvaluationContext* context = (ProjectDebugEvaluationContext*)pointer;
 	DebugScalarEvaluator* evaluator = context.evaluator;
-	if (expression.kind != SyntaxNodeKind.QUALIFIED_NAME_EXPRESSION)
-		return evaluator.fail(DebugEvaluationStatus.UNSUPPORTED, expression.span);
-	const char[] name = evaluator.tree.viewSource(expression.span);
+	fixed ProjectDebugOperandPart[1 + PROJECT_DEBUG_VALUE_DEPTH] segments;
+	uint segmentCount = 0;
+	if (!collectProjectDebugOperand(evaluator, expression, segments[..], &segmentCount, depth))
+		return false;
+	if (segmentCount == 0 || segments[0].name.length == 0)
+		return evaluator.fail(DebugEvaluationStatus.SYNTAX_ERROR, expression.span);
+	const char[] name = evaluator.tree.viewSource(segments[0].name);
 	const ProjectDebugVariable* selected = null;
 	bool known = false;
 	for (nuint variableIndex = 0; variableIndex < context.variables.length; variableIndex++)
@@ -51,6 +63,8 @@ internal bool readProjectDebugOperand(void* pointer, SyntaxNodeDescriptor expres
 	if (selected == null)
 		return evaluator.fail(known ? DebugEvaluationStatus.NOT_IN_SCOPE : DebugEvaluationStatus.UNKNOWN_NAME,
 			expression.span);
+	if (segmentCount > 1)
+		return readProjectDebugMember(context, selected, segments[1..segmentCount], expression.span, depth, out result);
 	if (selected.row.storage == CampWirVariableStorage.FRAME_FIELD)
 		return evaluator.fail(DebugEvaluationStatus.UNSUPPORTED, expression.span);
 	Wstn::RuntimeFrameValueSource source = selected.row.storage == CampWirVariableStorage.ARGUMENT
@@ -82,4 +96,109 @@ internal bool readProjectDebugOperand(void* pointer, SyntaxNodeDescriptor expres
 		return true;
 	}
 	return evaluator.fail(DebugEvaluationStatus.TYPE_ERROR, expression.span);
+}
+
+bool collectProjectDebugOperand(DebugScalarEvaluator* evaluator, SyntaxNodeDescriptor expression,
+	ProjectDebugOperandPart[] destination, uint* count, uint depth)
+{
+	if (depth > DEBUG_EVALUATION_DEPTH_LIMIT)
+		return evaluator.fail(DebugEvaluationStatus.LIMIT, expression.span);
+	if (expression.kind == SyntaxNodeKind.PARENTHESIZED_EXPRESSION)
+		return collectProjectDebugOperand(evaluator, evaluator.firstExpression(expression), destination, count, depth + 1);
+	if (expression.kind == SyntaxNodeKind.QUALIFIED_NAME_EXPRESSION)
+	{
+		for (uint ordinal = 0; ordinal < expression.childCount; ordinal++)
+		{
+			SyntaxChildDescriptor child;
+			if (!evaluator.tree.getChild(expression.id, ordinal, out child) || child.kind != SyntaxChildKind.TOKEN
+				|| child.token.kind == SyntaxTokenKind.SYMBOL)
+				continue;
+			if (*count == destination.length)
+				return evaluator.fail(DebugEvaluationStatus.LIMIT, expression.span);
+			destination[(*count)++] = { .name = child.token.span };
+		}
+		return true;
+	}
+	if (expression.kind != SyntaxNodeKind.POSTFIX_EXPRESSION)
+		return evaluator.fail(DebugEvaluationStatus.UNSUPPORTED, expression.span);
+	if (!collectProjectDebugOperand(evaluator, evaluator.childNode(expression, 0), destination, count, depth + 1))
+		return false;
+	for (uint ordinal = 1; ordinal < expression.childCount; ordinal++)
+	{
+		SyntaxNodeDescriptor step = evaluator.childNode(expression, ordinal);
+		if (*count == destination.length)
+			return evaluator.fail(DebugEvaluationStatus.LIMIT, step.span);
+		if (step.kind == SyntaxNodeKind.MEMBER_POSTFIX)
+		{
+			SyntaxChildDescriptor child;
+			if (!evaluator.tree.getChild(step.id, 1, out child) || child.kind != SyntaxChildKind.TOKEN)
+				return evaluator.fail(DebugEvaluationStatus.SYNTAX_ERROR, step.span);
+			destination[(*count)++] = { .name = child.token.span };
+		}
+		else if (step.kind == SyntaxNodeKind.INDEX_POSTFIX)
+		{
+			SyntaxNodeDescriptor arguments = evaluator.childNode(step, 1);
+			SyntaxNodeDescriptor index = evaluator.firstExpression(evaluator.childNode(arguments, 0));
+			if (arguments.childCount != 1 || index.id == (SyntaxId)0)
+				return evaluator.fail(DebugEvaluationStatus.UNSUPPORTED, step.span);
+			destination[(*count)++] = { .index = index };
+		}
+		else
+			return evaluator.fail(DebugEvaluationStatus.UNSUPPORTED, step.span);
+	}
+	return true;
+}
+
+bool readProjectDebugMember(ProjectDebugEvaluationContext* context, const ProjectDebugVariable* variable,
+	const ProjectDebugOperandPart[] members, TextSpan expression, uint depth, out DebugScalar result)
+{
+	result = default;
+	DebugScalarEvaluator* evaluator = context.evaluator;
+	if (context.metadata == null || variable.row.storage != CampWirVariableStorage.LOCAL_OBJECT)
+		return evaluator.fail(DebugEvaluationStatus.UNSUPPORTED, expression);
+	fixed byte[PROJECT_DEBUG_VALUE_BYTES] bytes;
+	nuint written;
+	nuint size;
+	Wstn::WirRuntimeInspectionStatus status = within (context.allocator) context.execution.copyFrameObjectBytes(
+		context.stop, context.frame, variable.row.index, bytes[..], out written, out size);
+	if (status != Wstn::WirRuntimeInspectionStatus.OK && status != Wstn::WirRuntimeInspectionStatus.INCOMPLETE)
+		return evaluator.fail(DebugEvaluationStatus.UNREADABLE, expression);
+	ProjectDebugValueReader reader = { context.execution, context.metadata, context.stop, context.module,
+		context.frame, bytes[..written] };
+	ProjectDebugValueNode node = { variable.row.type, 0, size };
+	foreach (ProjectDebugOperandPart member in members)
+	{
+		uint index;
+		TextSpan location = member.name;
+		if (member.index.id == (SyntaxId)0)
+		{
+			index = context.metadata.fieldOrdinal(node.type, evaluator.tree.viewSource(member.name));
+			if (index == uint.MAX)
+				return evaluator.fail(DebugEvaluationStatus.UNKNOWN_NAME, member.name);
+		}
+		else
+		{
+			location = member.index.span;
+			DebugScalar number;
+			if (!evaluator.evaluate(member.index, out number, depth + 1))
+				return false;
+			if (number.kind != DebugScalarKind.INT && number.kind != DebugScalarKind.UINT
+				&& number.kind != DebugScalarKind.LONG && number.kind != DebugScalarKind.ULONG)
+				return evaluator.fail(DebugEvaluationStatus.TYPE_ERROR, location);
+			const ProjectDebugType* type = context.metadata.findType(node.type);
+			if (type == null || type.kind != SemanticTypeKind.FIXED_ARRAY)
+				return evaluator.fail(DebugEvaluationStatus.TYPE_ERROR, location);
+			if (number.bits < 0 || (ulong)number.bits >= type.elementCount)
+				return evaluator.fail(DebugEvaluationStatus.OUT_OF_RANGE, location);
+			index = (uint)number.bits;
+		}
+		ProjectDebugValueNode child;
+		const char[] ignored;
+		if (!within (context.allocator) reader.member(node, index, out child, out ignored))
+			return evaluator.fail(DebugEvaluationStatus.UNREADABLE, location);
+		node = child;
+	}
+	if (reader.scalar(node, out result))
+		return true;
+	return evaluator.fail(DebugEvaluationStatus.TYPE_ERROR, expression);
 }

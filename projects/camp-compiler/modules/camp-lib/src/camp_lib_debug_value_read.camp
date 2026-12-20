@@ -1,0 +1,189 @@
+namespace Camp;
+
+/// A detached description of one source variable or one of its children.
+export struct DebugValueInfo
+{
+	DebugVariableAvailability availability;
+	DebugScalar scalar;
+	bool hasScalar;
+	uint childCount;
+	nuint nameLength;
+	nuint typeLength;
+}
+
+internal inline uint PROJECT_DEBUG_VALUE_BYTES = 4096;
+internal inline uint PROJECT_DEBUG_VALUE_DEPTH = 8;
+
+internal struct ProjectDebugValueNode
+{
+	SemanticTypeId type;
+	ulong offset;
+	ulong size;
+}
+
+internal struct ProjectDebugValueReader
+{
+	Wstn::RuntimeExecution* execution;
+	ProjectDebugValueMetadata* metadata;
+	uint stop;
+	uint module;
+	uint frame;
+	const byte[] bytes;
+
+	internal bool member(ProjectDebugValueNode parent, uint ordinal, out ProjectDebugValueNode child,
+		out scoped(this) const char[] fieldName, within allocator)
+	{
+		child = default;
+		fieldName = default;
+		const ProjectDebugType* type = this.metadata.findType(parent.type);
+		if (type == null)
+			return false;
+		if (type.kind == SemanticTypeKind.FIXED_ARRAY)
+		{
+			if (ordinal >= type.elementCount)
+				return false;
+			ulong width = parent.size / type.elementCount;
+			child = { type.element, parent.offset + width * ordinal, width };
+			return true;
+		}
+		const ProjectDebugField* field = this.metadata.findField(type.canonical, ordinal);
+		if (field == null)
+			return false;
+		ulong offset;
+		ulong size;
+		if (this.execution.readFieldExtent(this.stop, this.module, field.row.wirField, out offset, out size)
+			!= Wstn::WirRuntimeInspectionStatus.OK || offset > parent.size || size > parent.size - offset)
+			return false;
+		child = { field.row.type, parent.offset + offset, size };
+		fieldName = field.name;
+		return true;
+	}
+
+	internal bool scalar(ProjectDebugValueNode node, out DebugScalar value)
+	{
+		value = default;
+		if (node.size == 0 || node.size > 8 || node.offset > this.bytes.length || node.size > this.bytes.length - node.offset)
+			return false;
+		const ProjectDebugType* type = this.metadata.findType(node.type);
+		if (type == null)
+			return false;
+		const ProjectDebugType* canonical = this.metadata.findType(type.canonical);
+		if (canonical == null)
+			return false;
+		ulong bits = 0;
+		for (uint index = 0; index < node.size; index++)
+			bits |= (ulong)this.bytes[(nuint)node.offset + index] << (index * 8);
+		if (type.kind == SemanticTypeKind.CLASS || type.kind == SemanticTypeKind.POINTER
+			|| type.kind == SemanticTypeKind.RAW_FUNCTION_POINTER || type.kind == SemanticTypeKind.FUNCTION)
+		{
+			value = { DebugScalarKind.POINTER, (long)bits, 0 };
+			return true;
+		}
+		return decodeDebugScalar(canonical.spelling, bits, node.size, out value);
+	}
+}
+
+internal OperationStatus describeProjectDebugValue(ProjectDebugValueReader* reader, const ProjectDebugVariable* variable,
+	uint pc, const uint[] path, char[] name, char[] spelling, out DebugValueInfo value, within allocator)
+{
+	value = default;
+	if (path.length > PROJECT_DEBUG_VALUE_DEPTH)
+		return RESOURCE_LIMIT;
+	ProjectDebugValueNode node = { .type = variable.row.type };
+	const char[] label = variable.name;
+	bool fieldLabel = false;
+	string arrayIndex = null;
+	finally { delete arrayIndex; }
+	if (!projectVariableInScope(variable, pc))
+		value.availability = DebugVariableAvailability.OUT_OF_SCOPE;
+	else if (variable.row.storage == CampWirVariableStorage.ARGUMENT && path.length == 0)
+	{
+		Wstn::RuntimeFrameValue argument;
+		Wstn::WirRuntimeInspectionStatus status = reader.execution.readFrameValue(reader.stop, reader.frame,
+			Wstn::RuntimeFrameValueSource.ARGUMENT, variable.row.index, out argument);
+		if (status != Wstn::WirRuntimeInspectionStatus.OK)
+			return projectDebugInspectionStatus(status);
+		value.availability = projectVariableAvailability(argument.availability);
+		if (argument.hasScalar)
+		{
+			const char[] type = variable.type;
+			if (type.compareTo("double") == 0 || type.compareTo("float") == 0)
+			{
+				value.hasScalar = true;
+				value.scalar = { type.compareTo("float") == 0 ? DebugScalarKind.FLOAT : DebugScalarKind.DOUBLE,
+					0, argument.floatingValue };
+			}
+			else
+				value.hasScalar = decodeDebugScalar(type, argument.bits, argument.byteSize, out value.scalar);
+		}
+	}
+	else if (variable.row.storage == CampWirVariableStorage.LOCAL_OBJECT)
+	{
+		fixed byte[PROJECT_DEBUG_VALUE_BYTES] bytes;
+		nuint written;
+		nuint total;
+		Wstn::WirRuntimeInspectionStatus status = reader.execution.copyFrameObjectBytes(reader.stop, reader.frame,
+			variable.row.index, bytes[..], out written, out total);
+		if (status == Wstn::WirRuntimeInspectionStatus.OK || status == Wstn::WirRuntimeInspectionStatus.INCOMPLETE)
+		{
+			ProjectDebugValueReader local = *reader;
+			local.bytes = bytes[..written];
+			node.size = total;
+			for (nuint index = 0; index < path.length; index++)
+			{
+				ProjectDebugValueNode child;
+				const char[] field;
+				if (!local.member(node, path[index], out child, out field))
+					return NOT_FOUND;
+				if (index + 1 == path.length)
+				{
+					if (field.length == 0)
+					{
+						arrayIndex = new $"[{path[index]}]";
+						if (arrayIndex == null)
+							return RESOURCE_LIMIT;
+						label = arrayIndex;
+					}
+					else
+					{
+						fieldLabel = true;
+						value.nameLength = field.length;
+						if (name.length >= field.length)
+							field.copyTo<char>(name[..field.length]);
+					}
+				}
+				node = child;
+			}
+			value.availability = node.offset < written || node.size == 0 ? DebugVariableAvailability.AVAILABLE
+				: DebugVariableAvailability.UNREADABLE;
+			const ProjectDebugType* type = reader.metadata.findType(node.type);
+			if (type != null && value.availability == DebugVariableAvailability.AVAILABLE)
+			{
+				const ProjectDebugType* canonical = reader.metadata.findType(type.canonical);
+				if (type.kind == SemanticTypeKind.FIXED_ARRAY)
+					value.childCount = type.elementCount;
+				else if (canonical != null && (type.kind == SemanticTypeKind.STRUCT || type.kind == SemanticTypeKind.GENERIC_INSTANCE))
+					value.childCount = canonical.fieldCount;
+				if (value.childCount == 0)
+					value.hasScalar = local.scalar(node, out value.scalar);
+			}
+		}
+		else if (status == Wstn::WirRuntimeInspectionStatus.INVALID_ID)
+			value.availability = DebugVariableAvailability.OUT_OF_SCOPE;
+		else if (status == Wstn::WirRuntimeInspectionStatus.UNREADABLE)
+			value.availability = DebugVariableAvailability.UNREADABLE;
+		else
+			return projectDebugInspectionStatus(status);
+	}
+	const ProjectDebugType* displayed = reader.metadata.findType(node.type);
+	const char[] typeName = displayed == null ? variable.type : displayed.spelling;
+	if (!fieldLabel)
+		value.nameLength = label.length;
+	value.typeLength = typeName.length;
+	if (name.length < value.nameLength || spelling.length < typeName.length)
+		return BUFFER_TOO_SMALL;
+	if (!fieldLabel)
+		label.copyTo<char>(name[..label.length]);
+	typeName.copyTo<char>(spelling[..typeName.length]);
+	return OK;
+}

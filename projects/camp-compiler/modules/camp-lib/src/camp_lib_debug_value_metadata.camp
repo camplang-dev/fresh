@@ -1,0 +1,189 @@
+namespace Camp;
+
+internal struct ProjectDebugType
+{
+	bool captured;
+	SemanticTypeId canonical;
+	SemanticTypeKind kind;
+	SemanticTypeId element;
+	uint elementCount;
+	uint fieldCount;
+	escaped char[] spelling;
+}
+
+internal struct ProjectDebugField
+{
+	CampWirFieldRow row;
+	escaped char[] name;
+}
+
+// Owns the declarations needed to describe debugger values without retaining a compilation.
+internal escaped class ProjectDebugValueMetadata
+{
+	ProjectDebugType[] types;
+	ProjectDebugField[] fields;
+	nuint owners;
+
+	ProjectDebugValueMetadata(uint types, uint fields, within this.allocator)
+	{
+		this.types = new ProjectDebugType[(nuint)types + 1] {};
+		if (fields != 0)
+			this.fields = new ProjectDebugField[fields] {};
+		this.owners = 1;
+	}
+
+	~ProjectDebugValueMetadata()
+	{
+		within (this.allocator)
+		{
+			for (nuint index = 0; index < this.types.length; index++)
+				delete this.types[index].spelling;
+			for (nuint index = 0; index < this.fields.length; index++)
+				delete this.fields[index].name;
+			delete this.types;
+			delete this.fields;
+		}
+	}
+
+	internal bool retain(this)
+	{
+		nuint observed = atomicCompareExchange(&this.owners, (nuint)0, (nuint)0);
+		while (observed != 0 && observed != nuint.MAX)
+		{
+			nuint updated = atomicCompareExchange(&this.owners, observed, observed + 1);
+			if (updated == observed)
+				return true;
+			observed = updated;
+		}
+		return false;
+	}
+
+	internal void release(this)
+	{
+		nuint observed = atomicCompareExchange(&this.owners, (nuint)0, (nuint)0);
+		while (observed != 0)
+		{
+			nuint updated = atomicCompareExchange(&this.owners, observed, observed - 1);
+			if (updated == observed)
+			{
+				if (observed == 1)
+					within (this.allocator) delete this;
+				return;
+			}
+			observed = updated;
+		}
+	}
+
+	internal bool captureType(SemanticTypeSystem* source, SemanticTypeId id, uint depth)
+	{
+		uint slot = (uint)id;
+		if (slot == 0 || slot >= this.types.length || depth == 16)
+			return true;
+		ProjectDebugType* target = &this.types[slot];
+		if (target.captured)
+			return true;
+		uint required;
+		OperationStatus measured = source.copyDisplay(id, default, out required);
+		if (measured == BUFFER_TOO_SMALL && required != 0)
+		{
+			within (this.allocator)
+				target.spelling = new char[required];
+			if (target.spelling.elements == null || source.copyDisplay(id, target.spelling, out required) != OK)
+				return false;
+		}
+		SemanticTypeId canonical = canonicalProjectDebugType(source, id);
+		SemanticTypeDescriptor type = source.getType(canonical);
+		target.canonical = canonical;
+		target.kind = type.kind;
+		target.element = type.relatedType;
+		target.elementCount = type.elementCount;
+		target.captured = true;
+		if (canonical != id && !this.captureType(source, canonical, depth + 1))
+			return false;
+		return (type.kind != SemanticTypeKind.FIXED_ARRAY && type.kind != SemanticTypeKind.POINTER)
+			|| this.captureType(source, type.relatedType, depth + 1);
+	}
+
+	internal scoped(this) const ProjectDebugType* findType(const this, SemanticTypeId type)
+	{
+		uint index = (uint)type;
+		return index != 0 && index < this.types.length && this.types[index].captured ? &this.types[index] : null;
+	}
+
+	internal scoped(this) const ProjectDebugField* findField(const this, SemanticTypeId owner, uint ordinal)
+	{
+		for (uint index = 0; index < this.fields.length; index++)
+			if (this.fields[index].row.owner == owner && this.fields[index].row.ordinal == ordinal)
+				return &this.fields[index];
+		return null;
+	}
+
+	internal uint fieldOrdinal(const this, SemanticTypeId owner, const char[] name)
+	{
+		const ProjectDebugType* type = this.findType(owner);
+		if (type == null)
+			return uint.MAX;
+		for (uint index = 0; index < this.fields.length; index++)
+			if (this.fields[index].row.owner == type.canonical && this.fields[index].name.compareTo(name) == 0)
+				return this.fields[index].row.ordinal;
+		return uint.MAX;
+	}
+}
+
+internal OperationStatus captureProjectDebugValueMetadata(const CampWirModule* module, const SymbolIndex* symbols,
+	SemanticTypeSystem* types, const ProjectDebugVariable[] variables, out escaped ProjectDebugValueMetadata* metadata,
+	within allocator)
+{
+	uint fieldCount = getCampWirFieldRowCount(module);
+	metadata = new ProjectDebugValueMetadata(types.getTypeCount(), fieldCount);
+	if (metadata == null || metadata.types.elements == null || (fieldCount != 0 && metadata.fields.elements == null))
+		return RESOURCE_LIMIT;
+	foreach (ProjectDebugVariable variable in variables)
+		if (!metadata.captureType(types, variable.row.type, 0))
+			return RESOURCE_LIMIT;
+	fixed CampWirFieldRow[32] page;
+	uint start = 0;
+	while (start < fieldCount)
+	{
+		uint count = copyCampWirFieldRows(module, start, page[..]);
+		if (count == 0)
+			return INCOMPATIBLE;
+		for (uint index = 0; index < count; index++)
+		{
+			CampWirFieldRow row = page[index];
+			if (!metadata.captureType(types, row.owner, 0) || !metadata.captureType(types, row.type, 0))
+				return RESOURCE_LIMIT;
+			const char[] name = (uint)row.symbol != 0 && (uint)row.symbol <= symbols.getSymbolCount()
+				? symbols.getSymbol((uint)row.symbol - 1).name : default;
+			char[] copied = copyCampLibraryText(name);
+			if (name.length != 0 && copied.elements == null)
+				return RESOURCE_LIMIT;
+			metadata.fields[start + index] = { row, copied };
+			if ((uint)row.owner < metadata.types.length && row.ordinal >= metadata.types[(uint)row.owner].fieldCount)
+				metadata.types[(uint)row.owner].fieldCount = row.ordinal + 1;
+		}
+		start += count;
+	}
+	return OK;
+}
+
+SemanticTypeId canonicalProjectDebugType(SemanticTypeSystem* types, SemanticTypeId id)
+{
+	SemanticTypeId current = id;
+	for (uint depth = 0; depth < 8; depth++)
+	{
+		SemanticTypeDescriptor type = types.getType(current);
+		if (type.kind == SemanticTypeKind.QUALIFIED)
+			current = type.relatedType;
+		else if (type.kind == SemanticTypeKind.ALIAS)
+		{
+			SemanticTypeCreateResult canonical = types.canonicalType(current);
+			if (!canonical.succeeded())
+				break;
+			current = canonical.type;
+		}
+		else
+			break;
+	}
+	return current;
+}
