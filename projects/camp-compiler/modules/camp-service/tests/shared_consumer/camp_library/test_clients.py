@@ -1,8 +1,8 @@
 """Check the debugger, native cache, and interpreted projects with built Camp and Waystone artifacts.
 
 Usage: python3 test_clients.py CAMP_EXECUTABLE CAMP_ARTIFACT_DIR WAYSTONE_ARTIFACT_DIR [--stdlib PATH]
-Run after building the Release libraries and compiler on a Unix host. By default,
-use the standard-library image from the compiler's installation.
+Run after building the Release libraries on a Unix host. By default, use the
+standard-library image from the compiler's installation.
 """
 import argparse
 import os

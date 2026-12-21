@@ -234,6 +234,9 @@ case "$command" in
 		campc_test "$suite" camp-testsuite.campbuild
 		campc_test "$scenarios" camp-scenarios.campbuild
 		step shared-consumer "$repo_root/$modules/camp-service/tests/shared_consumer/run.sh" "$repo_root/projects/camp-compiler/bin/campc"
+		case "$(uname -s)" in
+			Darwin|Linux) step c-clients "$repo_root/tools/run-tests.sh" c-clients ;;
+		esac
 		summary ;;
 	*) usage ;;
 esac
