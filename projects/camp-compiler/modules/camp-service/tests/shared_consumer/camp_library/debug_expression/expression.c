@@ -47,6 +47,7 @@ static int check_structured_expressions(CampProject *project, const char *source
         "    double ratio = 2.5;\n"
         "    uint count = 7;\n"
         "    int total = box.pair.first + box.pair.second;\n"
+        "    Box* link = &box;\n"
         "    return total;\n"
         "}\n";
     CampOperationStatus status;
@@ -62,12 +63,12 @@ static int check_structured_expressions(CampProject *project, const char *source
     CampDebugProgram_destroy(program);
     if (session == NULL || status != CampOperationStatus_OK)
         return 33;
-    CampDebugBreakpoint breakpoint = CampDebugSession_addBreakpoint(session, document, 13);
+    CampDebugBreakpoint breakpoint = CampDebugSession_addBreakpoint(session, document, 14);
     if (breakpoint.status != CampOperationStatus_OK || breakpoint.identifier == 0)
         return 34;
     CampCharWriter writer = {0};
     CampDebugStop stop = CampDebugSession_advance(session, CampDebugAdvance_START, writer, NULL, allocator);
-    if (stop.status != CampOperationStatus_OK || stop.reason != CampDebugStopReason_BREAKPOINT || stop.line != 13)
+    if (stop.status != CampOperationStatus_OK || stop.reason != CampDebugStopReason_BREAKPOINT || stop.line != 14)
         return 35;
 
     static const struct {
@@ -78,6 +79,9 @@ static int check_structured_expressions(CampProject *project, const char *source
         {"total", CampDebugScalarKind_INT, 13},
         {"box.pair.first + box.pair.second", CampDebugScalarKind_INT, 13},
         {"box.values[1] * 2", CampDebugScalarKind_INT, 14},
+        {"link.pair.second", CampDebugScalarKind_INT, 9},
+        {"(*link).pair.first", CampDebugScalarKind_INT, 4},
+        {"link == null", CampDebugScalarKind_BOOL, 0},
         {"wide + 1", CampDebugScalarKind_LONG, 5000000001LL},
         {"count - 8", CampDebugScalarKind_LONG, -1},
         {"count + 1u", CampDebugScalarKind_UINT, 8},
