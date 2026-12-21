@@ -32,6 +32,120 @@ static void release(void *context, void *memory)
     free(memory);
 }
 
+static int check_structured_expressions(CampProject *project, const char *source, CampAllocator **allocator)
+{
+    const char edit[] =
+        "struct Pair { int first; int second; }\n"
+        "struct Box { Pair pair; fixed int[3] values; bool flag; }\n"
+        "export int main() {\n"
+        "    Box box = default;\n"
+        "    box.pair.first = 4;\n"
+        "    box.pair.second = 9;\n"
+        "    box.values[1] = 7;\n"
+        "    box.flag = true;\n"
+        "    long wide = 5000000000;\n"
+        "    double ratio = 2.5;\n"
+        "    uint count = 7;\n"
+        "    int total = box.pair.first + box.pair.second;\n"
+        "    return total;\n"
+        "}\n";
+    CampOperationStatus status;
+    CampDocumentId document;
+    if (CampProject_setText(project, source, strlen(source), edit, sizeof edit - 1, 1, &document)
+        != CampOperationStatus_OK || document == 0)
+        return 31;
+    CampCompilerDiagnosticSet *diagnostics = NULL;
+    CampDebugProgram *program = CampProject_prepareDebug(project, &status, &diagnostics, allocator);
+    if (program == NULL || status != CampOperationStatus_OK || diagnostics != NULL)
+        return 32;
+    CampDebugSession *session = CampDebugProgram_openSession(program, &status, allocator);
+    CampDebugProgram_destroy(program);
+    if (session == NULL || status != CampOperationStatus_OK)
+        return 33;
+    CampDebugBreakpoint breakpoint = CampDebugSession_addBreakpoint(session, document, 13);
+    if (breakpoint.status != CampOperationStatus_OK || breakpoint.identifier == 0)
+        return 34;
+    CampCharWriter writer = {0};
+    CampDebugStop stop = CampDebugSession_advance(session, CampDebugAdvance_START, writer, NULL, allocator);
+    if (stop.status != CampOperationStatus_OK || stop.reason != CampDebugStopReason_BREAKPOINT || stop.line != 13)
+        return 35;
+
+    static const struct {
+        const char *text;
+        CampDebugScalarKind kind;
+        int64_t bits;
+    } values[] = {
+        {"total", CampDebugScalarKind_INT, 13},
+        {"box.pair.first + box.pair.second", CampDebugScalarKind_INT, 13},
+        {"box.values[1] * 2", CampDebugScalarKind_INT, 14},
+        {"wide + 1", CampDebugScalarKind_LONG, 5000000001LL},
+        {"count - 8", CampDebugScalarKind_LONG, -1},
+        {"count + 1u", CampDebugScalarKind_UINT, 8},
+        {"(int)ratio", CampDebugScalarKind_INT, 2},
+        {"ratio > 2", CampDebugScalarKind_BOOL, 1},
+        {"box.flag && total == 13", CampDebugScalarKind_BOOL, 1},
+        {"!box.flag || total < 0", CampDebugScalarKind_BOOL, 0},
+        {"box.flag ? 1 : 2", CampDebugScalarKind_INT, 1},
+        {"-total", CampDebugScalarKind_INT, -13},
+        {"7 / 2 + 1 << 2", CampDebugScalarKind_INT, 16},
+        {"2 + 3 * 4", CampDebugScalarKind_INT, 14},
+        {"(2 + 3) * 4", CampDebugScalarKind_INT, 20},
+        {"0x10 | 1", CampDebugScalarKind_INT, 17},
+    };
+    static const struct {
+        const char *text;
+        CampDebugEvaluationStatus status;
+    } failures[] = {
+        {"total = 3", CampDebugEvaluationStatus_SIDE_EFFECT},
+        {"total++", CampDebugEvaluationStatus_SIDE_EFFECT},
+        {"--total", CampDebugEvaluationStatus_SIDE_EFFECT},
+        {"box.pair.first = 1", CampDebugEvaluationStatus_SIDE_EFFECT},
+        {"main()", CampDebugEvaluationStatus_SIDE_EFFECT},
+        {"new Pair()", CampDebugEvaluationStatus_SIDE_EFFECT},
+        {"1 + (total += 2)", CampDebugEvaluationStatus_SIDE_EFFECT},
+        {"false ? (total = 1) : 2", CampDebugEvaluationStatus_SIDE_EFFECT},
+        {"&box", CampDebugEvaluationStatus_UNSUPPORTED},
+        {"\"text\"", CampDebugEvaluationStatus_UNSUPPORTED},
+        {"nothing", CampDebugEvaluationStatus_UNKNOWN_NAME},
+        {"box.nothing", CampDebugEvaluationStatus_UNKNOWN_NAME},
+        {"box + 1", CampDebugEvaluationStatus_TYPE_ERROR},
+        {"box.flag + 1", CampDebugEvaluationStatus_TYPE_ERROR},
+        {"total / 0", CampDebugEvaluationStatus_DIVIDE_BY_ZERO},
+        {"box.values[3]", CampDebugEvaluationStatus_OUT_OF_RANGE},
+        {"box.values[-1]", CampDebugEvaluationStatus_OUT_OF_RANGE},
+        {"1 +", CampDebugEvaluationStatus_SYNTAX_ERROR},
+        {"", CampDebugEvaluationStatus_SYNTAX_ERROR},
+        {"1; 2", CampDebugEvaluationStatus_SYNTAX_ERROR},
+        {"1); (2", CampDebugEvaluationStatus_SYNTAX_ERROR},
+    };
+    CampDebugExpressionResult expression = {0};
+    int failed = 0;
+    for (size_t index = 0; index < sizeof values / sizeof values[0]; ++index) {
+        const char *text = values[index].text;
+        status = CampDebugSession_evaluate(session, stop.identifier, 0, text, strlen(text), &expression, allocator);
+        if (status != CampOperationStatus_OK || expression.status != CampDebugEvaluationStatus_OK
+            || expression.value.kind != values[index].kind || (int64_t)expression.value.bits != values[index].bits) {
+            fprintf(stderr, "expression %s: status %d/%d, kind %d, value %lld\n", text,
+                (int)status, (int)expression.status, (int)expression.value.kind, (long long)expression.value.bits);
+            failed = 1;
+        }
+    }
+    for (size_t index = 0; index < sizeof failures / sizeof failures[0]; ++index) {
+        const char *text = failures[index].text;
+        status = CampDebugSession_evaluate(session, stop.identifier, 0, text, strlen(text), &expression, allocator);
+        if (status != CampOperationStatus_OK || expression.status != failures[index].status) {
+            fprintf(stderr, "expression %s: status %d/%d, expected evaluation status %d\n", text,
+                (int)status, (int)expression.status, (int)failures[index].status);
+            failed = 1;
+        }
+    }
+    CampDebugStop done = CampDebugSession_advance(session, CampDebugAdvance_CONTINUE, writer, NULL, allocator);
+    CampDebugSession_destroy(session);
+    if (done.status != CampOperationStatus_OK || done.reason != CampDebugStopReason_RETURNED || done.returnValue != 13)
+        return 36;
+    return failed ? 37 : 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 2)
@@ -50,12 +164,15 @@ int main(int argc, char **argv)
     if (project == NULL || status != CampOperationStatus_OK || diagnostics != NULL)
         return 3;
     const char source[] = "project/src/main.camp";
+    int structured = check_structured_expressions(project, source, &session_memory.methods);
+    if (structured != 0)
+        return structured;
     const char edit[] = "public int add() {\n    int value = 35;\n    return value + 2;\n}\n"
                         "export int main() {\n    return add();\n}\n";
     CampDocumentId document;
     char logical[128];
     uintptr_t logical_length;
-    if (CampProject_setText(project, source, strlen(source), edit, strlen(edit), 1, &document)
+    if (CampProject_setText(project, source, strlen(source), edit, strlen(edit), 2, &document)
             != CampOperationStatus_OK || document == 0 ||
         CampProject_pathOf(project, document, logical, sizeof logical, &logical_length) != CampOperationStatus_OK) {
         fprintf(stderr, "missing project document %s\n", source);
