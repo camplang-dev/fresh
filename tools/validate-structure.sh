@@ -96,28 +96,12 @@ fi
 
 git -C "$repo_root" rev-parse --show-toplevel >/dev/null
 printf 'module\tbuild_file\n' > "$module_file"
-is_c1_transition_build() {
-	# hq#1139 removes these secondary builds when campc moves to the shared Camp API.
-	case "$1" in
-		projects/camp-compiler/modules/camp-expansion/camp-expansion-shared.campbuild|\
-		projects/camp-compiler/modules/camp-frontend/camp-frontend-shared.campbuild|\
-		projects/camp-compiler/modules/camp-lowering/camp-lowering-shared.campbuild|\
-		projects/camp-compiler/modules/camp-metadata/camp-metadata-shared.campbuild|\
-		projects/camp-compiler/modules/camp-packages/camp-packages-shared.campbuild|\
-		projects/camp-compiler/modules/camp-semantics/camp-semantics-shared.campbuild|\
-		projects/camp-compiler/modules/camp-target/camp-target-shared.campbuild|\
-		projects/camp-compiler/modules/camp-target-waystone/camp-target-waystone-shared.campbuild|\
-		projects/camp-compiler/modules/camp-wir/camp-wir-shared.campbuild) return 0 ;;
-		*) return 1 ;;
-	esac
-}
-
 while IFS= read -r build_file; do
 	build_path="$repo_root/$build_file"
 	module="$(basename "$build_file" .campbuild)"
 	module_dir="$(dirname "$build_path")"
 
-	if [ "$(basename "$module_dir")" != "$module" ] && ! is_c1_transition_build "$build_file"; then
+	if [ "$(basename "$module_dir")" != "$module" ]; then
 		echo "STRUCT103 missing-or-misnamed-build $module" >&2
 		exit 1
 	fi
