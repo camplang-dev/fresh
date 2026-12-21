@@ -3,10 +3,9 @@
 The Camp debug adapter as a library: the Debug Adapter Protocol over an abstract byte channel. The executable is the
 small module `../camp-dap-main/`, which only moves bytes between the process's standard streams and the adapter.
 
-The adapter holds no debugging logic. It builds the program through `camp-cli` (`openCampCliDebugProgram`, the same build
-`campc run` and `campc test` do, with debugging on) and drives the `CompilationDebugSession` of `camp-service`: breakpoint
-states, logical frames, bounded variable expansion and the read-only evaluator are the service's. What the adapter adds is
-the mapping between protocol ids and the identities of the session.
+The adapter prepares the debug program with `Project.prepareDebugWithOptions` and drives the public Camp `DebugSession`.
+The session supplies breakpoint states, logical frames, bounded variable expansion and read-only expression evaluation.
+The adapter maps those operations and session identities to the protocol.
 
 ## Shape
 
