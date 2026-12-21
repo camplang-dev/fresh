@@ -8,3 +8,5 @@
 - [x] **cli-05-06-wirOutputFolder** — `campc build` with no `-o` writes the `.wir` to `wir[_<flags>]/` in the output root (`bin` beside the build file, or the project's `--out-dir`), with the `.wir` of each referenced project beside it; a flag the command line configures is part of the folder name, an `--out-dir` ending in `/.` is the folder itself, and an unchanged referenced project is still found up to date (hq#744).
 - [x] **cli-05-07-commandDiagnostics** — Help, input errors, reference errors, and unsupported command targets identify the command or option to fix. Migrates CLI help, input and reference diagnostics, and command-facing target refusal checks.
 - [x] **cli-05-08-projectInit** — Project initialization validates names, generates a runnable and testable starter, and refuses to overwrite it. Migrates `cliInitCreatesProject`.
+- [x] **cli-05-09-testCommand** — Test discovery, reports, filters, allocator checking, and factory children have distinct command-line outcomes.
+- [x] **cli-05-10-coverageReports** — Coverage runs the project tests and publishes production-code line, function, and branch reports.

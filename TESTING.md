@@ -247,6 +247,7 @@ CAMPC run app/app.campbuild
 | `REMOVE P` | remove a file inside the scratch folder |
 | `ENV NAME=VALUE` | set a variable for the following steps |
 | `FILES GLOB` | list the files that exist (names only, never sizes or times) |
+| `READ_TEXT FILE` | include a generated text report in the transcript |
 | `WIR_DEBUG_LINES FILE` | check that a built WIR image contains source line mappings |
 | `STDLIB DIR` | build the in-tree standard library into `DIR/lib/std/std.wir`, as an installation holds it, and point `CAMP_HOME` at it |
 | `LSP FILE` | feed a request file to a fresh language server in process, one message per line (`{...}` framed, `RAW TEXT` unframed), and record each message sent (`-> `) and answered (`<- `) and the server's final state (`editor/02-protocol`) |
