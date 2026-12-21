@@ -240,6 +240,82 @@ static int check_metadata_parity(CampCompilerService *service, struct Tracker *t
     return same ? 0 : 15;
 }
 
+enum ProjectOwner { OWNER_SERVICE, OWNER_PROJECT, OWNER_ANALYSIS };
+
+static int check_release_order(struct Tracker *tracker, const enum ProjectOwner order[3])
+{
+    static const char manifest[] = "arguments.campbuild";
+    static const char source[] = "arguments.camp";
+    unsigned initial = tracker->live;
+    CampOperationStatus status;
+    CampCompilerDiagnosticSet *diagnostics = NULL;
+    CampCompilerService *service = CampCompilerService_begin((CampServiceOptions){0}, &status, &tracker->methods);
+    CampProject *project = NULL;
+    CampProjectAnalysis *analysis = NULL;
+    int result = 16;
+    if (service == NULL || status != CampOperationStatus_OK)
+        goto cleanup;
+    project = Camp_openProject(service, manifest, sizeof manifest - 1, NULL, &status, &diagnostics, &tracker->methods);
+    if (project == NULL || status != CampOperationStatus_OK || diagnostics != NULL)
+        goto cleanup;
+    CampProjectRevision revision = CampProject_revision(project);
+    analysis = CampProject_analyze(project, &status, &diagnostics, &tracker->methods);
+    if (analysis == NULL || status != CampOperationStatus_OK || diagnostics != NULL)
+        goto cleanup;
+    CampDocumentId document = CampProjectAnalysis_sourceDocumentForPath(analysis, source, sizeof source - 1, &tracker->methods);
+    if (document == 0)
+        goto cleanup;
+    for (unsigned index = 0; index < 3; ++index) {
+        switch (order[index]) {
+        case OWNER_SERVICE:
+            CampCompilerService_destroy(service);
+            service = NULL;
+            break;
+        case OWNER_PROJECT:
+            CampProject_destroy(project);
+            project = NULL;
+            break;
+        case OWNER_ANALYSIS:
+            CampProjectAnalysis_destroy(analysis);
+            analysis = NULL;
+            break;
+        }
+        if ((project != NULL && CampProject_revision(project) != revision)
+            || (analysis != NULL && CampProjectAnalysis_sourceDocumentForPath(
+                analysis, source, sizeof source - 1, &tracker->methods) != document))
+            goto cleanup;
+    }
+    result = 0;
+
+cleanup:
+    if (analysis != NULL)
+        CampProjectAnalysis_destroy(analysis);
+    if (project != NULL)
+        CampProject_destroy(project);
+    if (service != NULL)
+        CampCompilerService_destroy(service);
+    if (diagnostics != NULL)
+        CampCompilerDiagnosticSet_destroy(diagnostics);
+    return tracker->live == initial ? result : 17;
+}
+
+static int check_release_orders(struct Tracker *tracker)
+{
+    static const enum ProjectOwner orders[][3] = {
+        {OWNER_SERVICE, OWNER_PROJECT, OWNER_ANALYSIS}, {OWNER_SERVICE, OWNER_ANALYSIS, OWNER_PROJECT},
+        {OWNER_PROJECT, OWNER_SERVICE, OWNER_ANALYSIS}, {OWNER_PROJECT, OWNER_ANALYSIS, OWNER_SERVICE},
+        {OWNER_ANALYSIS, OWNER_SERVICE, OWNER_PROJECT}, {OWNER_ANALYSIS, OWNER_PROJECT, OWNER_SERVICE}
+    };
+    for (size_t index = 0; index < sizeof orders / sizeof orders[0]; ++index) {
+        int result = check_release_order(tracker, orders[index]);
+        if (result != 0) {
+            fprintf(stderr, "project owner release order %zu failed with %d\n", index, result);
+            return result;
+        }
+    }
+    return 0;
+}
+
 int main(void)
 {
     CampAllocator methods = {tracked_alloc, tracked_realloc, tracked_free};
@@ -258,6 +334,8 @@ int main(void)
         result = run_case(service, "bad.campbuild", 0, NULL, &tracker);
     if (result == 0)
         result = check_transient_requests(service, &tracker);
+    if (result == 0)
+        result = check_release_orders(&tracker);
     CampCompilerService_destroy(service);
     if (result == 0 && tracker.live != 0)
         return 5;
