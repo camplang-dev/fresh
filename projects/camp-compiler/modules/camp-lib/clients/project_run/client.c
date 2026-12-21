@@ -8,11 +8,28 @@
 struct Tracker {
     CampAllocator *methods;
     unsigned live;
+    unsigned allocations_left;
+    unsigned denied;
+    int limit_allocations;
 };
+
+static int allow_allocation(struct Tracker *tracker)
+{
+    if (!tracker->limit_allocations)
+        return 1;
+    if (tracker->allocations_left != 0) {
+        --tracker->allocations_left;
+        return 1;
+    }
+    ++tracker->denied;
+    return 0;
+}
 
 static void * tracked_alloc(void *ctx, uintptr_t size)
 {
     struct Tracker *tracker = ctx;
+    if (!allow_allocation(tracker))
+        return NULL;
     void *memory = malloc(size);
     if (memory != NULL)
         ++tracker->live;
@@ -23,6 +40,8 @@ static void * tracked_realloc(void *ctx, void *memory, uintptr_t size)
 {
     if (memory == NULL)
         return tracked_alloc(ctx, size);
+    if (!allow_allocation(ctx))
+        return NULL;
     return realloc(memory, size);
 }
 
@@ -316,10 +335,27 @@ static int check_release_orders(struct Tracker *tracker)
     return 0;
 }
 
+static int check_allocation_failures(struct Tracker *tracker)
+{
+    static const enum ProjectOwner order[3] = {OWNER_SERVICE, OWNER_PROJECT, OWNER_ANALYSIS};
+    for (unsigned allowed = 0; allowed < 8; ++allowed) {
+        tracker->allocations_left = allowed;
+        tracker->denied = 0;
+        tracker->limit_allocations = 1;
+        int result = check_release_order(tracker, order);
+        tracker->limit_allocations = 0;
+        if (tracker->denied == 0 || (result != 0 && result != 16)) {
+            fprintf(stderr, "allocation failure after %u successful calls left outcome %d\n", allowed, result);
+            return 18;
+        }
+    }
+    return 0;
+}
+
 int main(void)
 {
     CampAllocator methods = {tracked_alloc, tracked_realloc, tracked_free};
-    struct Tracker tracker = {&methods, 0};
+    struct Tracker tracker = {.methods = &methods};
     CampOperationStatus status;
     CampCompilerService *service = CampCompilerService_begin((CampServiceOptions){0}, &status, &tracker.methods);
     if (service == NULL || status != CampOperationStatus_OK)
@@ -336,6 +372,8 @@ int main(void)
         result = check_transient_requests(service, &tracker);
     if (result == 0)
         result = check_release_orders(&tracker);
+    if (result == 0)
+        result = check_allocation_failures(&tracker);
     CampCompilerService_destroy(service);
     if (result == 0 && tracker.live != 0)
         return 5;
