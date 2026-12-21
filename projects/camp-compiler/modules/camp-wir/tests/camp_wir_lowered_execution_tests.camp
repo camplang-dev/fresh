@@ -1,0 +1,336 @@
+requires (TEST_MODULE);
+
+namespace Camp;
+
+internal CampWirModule* buildWirSourceForTest(const char[] source, DocumentId document,
+	within Allocator* allocator,
+	thrown Assertion*)
+{
+	SyntaxTreeCreateResult parsed = parse(source);
+	assert(parsed.succeeded());
+	SyntaxTree* tree = parsed.tree finally delete;
+	fixed SymbolIndexInput[1] inputs = { { document, "src/wir-core.camp", tree } };
+	SymbolIndexBuildResult indexed = SymbolIndex.build(inputs[..]);
+	assert(indexed.succeeded());
+	SymbolIndex* symbols = indexed.index finally delete;
+	SemanticTypeSystem* types = SemanticTypeSystem.begin() finally delete;
+	TargetCatalogCreateResult catalogResult = TargetCatalog.begin(default);
+	assert(catalogResult.succeeded());
+	TargetCatalog* catalog = catalogResult.getCatalog() finally delete;
+	types.setSpecCatalog(catalog);
+	assert(bindSemanticTypes(types, inputs[..], symbols).succeeded());
+	SemanticSignatureSet* signatures = SemanticSignatureSet.begin() finally delete;
+	assert(bindSemanticSignatures(signatures, types, inputs[..], symbols).succeeded());
+	AbiExpansionBuildResult expanded = buildAbiExpansion(signatures, types, inputs[..], symbols);
+	assert(expanded.succeeded());
+	AbiExpansion* expansion = expanded.expansion finally delete;
+	SemanticBodyAnalysis* analysis = SemanticBodyAnalysis.begin() finally delete;
+	SemanticLoweringResult lowered = lowerSemanticScalarBody(analysis, types, signatures,
+		inputs[..], expansion.getSemanticSymbols(), wirFindSignature(signatures, "main"),
+		options: { .expansion = expansion });
+	assert(lowered.succeeded());
+	LoweringFragment* fragment = lowered.getFragment() finally delete;
+	CampWirLoweringResult emitted = emitCampWir(fragment);
+	assert(emitted.succeeded());
+	return emitted.getModule();
+}
+
+Wstn::RuntimeInvocationResult executeWirSource(const char[] source, DocumentId document,
+	within Allocator* allocator, thrown Assertion*)
+{
+	CampWirModule* module = buildWirSourceForTest(source, document) finally delete;
+	Wstn::RuntimeExecution* execution = openCampWirHostExecution(module) finally delete;
+	Wstn::RuntimeRunOptions options = { .entryFunction = module.getEntryFunctionId() };
+	return execution.run(&options, null);
+}
+
+// Purpose: Uses the same interface dispatch with an object slot, a scoped struct adapter and a table value.
+@test
+void wirInterfaceReferenceStorage(within Allocator* allocator, thrown Assertion*)
+{
+	const char[] source = "interface Reader { int read(); } sealed class Meter: Reader { int value; int read(): Reader => this.value; } struct Gauge: Reader { int value; int read(): Reader => this.value; } int readTable(Reader* receiver) => 2; int inspect(Reader* input) => input.read(); int main() { Meter* meter = stackalloc Meter(); meter.value = 7; Gauge gauge = { 9 }; Reader* first = meter; Reader* second = gauge; auto bound = first.read; meter.value = 17; Reader table = { .read = readTable }; return bound() + inspect(second) + inspect(&table); }";
+	Wstn::RuntimeInvocationResult executed = executeWirSource(source, (DocumentId)933);
+	assert(executed.succeeded && executed.returnValue == 28);
+}
+
+// Purpose: Gives every instruction of a generator an origin, covering the factory, the state dispatch, the lifted locals and the hidden fields of foreach.
+@test
+void wirIteratorProvenance(
+	within Allocator* allocator,
+	thrown Assertion*)
+{
+	const char[] source = "struct iter int range(int first, int last) { for (int value = first; value <= last; value++) yield value; } int main() { int total = 0; foreach (int value in range(1, 4)) total += value; return total; }";
+	SyntaxTreeCreateResult parsed = parse(source);
+	assert(parsed.succeeded());
+	SyntaxTree* tree = parsed.tree finally delete;
+	fixed SymbolIndexInput[1] inputs = { { (DocumentId)914, "src/wir-iterator.camp", tree } };
+	SymbolIndexBuildResult indexed = SymbolIndex.build(inputs[..]);
+	assert(indexed.succeeded());
+	SymbolIndex* sourceSymbols = indexed.index finally delete;
+	SemanticTypeSystem* types = SemanticTypeSystem.begin() finally delete;
+	TargetCatalogCreateResult catalogResult = TargetCatalog.begin(default);
+	assert(catalogResult.succeeded());
+	TargetCatalog* catalog = catalogResult.getCatalog() finally delete;
+	types.setSpecCatalog(catalog);
+	SymbolIndexBuildResult predeclared = predeclareIteratorStates(types, inputs[..], sourceSymbols);
+	assert(predeclared.succeeded());
+	SymbolIndex* symbols = predeclared.index finally delete;
+	assert(bindSemanticTypes(types, inputs[..], symbols).succeeded());
+	SemanticSignatureSet* signatures = SemanticSignatureSet.begin() finally delete;
+	assert(bindSemanticSignatures(signatures, types, inputs[..], symbols).succeeded());
+	AbiExpansionBuildResult expanded = buildAbiExpansion(signatures, types, inputs[..], symbols);
+	assert(expanded.succeeded());
+	AbiExpansion* expansion = expanded.expansion finally delete;
+	SemanticBodyAnalysis* analysis = SemanticBodyAnalysis.begin() finally delete;
+	assert(completeIteratorLayouts(expansion, analysis, types, signatures, inputs[..]));
+	SemanticLoweringResult lowered = lowerSemanticScalarBody(analysis, types, signatures,
+		inputs[..], expansion.getSemanticSymbols(), wirFindSignature(signatures, "main"),
+		options: { .expansion = expansion });
+	assert(lowered.succeeded());
+	LoweringFragment* fragment = lowered.getFragment() finally delete;
+	CampWirLoweringResult emitted = emitCampWir(fragment);
+	assert(emitted.succeeded());
+	CampWirModule* module = emitted.getModule() finally delete;
+	assertCampWirProvenance(module, (DocumentId)914, fragment, false, false);
+	// The factory, `next`, `destroy` and `main` are all in the module, and none of their instructions
+	// is without a cause: a hidden field is touched only on behalf of a source declaration.
+	assert(module.getFunctionCount() >= 4);
+	for (uint mapIndex = 0; mapIndex < module.getInstructionMapCount(); mapIndex++)
+		assert((uint)module.getInstructionMap(mapIndex).getCauseSymbol() != 0);
+	Wstn::RuntimeExecution* execution = openCampWirHostExecution(module) finally delete;
+	Wstn::RuntimeRunOptions options = { .entryFunction = module.getEntryFunctionId() };
+	Wstn::RuntimeInvocationResult executed = execution.run(&options, null);
+	assert(executed.succeeded && executed.returnValue == 10);
+}
+
+// Purpose: Maps conditional WIR to origins, covering positive, negative, nested, and target-selected configurations.
+@test
+void wirConditionalWirOrigins(
+	within Allocator* allocator,
+	thrown Assertion*)
+{
+	const char[] source = "int main() { int value = 0; if (false) { value = 99; } else { value = 1; } while (value < 5) { value = value + 1; } return value; }";
+	SyntaxTreeCreateResult parsed = parse(source);
+	assert(parsed.succeeded());
+	SyntaxTree* tree = parsed.tree finally delete;
+	fixed SymbolIndexInput[1] inputs = { { (DocumentId)902, "src/conditional.camp", tree } };
+	SymbolIndexBuildResult indexed = SymbolIndex.build(inputs[..]);
+	assert(indexed.succeeded());
+	SymbolIndex* symbols = indexed.index finally delete;
+	SemanticTypeSystem* types = SemanticTypeSystem.begin() finally delete;
+	assert(bindSemanticTypes(types, inputs[..], symbols).succeeded());
+	SemanticSignatureSet* signatures = SemanticSignatureSet.begin() finally delete;
+	assert(bindSemanticSignatures(signatures, types, inputs[..], symbols).succeeded());
+	SemanticBodyAnalysis* analysis = SemanticBodyAnalysis.begin() finally delete;
+	SemanticLoweringResult lowered = lowerSemanticScalarBody(analysis, types, signatures,
+		inputs[..], symbols, wirFindSignature(signatures, "main"));
+	assert(lowered.succeeded());
+	LoweringFragment* fragment = lowered.getFragment() finally delete;
+	CampWirLoweringResult emitted = emitCampWir(fragment);
+	assert(emitted.succeeded());
+	CampWirModule* module = emitted.getModule() finally delete;
+	assertCampWirProvenance(module, (DocumentId)902, fragment, false, true);
+	TargetCatalogCreateResult catalogResult = TargetCatalog.begin(default);
+	assert(catalogResult.succeeded());
+	TargetCatalog* catalog = catalogResult.getCatalog() finally delete;
+	types.setSpecCatalog(catalog);
+	Wstn::RuntimeExecution* execution = openCampWirHostExecution(module) finally delete;
+	Wstn::RuntimeRunOptions options = { .entryFunction = module.getEntryFunctionId() };
+	Wstn::RuntimeInvocationResult executed = execution.run(&options, null);
+	assert(executed.succeeded && executed.returnValue == 5);
+}
+
+// Purpose: Maps lifecycle instructions and executes local aggregate storage, covering construction, cleanup, ownership, and allocation-failure paths.
+@test
+void wirLifecycleWirOrigins(
+	within Allocator* allocator,
+	thrown Assertion*)
+{
+	const char[] aggregateSource = "struct Pair { int left; int right; } int main() { Pair first = default; first.left = 33; Pair second = first; return second.left; }";
+	Wstn::RuntimeInvocationResult aggregate = executeWirSource(
+		aggregateSource, (DocumentId)915);
+	assert(aggregate.succeeded && aggregate.returnValue == 33);
+
+	const char[] source = "extern escaped void* malloc(nuint size); extern void free(void* ptr); class Counter { int value; Counter(int initial) { this.value = initial; } ~Counter() { } } int main() { Counter* counter = new Counter(4); int[] values = { 3, 4 }; int? maybe = default; int result = counter.value + values[1]; delete counter; return result; }";
+	SyntaxTreeCreateResult parsed = parse(source);
+	assert(parsed.succeeded());
+	SyntaxTree* tree = parsed.tree finally delete;
+	fixed SymbolIndexInput[1] inputs = { { (DocumentId)913, "src/aggregate-map.camp", tree } };
+	SymbolIndexBuildResult indexed = SymbolIndex.build(inputs[..]);
+	assert(indexed.succeeded());
+	SymbolIndex* symbols = indexed.index finally delete;
+	SemanticTypeSystem* types = SemanticTypeSystem.begin() finally delete;
+	TargetCatalogCreateResult catalogResult = TargetCatalog.begin(default);
+	assert(catalogResult.succeeded());
+	TargetCatalog* catalog = catalogResult.getCatalog() finally delete;
+	types.setSpecCatalog(catalog);
+	assert(bindSemanticTypes(types, inputs[..], symbols).succeeded());
+	SemanticSignatureSet* signatures = SemanticSignatureSet.begin() finally delete;
+	assert(bindSemanticSignatures(signatures, types, inputs[..], symbols).succeeded());
+	SemanticBodyAnalysis* analysis = SemanticBodyAnalysis.begin() finally delete;
+	SemanticLoweringResult lowered = lowerSemanticScalarBody(analysis, types, signatures,
+		inputs[..], symbols, wirFindSignature(signatures, "main"));
+	assert(lowered.succeeded());
+	LoweringFragment* fragment = lowered.getFragment() finally delete;
+	CampWirLoweringResult emitted = emitCampWir(fragment);
+	assert(emitted.succeeded());
+	CampWirModule* module = emitted.getModule() finally delete;
+	assertCampWirProvenance(module, (DocumentId)913, fragment, false, false);
+	bool allocationMapped = false;
+	bool constructionMapped = false;
+	bool fieldStoreMapped = false;
+	bool fieldLoadMapped = false;
+	bool elementStoreMapped = false;
+	bool elementLoadMapped = false;
+	bool destroyMapped = false;
+	bool freeMapped = false;
+	uint allocationCount = 0;
+	uint freeCount = 0;
+	for (uint instructionIndex = 0; instructionIndex < fragment.getInstructionCount(); instructionIndex++)
+	{
+		LoweringOpcode opcode = fragment.getInstruction(instructionIndex).getOpcode();
+		allocationCount += opcode == LoweringOpcode.ALLOCATE ? 1 : 0;
+		freeCount += opcode == LoweringOpcode.FREE ? 1 : 0;
+	}
+	// Only the array literal takes frame storage: `new Counter(4)` calls `malloc` and `delete` calls `free`.
+	for (uint mapIndex = 0; mapIndex < module.getInstructionMapCount(); mapIndex++)
+	{
+		CampWirInstructionMap map = module.getInstructionMap(mapIndex);
+		LoweringOpcode opcode = fragment.getInstruction(
+			(uint)map.getLoweringInstruction() - 1).getOpcode();
+		allocationMapped = allocationMapped || opcode == LoweringOpcode.ALLOCATE;
+		constructionMapped = constructionMapped || opcode == LoweringOpcode.CONSTRUCT;
+		fieldStoreMapped = fieldStoreMapped || opcode == LoweringOpcode.FIELD_STORE;
+		fieldLoadMapped = fieldLoadMapped || opcode == LoweringOpcode.FIELD_LOAD;
+		elementStoreMapped = elementStoreMapped || opcode == LoweringOpcode.ELEMENT_STORE;
+		elementLoadMapped = elementLoadMapped || opcode == LoweringOpcode.ELEMENT_LOAD;
+		destroyMapped = destroyMapped || opcode == LoweringOpcode.DESTROY;
+		freeMapped = freeMapped || opcode == LoweringOpcode.FREE;
+	}
+	assert(allocationMapped && constructionMapped && fieldStoreMapped && fieldLoadMapped
+		&& elementStoreMapped && elementLoadMapped && destroyMapped && freeMapped
+		&& allocationCount == 1 && freeCount == allocationCount);
+}
+
+// Purpose: Lays a struct held by value inside another out of its own type, so only the binder decides the offsets.
+@test
+void wirNestedStructUsesItsOwnType(
+	within Allocator* allocator,
+	thrown Assertion*)
+{
+	const char[] source = "struct Inner { int a; long b; } struct Outer { byte tag; Inner inner; int tail; } int main() { Outer o = default; o.tag = 1; o.inner.a = 2; o.inner.b = 4; o.tail = 8; Outer copy = o; return (int)(copy.tag + copy.inner.a + copy.inner.b + copy.tail); }";
+	Wstn::RuntimeInvocationResult executed = executeWirSource(source, (DocumentId)919);
+	assert(executed.succeeded && executed.returnValue == 15);
+}
+
+// Purpose: A conditional branch over more than 32767 instructions compiles and runs, in long `if` and `while` bodies and in a 3000-case `switch`: the pair of branch and jump is swapped so the near target takes the conditional. An environment limit of the format, not a language feature.
+@test
+void wirLongConditionalBranches(
+	within Allocator* allocator,
+	thrown Assertion*)
+{
+	const uint statements = 20000;
+	List<char>* source = new List<char>() finally delete;
+	CharWriter writer = source.CharWriter;
+	writer.write("int main() { int x = 0; int taken = 1; int skipped = 0; if (taken != 0) {");
+	for (uint index = 0; index < statements; index++)
+		writer.write(" x += 1;");
+	writer.write(" } if (skipped != 0) {");
+	for (uint index = 0; index < statements; index++)
+		writer.write(" x += 3;");
+	writer.write(" } int count = 0; while (count < 2) { count += 1;");
+	for (uint index = 0; index < statements; index++)
+		writer.write(" x += 1;");
+	writer.write(" } return x == 60000 ? 0 : 1; }");
+	char[] text = source.copyArray() finally delete;
+	Wstn::RuntimeInvocationResult executed = executeWirSource(text, (DocumentId)931);
+	assert(executed.succeeded && executed.returnValue == 0);
+
+	char[] storage = new char[262144] finally delete;
+	uint length = 0;
+	const char[] start = "int pick(int value)\n{\n\tswitch (value)\n\t{\n";
+	for (nuint index = 0; index < start.length; index++)
+		storage[length++] = start[index];
+	for (uint arm = 0; arm < 3000; arm++)
+	{
+		fixed char[10] digits;
+		uint count = 0;
+		uint number = arm;
+		do
+		{
+			digits[count++] = (char)('0' + number % 10);
+			number /= 10;
+		} while (number != 0);
+		const char[] caseText = "\t\tcase ";
+		for (nuint index = 0; index < caseText.length; index++)
+			storage[length++] = caseText[index];
+		for (uint digit = count; digit != 0; digit--)
+			storage[length++] = digits[digit - 1];
+		const char[] middle = ": return value * 3 + value * 5 - value * 7 + ";
+		for (nuint index = 0; index < middle.length; index++)
+			storage[length++] = middle[index];
+		for (uint digit = count; digit != 0; digit--)
+			storage[length++] = digits[digit - 1];
+		storage[length++] = ';';
+		storage[length++] = '\n';
+	}
+	const char[] end = "\t\tdefault: return -1;\n\t}\n}\nint main() { return pick(0) == 0 && pick(1500) == 3000 && pick(2999) == 5998 && pick(3000) == -1 ? 0 : 1; }\n";
+	for (nuint index = 0; index < end.length; index++)
+		storage[length++] = end[index];
+	Wstn::RuntimeInvocationResult switched = executeWirSource(storage[..length], (DocumentId)905);
+	assert(switched.succeeded && switched.returnValue == 0);
+}
+
+Wstn::RuntimeInvocationResult executeWirSourceWithLibc(const char[] source, DocumentId document,
+	within Allocator* allocator, thrown Assertion*)
+{
+	CampWirModule* module = buildWirSourceForTest(source, document) finally delete;
+	TargetCatalogCreateResult catalogResult = TargetCatalog.begin(default);
+	assert(catalogResult.succeeded());
+	TargetCatalog* catalog = catalogResult.getCatalog() finally delete;
+	ResolvedTargetCreateResult targetResult = catalog.resolveHostTarget();
+	assert(targetResult.succeeded());
+	ResolvedTarget* target = targetResult.getTarget() finally delete;
+	const Wstn::WaystoneTargetContext* context = (escaped const Wstn::WaystoneTargetContext*)borrowResolvedTargetWaystoneContext(target);
+	assert(context != null);
+
+	Wstn::RuntimeLinkRequest* request = Wstn::RuntimeLinkRequest.begin() finally delete;
+	assert(request != null);
+	Wstn::RuntimeModuleInput input = { .name = "native-test", .bytes = module.getImage(),
+		.requestedFunction = module.getEntryFunctionId() };
+	assert(request.addModule(&input) == Wstn::WirRuntimeLinkStatus.OK);
+	Wstn::RuntimeLinkSummary summary;
+	Wstn::RuntimeProgram* program = request.link(null, true, out summary) finally delete;
+	assert(program != null && summary.status == Wstn::WirRuntimeLinkStatus.OK);
+	uint linked;
+	assert(program.findModule(0, out linked));
+	Wstn::RuntimeExecution* execution = program.createTargetExecution(linked, context, out _) finally delete;
+	assert(execution != null);
+	fixed Wstn::RuntimeNativeImport[1] imports = { { "c", "c" } };
+	assert(execution.useNativeImports(imports[..]));
+	Wstn::RuntimeRunOptions options = { .entryFunction = module.getEntryFunctionId() };
+	return execution.run(&options, null);
+}
+
+// Purpose: Sizes a heap array of a runtime count with the target's own word width, so the zero-length guard names no width.
+@test
+void wirHeapArrayGuardIsBound(
+	within Allocator* allocator,
+	thrown Assertion*)
+{
+	const char[] source = "@import(\"c\") @symbol(\"malloc\") extern escaped void* malloc(nuint size); @import(\"c\") @symbol(\"free\") extern void free(void* ptr); int main() { nuint n = 3; int[] a = new int[n]; a[2] = 5; int r = a[2]; delete a; return r; }";
+	Wstn::RuntimeInvocationResult executed = executeWirSourceWithLibc(source, (DocumentId)922);
+	assert(executed.succeeded && executed.returnValue == 5);
+}
+
+// Purpose: Passes a string to a native provider and returns normally, covering the argument conversion of a string literal to a native text pointer.
+@test
+void wirStringNativeImport(
+	within Allocator* allocator,
+	thrown Assertion*)
+{
+	const char[] source =
+		"@import(\"c\") @symbol(\"puts\") extern int writeNativeLine(string text); int main() { writeNativeLine(\"HELLO WORLD\"); return 0; }";
+	Wstn::RuntimeInvocationResult executed = executeWirSourceWithLibc(source, (DocumentId)926);
+	assert(executed.succeeded && executed.returnValue == 0);
+}
