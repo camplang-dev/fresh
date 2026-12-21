@@ -12,3 +12,4 @@
 - [x] **cli-05-10-coverageReports** — Coverage runs the project tests and publishes production-code line, function, and branch reports.
 - [x] **cli-05-12-interpreterOutput** — Interpreter callbacks write ordered stderr records. Running from a build file and a saved WIR image preserves the log and exit status. The command enforces the configured log limit.
 - [x] **cli-05-13-failedPublication** — An invalid entry signature preserves an existing output. After a successful build, another compile error preserves both the WIR image and its build record byte for byte, and the previous image still runs.
+- [x] **cli-05-14-processEntries** — `int main` and `void main` run with or without a `string[]` parameter from source, cache, and saved WIR. Argument-aware entries receive the original program path and retain empty arguments. A library without `main` reports a missing entry when asked to run.

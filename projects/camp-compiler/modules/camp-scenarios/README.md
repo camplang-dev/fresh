@@ -31,6 +31,7 @@ lower-case command is an error in the scenario. `CAMPC` passes `--quiet` for bui
 `CAMPC_PROGRESS` checks default progress, masking only valid timestamps and summary durations. `STDLIB DIR` builds the in-tree standard library into `DIR/lib/std/std.wir`, the
 image an installation holds, and points `CAMP_HOME` at it, for the scenarios that run on the real library; every other scenario
 builds with `--nostdlib` or its own fixture library.
+A standalone `""` in a `CAMPC` or `CAMPC_PROGRESS` step passes one empty argument.
 `READ_TEXT` includes a generated text report in the expected transcript.
 `SAME_BYTES` records whether two files have identical contents.
 
