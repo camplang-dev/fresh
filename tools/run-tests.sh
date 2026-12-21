@@ -9,6 +9,7 @@
 #   tools/run-tests.sh module camp-semantics  one module's unit tests
 #   tools/run-tests.sh changed                unit tests of the modules changed since HEAD (never the golden suite)
 #   tools/run-tests.sh shared-consumer        the Camp client of the shared camp-service library, in its own process (Fresh campc)
+#   tools/run-tests.sh c-clients              the C clients of the Camp and Waystone public headers, strict C99
 #   tools/run-tests.sh bootstrap 12-1-26      the bootstrap-first check of a golden (tools/bootstrap-golden.sh)
 #   tools/run-tests.sh gate                   everything this host runs; only when steering asks
 #
@@ -177,6 +178,28 @@ case "$command" in
 			passed_lines+=("shared-consumer: passed")
 		else
 			passed_lines+=("shared-consumer: FAILED"); failed_groups=$((failed_groups + 1)); echo "  full output: $log"
+		fi
+		summary ;;
+	c-clients)
+		# Builds the Camp and Waystone shared libraries with the Fresh compiler, then compiles and runs the maintained C clients of
+		# their public headers with -std=c99 -pedantic-errors -Wall -Wextra -Werror and both headers (test_clients.py). Unix hosts only.
+		case "$(uname -s)" in Darwin|Linux) ;; *) echo "run-tests: c-clients is skipped on $(uname -s)"; exit 0 ;; esac
+		fresh="$repo_root/projects/camp-compiler/bin/campc"
+		[ -x "$fresh" ] || { echo "run-tests: no Fresh compiler at $fresh (run tools/build-debug.sh)" >&2; exit 2; }
+		echo "+ build camp-lib and wstn-lib (shared, RELEASE), then test_clients.py $fresh" | tee -a "$log"
+		clients_ok=1
+		for build in "$modules/camp-lib/camp-lib.campbuild" "projects/wstn-waystone/modules/wstn-lib/wstn-lib.campbuild"; do
+			(cd "$repo_root/$(dirname "$build")" && env -u CAMP_HOME "$fresh" build "$(basename "$build")" --target host --profile RELEASE) >> "$log" 2>&1 || clients_ok=0
+		done
+		if [ "$clients_ok" -eq 1 ]; then
+			camp_dist="$(ls -d "$repo_root"/projects/camp-compiler/bin/lib/*_shared_RELEASE | head -n 1)"
+			waystone_dist="$(ls -d "$repo_root"/projects/wstn-waystone/bin/lib/*_shared_RELEASE | head -n 1)"
+			python3 "$repo_root/$modules/camp-service/tests/shared_consumer/camp_library/test_clients.py" "$fresh" "$camp_dist" "$waystone_dist" >> "$log" 2>&1 || clients_ok=0
+		fi
+		if [ "$clients_ok" -eq 1 ]; then
+			passed_lines+=("c-clients: passed")
+		else
+			passed_lines+=("c-clients: FAILED"); failed_groups=$((failed_groups + 1)); echo "  full output: $log"
 		fi
 		summary ;;
 	bootstrap)
