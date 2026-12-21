@@ -124,8 +124,11 @@ int main(int argc, char **argv)
     CampDebugProgram_destroy(candidate);
     CampProject_destroy(project);
     if (again.status != CampDebugReplacementStatus_NO_CHANGE || again.generation != 2
-        || project_memory.live != 0 || candidate_memory.live != 0)
+        || project_memory.live != 0 || candidate_memory.live != 0) {
+        fprintf(stderr, "repeat replacement: status %d, generation %u, project allocations %u, candidate allocations %u\n",
+            (int)again.status, again.generation, project_memory.live, candidate_memory.live);
         return 12;
+    }
     CampDebugFrame frames[4];
     uint32_t count, total;
     if (CampDebugSession_readFrames(session, stop.identifier, 0, frames, 4, &count, &total, &session_memory.methods)

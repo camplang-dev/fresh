@@ -1,4 +1,4 @@
-"""Check the debugger, native cache, and interpreted projects with built Camp and Waystone artifacts.
+"""Check the Camp and Waystone shared libraries with native C and Camp clients.
 
 Usage: python3 test_clients.py CAMP_EXECUTABLE CAMP_ARTIFACT_DIR WAYSTONE_ARTIFACT_DIR [--stdlib PATH]
 Run after building the Release libraries on a Unix host. By default, use the
@@ -109,6 +109,27 @@ def check_project_run(root, dist, rpath, campc, env):
     print("The manifest-only Camp client passed all interpreted project checks.")
 
 
+def check_native_abi(root, campc, env):
+    delegates = root / "c_abi_delegates"
+    subprocess.run([delegates / "run.sh", campc], cwd=delegates, env=env, check=True)
+    imports = delegates / "import_consumer"
+    subprocess.run([campc, "run", "app.campbuild", "--target", "host"],
+                   cwd=imports, env=env, check=True)
+    layout = root / "aggregate_layout"
+    subprocess.run([layout / "run.sh", campc], cwd=layout, env=env, check=True)
+    print("C99 delegate and aggregate layout, native delegate imports, and the Camp aggregate client passed.")
+
+
+def check_test_suite(root, dist, campc, env):
+    project = root / "test_suite"
+    project_dist = project / "dist"
+    shutil.copytree(dist, project_dist)
+    client = project_dist / "test-suite-client"
+    subprocess.run([campc, "build", "client.campbuild", "--target", "host", "--profile", "RELEASE", "-o", client],
+                   cwd=project, env=env, check=True)
+    subprocess.run([client], cwd=project, env=env, check=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("campc", type=Path)
@@ -131,7 +152,8 @@ def main():
         std.mkdir(parents=True)
         shutil.copy2(stdlib, std / "std.wir")
         env = {**os.environ, "CAMP_HOME": str(root)}
-        for folder in ("debug_test", "debug_expression", "native_cache", "project_run"):
+        for folder in ("debug_test", "debug_expression", "native_cache", "project_run",
+                       "c_abi_delegates", "aggregate_layout", "test_suite"):
             shutil.copytree(fixtures / folder, root / folder)
         for name, path in (("camp", args.camp_artifacts), ("waystone", args.waystone_artifacts)):
             for file in (f"{name}.h", f"{name}.shared.wir", f"{name}.shared.manifest", f"lib{name}{suffix}"):
@@ -140,6 +162,8 @@ def main():
         check_project_run(root, dist, rpath_flag, campc, env)
         check_debugger(root, dist, rpath_flag, env)
         check_native_cache(root, dist, rpath_flag, campc, env)
+        check_native_abi(root, campc, env)
+        check_test_suite(root, dist, campc, env)
 
 
 if __name__ == "__main__":

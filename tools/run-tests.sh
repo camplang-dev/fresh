@@ -197,7 +197,7 @@ case "$command" in
 		if [ "$clients_ok" -eq 1 ]; then
 			camp_dist="$(ls -d "$repo_root"/projects/camp-compiler/bin/lib/*_shared_RELEASE | head -n 1)"
 			waystone_dist="$(ls -d "$repo_root"/projects/wstn-waystone/bin/lib/*_shared_RELEASE | head -n 1)"
-			python3 "$repo_root/$modules/camp-service/tests/shared_consumer/camp_library/test_clients.py" \
+			python3 "$repo_root/$modules/camp-lib/clients/test_clients.py" \
 				"$fresh" "$camp_dist" "$waystone_dist" --stdlib "$std_image" >> "$log" 2>&1 || clients_ok=0
 		fi
 		if [ "$clients_ok" -eq 1 ]; then
