@@ -65,7 +65,7 @@ static int check_source(char *source, const char *path, long expected, int inval
     CampBuildResult *result = CampProject_build(project, build, &status, &result_memory.methods);
     CampBuildOptions_destroy(build);
     CampProject_destroy(project);
-    if (service_memory.live != 0 || result == NULL)
+    if (result == NULL)
         return 4;
     if (invalid)
     {
@@ -98,6 +98,9 @@ static int check_source(char *source, const char *path, long expected, int inval
             return 7;
     }
     CampBuildResult_destroy(result);
+    /* The build result retains the service core until the result is destroyed. */
+    if (service_memory.live != 0)
+        return 4;
     return result_memory.live == 0 ? 0 : 8;
 }
 
