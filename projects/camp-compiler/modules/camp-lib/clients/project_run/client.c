@@ -352,6 +352,23 @@ static int check_allocation_failures(struct Tracker *tracker)
     return 0;
 }
 
+static int check_request_cancellation(struct Tracker *tracker)
+{
+    unsigned initial = tracker->live;
+    CampRequestCancellation *request = CampRequestCancellation_begin(&tracker->methods);
+    if (request == NULL)
+        return 19;
+    if (CampRequestCancellation_getCancelled(request)) {
+        CampRequestCancellation_destroy(request);
+        return 19;
+    }
+    CampRequestCancellation_requestCancellation(request);
+    CampRequestCancellation_requestCancellation(request);
+    int cancelled = CampRequestCancellation_getCancelled(request);
+    CampRequestCancellation_destroy(request);
+    return cancelled && tracker->live == initial ? 0 : 19;
+}
+
 int main(void)
 {
     CampAllocator methods = {tracked_alloc, tracked_realloc, tracked_free};
@@ -374,6 +391,8 @@ int main(void)
         result = check_release_orders(&tracker);
     if (result == 0)
         result = check_allocation_failures(&tracker);
+    if (result == 0)
+        result = check_request_cancellation(&tracker);
     CampCompilerService_destroy(service);
     if (result == 0 && tracker.live != 0)
         return 5;
