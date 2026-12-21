@@ -89,6 +89,8 @@ def check_project_run(root, dist, rpath, campc, env):
     shutil.copytree(dist, project_dist)
     client = project_dist / "project-run-c99"
     compile_client(project / "client.c", client, project_dist, rpath)
+    subprocess.run([campc, "metadata", "emit", "--output", "metadata-cli.wir", "metadata.camp"],
+                   cwd=project, env=env, check=True)
     subprocess.run([client], cwd=project, env=env, check=True)
 
     client = project_dist / "project-run"

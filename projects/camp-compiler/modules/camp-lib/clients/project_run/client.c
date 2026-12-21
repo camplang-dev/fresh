@@ -194,6 +194,52 @@ static int check_transient_requests(CampCompilerService *service, struct Tracker
     return valid ? 0 : 12;
 }
 
+static int check_metadata_parity(CampCompilerService *service, struct Tracker *tracker)
+{
+    const char source_path[] = "metadata.camp";
+    const char artifact_path[] = "metadata-cli.wir";
+    FILE *file = fopen(source_path, "rb");
+    if (file == NULL)
+        return 13;
+    uint8_t source[128];
+    size_t source_length = fread(source, 1, sizeof source, file);
+    int complete = feof(file) && !ferror(file) && source_length != 0;
+    if (fclose(file) != 0 || !complete)
+        return 13;
+
+    CampOperationStatus status;
+    CampCompilerDiagnosticSet *diagnostics = NULL;
+    CampSourceAnalysis *analysis = CampCompilerService_analyzeSourceSnapshot(service, source_path,
+        sizeof source_path - 1, source, source_length, &status, &diagnostics, &tracker->methods);
+    int analyzed = analysis != NULL && status == CampOperationStatus_OK && diagnostics == NULL;
+    if (diagnostics != NULL)
+        CampCompilerDiagnosticSet_destroy(diagnostics);
+    CampMetadataArtifact *direct = analyzed ? CampSourceAnalysis_metadata(analysis, source_path,
+        sizeof source_path - 1, &status, &tracker->methods) : NULL;
+    if (analysis != NULL)
+        CampSourceAnalysis_destroy(analysis);
+    if (direct == NULL || status != CampOperationStatus_OK) {
+        if (direct != NULL)
+            CampMetadataArtifact_destroy(direct);
+        return 14;
+    }
+
+    uintptr_t direct_length;
+    const uint8_t *direct_bytes = WstnWirModuleImage_getBytes(CampMetadataArtifact_getImage(direct), &direct_length);
+    uint8_t *emitted_bytes = malloc(direct_length);
+    file = fopen(artifact_path, "rb");
+    int same = file != NULL && direct_bytes != NULL && emitted_bytes != NULL && direct_length != 0
+        && fread(emitted_bytes, 1, direct_length, file) == direct_length && fgetc(file) == EOF && !ferror(file)
+        && memcmp(direct_bytes, emitted_bytes, direct_length) == 0;
+    if (file != NULL && fclose(file) != 0)
+        same = 0;
+    free(emitted_bytes);
+    if (!same)
+        fprintf(stderr, "CLI metadata does not match the %" PRIuPTR " bytes emitted by the shared library\n", direct_length);
+    CampMetadataArtifact_destroy(direct);
+    return same ? 0 : 15;
+}
+
 int main(void)
 {
     CampAllocator methods = {tracked_alloc, tracked_realloc, tracked_free};
@@ -202,7 +248,10 @@ int main(void)
     CampCompilerService *service = CampCompilerService_begin((CampServiceOptions){0}, &status, &tracker.methods);
     if (service == NULL || status != CampOperationStatus_OK)
         return 1;
-    int result = run_case(service, "arguments.campbuild", 2, "2", &tracker);
+    /* The CLI emits metadata as the first request on a newly opened service. */
+    int result = check_metadata_parity(service, &tracker);
+    if (result == 0)
+        result = run_case(service, "arguments.campbuild", 2, "2", &tracker);
     if (result == 0)
         result = run_case(service, "void-main.campbuild", 0, "17", &tracker);
     if (result == 0)
@@ -213,6 +262,6 @@ int main(void)
     if (result == 0 && tracker.live != 0)
         return 5;
     if (result == 0)
-        puts("shared Camp: arguments, void main, transient inputs, callback output and retained diagnostics passed");
+        puts("shared Camp: arguments, void main, transient inputs, callback output, retained diagnostics and metadata parity passed");
     return result;
 }
