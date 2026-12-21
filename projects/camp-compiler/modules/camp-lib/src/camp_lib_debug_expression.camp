@@ -34,6 +34,7 @@ internal struct ProjectDebugOperandPart
 {
 	TextSpan name;
 	SyntaxNodeDescriptor index;
+	bool dereference;
 }
 
 internal bool readProjectDebugOperand(void* pointer, SyntaxNodeDescriptor expression, uint depth, out DebugScalar result)
@@ -79,6 +80,13 @@ internal bool readProjectDebugOperand(void* pointer, SyntaxNodeDescriptor expres
 		return evaluator.fail(DebugEvaluationStatus.NOT_IN_SCOPE, expression.span);
 	if (value.availability != Wstn::WirRuntimeInspectionAvailability.AVAILABLE)
 		return evaluator.fail(DebugEvaluationStatus.UNREADABLE, expression.span);
+	const ProjectDebugType* capturedType = context.metadata == null ? null : context.metadata.findType(selected.row.type);
+	if (capturedType != null && isProjectDebugAddressType(context.metadata, capturedType)
+		&& (value.hasScalar || value.hasBytes))
+	{
+		result = { DebugScalarKind.POINTER, (long)value.bits, 0 };
+		return true;
+	}
 	const char[] type = selected.type;
 	if (value.hasScalar && (type.compareTo("float") == 0 || type.compareTo("double") == 0))
 	{
@@ -105,6 +113,18 @@ bool collectProjectDebugOperand(DebugScalarEvaluator* evaluator, SyntaxNodeDescr
 		return evaluator.fail(DebugEvaluationStatus.LIMIT, expression.span);
 	if (expression.kind == SyntaxNodeKind.PARENTHESIZED_EXPRESSION)
 		return collectProjectDebugOperand(evaluator, evaluator.firstExpression(expression), destination, count, depth + 1);
+	if (expression.kind == SyntaxNodeKind.UNARY_EXPRESSION)
+	{
+		SyntaxNodeDescriptor prefix = evaluator.childNode(expression, 0);
+		if (evaluator.childToken(prefix, 0).compareTo("*") != 0)
+			return evaluator.fail(DebugEvaluationStatus.UNSUPPORTED, expression.span);
+		if (!collectProjectDebugOperand(evaluator, evaluator.childNode(expression, 1), destination, count, depth + 1))
+			return false;
+		if (*count == destination.length)
+			return evaluator.fail(DebugEvaluationStatus.LIMIT, expression.span);
+		destination[(*count)++] = { .name = expression.span, .dereference = true };
+		return true;
+	}
 	if (expression.kind == SyntaxNodeKind.QUALIFIED_NAME_EXPRESSION)
 	{
 		for (uint ordinal = 0; ordinal < expression.childCount; ordinal++)
@@ -154,20 +174,32 @@ bool readProjectDebugMember(ProjectDebugEvaluationContext* context, const Projec
 {
 	result = default;
 	DebugScalarEvaluator* evaluator = context.evaluator;
-	if (context.metadata == null || variable.row.storage != CampWirVariableStorage.LOCAL_OBJECT)
+	if (context.metadata == null || variable.row.storage == CampWirVariableStorage.FRAME_FIELD)
 		return evaluator.fail(DebugEvaluationStatus.UNSUPPORTED, expression);
 	fixed byte[PROJECT_DEBUG_VALUE_BYTES] bytes;
 	nuint written;
 	nuint size;
-	Wstn::WirRuntimeInspectionStatus status = within (context.allocator) context.execution.copyFrameObjectBytes(
-		context.stop, context.frame, variable.row.index, bytes[..], out written, out size);
-	if (status != Wstn::WirRuntimeInspectionStatus.OK && status != Wstn::WirRuntimeInspectionStatus.INCOMPLETE)
+	if (!readProjectDebugOperandBytes(context, variable, bytes[..], out written, out size))
 		return evaluator.fail(DebugEvaluationStatus.UNREADABLE, expression);
 	ProjectDebugValueReader reader = { context.execution, context.metadata, context.stop, context.module,
 		context.frame, bytes[..written] };
 	ProjectDebugValueNode node = { variable.row.type, 0, size };
 	foreach (ProjectDebugOperandPart member in members)
 	{
+		const ProjectDebugType* type = context.metadata.findType(node.type);
+		bool address = type != null && (type.kind == SemanticTypeKind.POINTER || type.kind == SemanticTypeKind.CLASS
+			|| (type.kind == SemanticTypeKind.GENERIC_INSTANCE && isProjectDebugAddressType(context.metadata, type)));
+		if (member.dereference || (member.index.id == (SyntaxId)0 && address))
+		{
+			if (!address)
+				return evaluator.fail(DebugEvaluationStatus.TYPE_ERROR, member.name);
+			if (!within (context.allocator) readProjectDebugPointee(&reader, &node, type, 0, bytes[..]))
+				return evaluator.fail(DebugEvaluationStatus.UNREADABLE, member.name);
+			reader.bytes = bytes[..(nuint)node.size];
+			if (member.dereference)
+				continue;
+		}
+
 		uint index;
 		TextSpan location = member.name;
 		if (member.index.id == (SyntaxId)0)
@@ -185,7 +217,15 @@ bool readProjectDebugMember(ProjectDebugEvaluationContext* context, const Projec
 			if (number.kind != DebugScalarKind.INT && number.kind != DebugScalarKind.UINT
 				&& number.kind != DebugScalarKind.LONG && number.kind != DebugScalarKind.ULONG)
 				return evaluator.fail(DebugEvaluationStatus.TYPE_ERROR, location);
-			const ProjectDebugType* type = context.metadata.findType(node.type);
+			if (number.kind == DebugScalarKind.ULONG && number.bits < 0)
+				return evaluator.fail(DebugEvaluationStatus.OUT_OF_RANGE, location);
+			if (type != null && type.kind == SemanticTypeKind.POINTER)
+			{
+				if (!within (context.allocator) readProjectDebugPointee(&reader, &node, type, number.bits, bytes[..]))
+					return evaluator.fail(DebugEvaluationStatus.UNREADABLE, location);
+				reader.bytes = bytes[..(nuint)node.size];
+				continue;
+			}
 			if (type == null || type.kind != SemanticTypeKind.FIXED_ARRAY)
 				return evaluator.fail(DebugEvaluationStatus.TYPE_ERROR, location);
 			if (number.bits < 0 || (ulong)number.bits >= type.elementCount)
@@ -201,4 +241,106 @@ bool readProjectDebugMember(ProjectDebugEvaluationContext* context, const Projec
 	if (reader.scalar(node, out result))
 		return true;
 	return evaluator.fail(DebugEvaluationStatus.TYPE_ERROR, expression);
+}
+
+bool readProjectDebugOperandBytes(ProjectDebugEvaluationContext* context, const ProjectDebugVariable* variable,
+	byte[] destination, out nuint written, out nuint size)
+{
+	if (variable.row.storage == CampWirVariableStorage.LOCAL_OBJECT)
+	{
+		Wstn::WirRuntimeInspectionStatus status = within (context.allocator) context.execution.copyFrameObjectBytes(
+			context.stop, context.frame, variable.row.index, destination, out written, out size);
+		return status == Wstn::WirRuntimeInspectionStatus.OK || status == Wstn::WirRuntimeInspectionStatus.INCOMPLETE;
+	}
+	written = 0;
+	size = 0;
+	Wstn::RuntimeFrameValue value;
+	Wstn::WirRuntimeInspectionStatus status = within (context.allocator) context.execution.readFrameValue(
+		context.stop, context.frame, Wstn::RuntimeFrameValueSource.ARGUMENT, variable.row.index, out value);
+	if (status != Wstn::WirRuntimeInspectionStatus.OK || !value.hasScalar
+		|| value.availability != Wstn::WirRuntimeInspectionAvailability.AVAILABLE
+		|| value.byteSize == 0 || value.byteSize > 8 || value.byteSize > destination.length)
+		return false;
+	for (uint index = 0; index < value.byteSize; index++)
+		destination[index] = (byte)(value.bits >> (index * 8));
+	written = value.byteSize;
+	size = written;
+	return true;
+}
+
+bool readProjectDebugPointee(ProjectDebugValueReader* reader, ProjectDebugValueNode* node,
+	const ProjectDebugType* pointerType, long index, byte[] destination, within Allocator* allocator)
+{
+	DebugScalar pointer;
+	if (!reader.scalar(*node, out pointer) || pointer.kind != DebugScalarKind.POINTER || pointer.bits == 0)
+		return false;
+	SemanticTypeId pointee = pointerType.kind == SemanticTypeKind.POINTER ? pointerType.element : node.type;
+	ulong size = projectDebugPointeeSize(reader, pointee, 0);
+	if (size == 0 || size > destination.length)
+		return false;
+	ulong address = (ulong)pointer.bits;
+	ulong magnitude = index < 0 ? (ulong)(-(index + 1)) + 1 : (ulong)index;
+	if (magnitude > ulong.MAX / size)
+		return false;
+	ulong displacement = magnitude * size;
+	if (index < 0)
+	{
+		if (displacement >= address)
+			return false;
+		address -= displacement;
+	}
+	else
+	{
+		if (displacement > ulong.MAX - address)
+			return false;
+		address += displacement;
+	}
+	if (reader.execution.copyPointeeBytes(reader.stop, address, destination[..(nuint)size])
+		!= Wstn::WirRuntimeInspectionStatus.OK)
+		return false;
+	*node = { pointee, 0, size };
+	return true;
+}
+
+ulong projectDebugPointeeSize(ProjectDebugValueReader* reader, SemanticTypeId id, uint depth, within Allocator* allocator)
+{
+	const ProjectDebugType* type = reader.metadata.findType(id);
+	if (type == null || depth == PROJECT_DEBUG_VALUE_DEPTH)
+		return 0;
+	if (type.kind == SemanticTypeKind.FIXED_ARRAY)
+	{
+		ulong extent = projectDebugPointeeSize(reader, type.element, depth + 1);
+		return extent != 0 && type.elementCount <= ulong.MAX / extent ? extent * type.elementCount : 0;
+	}
+	if (type.kind == SemanticTypeKind.POINTER || type.kind == SemanticTypeKind.RAW_FUNCTION_POINTER)
+		return sizeof(nuint);
+	const ProjectDebugType* canonical = reader.metadata.findType(type.canonical);
+	if (canonical == null)
+		return 0;
+	if (canonical.fieldCount != 0)
+	{
+		for (uint ordinal = 0; ordinal < canonical.fieldCount; ordinal++)
+		{
+			const ProjectDebugField* field = reader.metadata.findField(type.canonical, ordinal);
+			ulong extent;
+			if (field != null && reader.execution.readFieldOwnerSize(reader.stop, reader.module, field.row.wirField,
+				out extent) == Wstn::WirRuntimeInspectionStatus.OK)
+				return extent;
+		}
+		return 0;
+	}
+	const char[] name = canonical.spelling;
+	if (name.compareTo("bool") == 0 || name.compareTo("byte") == 0 || name.compareTo("sbyte") == 0
+		|| name.compareTo("char") == 0 || name.compareTo("achar") == 0)
+		return 1;
+	if (name.compareTo("short") == 0 || name.compareTo("ushort") == 0 || name.compareTo("wchar") == 0)
+		return 2;
+	if (name.compareTo("int") == 0 || name.compareTo("uint") == 0 || name.compareTo("float") == 0
+		|| name.compareTo("uchar") == 0)
+		return 4;
+	if (name.compareTo("long") == 0 || name.compareTo("ulong") == 0 || name.compareTo("double") == 0)
+		return 8;
+	if (name.compareTo("nint") == 0 || name.compareTo("nuint") == 0)
+		return sizeof(nuint);
+	return 0;
 }
