@@ -3,13 +3,13 @@ namespace Camp;
 internal ProjectProviderSet* loadPortableProjectProviders(const Project* project, const BuildOptions* options,
 	bool verify, ProjectBuildObserver observer, CompilerDiagnosticSet** diagnostics, out OperationStatus status,
 	bool isolatedSharedReferences = false, const ProjectHostModulePlan* moduleTargets = null,
-	uint providerDepth = 0, PortableBuildMemo* memo = null, within allocator)
+	uint providerDepth = 0, PortableBuildMemo* memo = null, BuildGraph* debugDocuments = null, within allocator)
 {
 	const char[] name = project.moduleName();
 	// One top-level build builds each static reference once, however many modules reach it.
 	PortableBuildMemo* ownedMemo = null;
 	finally delete ownedMemo;
-	if (memo == null)
+	if (memo == null && debugDocuments == null)
 	{
 		ownedMemo = new PortableBuildMemo();
 		memo = ownedMemo;
@@ -21,7 +21,7 @@ internal ProjectProviderSet* loadPortableProjectProviders(const Project* project
 	{
 		CompilerDiagnosticSet* referenceDiagnostics;
 		status = buildPortableProjectReferences(project, options, observer, &providers, out referenceDiagnostics,
-			isolatedSharedReferences, moduleTargets, providerDepth, memo);
+			isolatedSharedReferences, moduleTargets, providerDepth, memo, debugDocuments);
 		if (status != OK && referenceDiagnostics != null)
 		{
 			delete initialDiagnostics;
@@ -45,8 +45,8 @@ internal ProjectProviderSet* loadPortableProjectProviders(const Project* project
 
 internal OperationStatus buildPortableProjectReferences(const Project* project, const BuildOptions* options,
 	ProjectBuildObserver observer, ProjectProviderSet** providers, out escaped CompilerDiagnosticSet* diagnostics,
-	bool isolatedSharedReferences, const ProjectHostModulePlan* moduleTargets, uint providerDepth, PortableBuildMemo* memo,
-	within allocator)
+	bool isolatedSharedReferences, const ProjectHostModulePlan* moduleTargets, uint providerDepth,
+	PortableBuildMemo* memo, BuildGraph* debugDocuments, within allocator)
 {
 	diagnostics = null;
 	BuildGraph* graph = project.graph;
@@ -85,7 +85,7 @@ internal OperationStatus buildPortableProjectReferences(const Project* project, 
 					continue;
 				const char[] label = Path.fileNameSpan(Path.directoryNameSpan(path));
 				OperationStatus status = buildPortableProjectReference(project, path, label, true, referenceOptions, observer,
-					*providers, out diagnostics, moduleTargets, providerDepth, memo);
+					*providers, out diagnostics, moduleTargets, providerDepth, memo, debugDocuments);
 				if (status != OK)
 					return status;
 			}
@@ -121,7 +121,7 @@ internal OperationStatus buildPortableProjectReferences(const Project* project, 
 				return status;
 		}
 		OperationStatus status = buildPortableProjectReference(project, path, module.name, false, referenceOptions, observer,
-			*providers, out diagnostics, moduleTargets, providerDepth, memo);
+			*providers, out diagnostics, moduleTargets, providerDepth, memo, debugDocuments);
 		if (status != OK)
 			return status;
 	}
@@ -131,7 +131,7 @@ internal OperationStatus buildPortableProjectReferences(const Project* project, 
 OperationStatus buildPortableProjectReference(const Project* project, const char[] reference, const char[] label, bool exported,
 	BuildOptions* options, ProjectBuildObserver observer, ProjectProviderSet* providers,
 	out escaped CompilerDiagnosticSet* diagnostics, const ProjectHostModulePlan* moduleTargets, uint providerDepth,
-	PortableBuildMemo* memo, within allocator)
+	PortableBuildMemo* memo, BuildGraph* debugDocuments, within allocator)
 {
 	diagnostics = null;
 	string path = project.physicalPath(reference) finally delete;
@@ -157,13 +157,21 @@ OperationStatus buildPortableProjectReference(const Project* project, const char
 	}
 	OperationStatus status;
 	options.portableExportedView = exported;
-	string key = !exported && memo != null ? portableBuildKey(path, exported, options) : null;
+	// Debug references retain in-memory images and locals, so a saved product cannot replace them.
+	ProjectProvider provider = default;
+	bool kept = false;
+	finally if (!kept) provider.release();
+	string key = !exported && memo != null && debugDocuments == null ? portableBuildKey(path, exported, options) : null;
 	finally delete key;
 	if (key != null)
 	{
 		const char[] known = memo.find(key);
 		if (known.length != 0)
-			return keepPortableReference(known, reference, options.verify, exported, null, providers);
+			{
+			status = keepPortableReference(&provider, known, reference, options.verify, exported, null, false, providers);
+			kept = status == OK;
+			return status;
+		}
 	}
 	observeProjectBuild(observer, label, ProjectBuildPhase.LOAD, true);
 	Project* child = openPhysicalProject(project.core, path, default, options, out status, out diagnostics) finally delete;
@@ -171,7 +179,9 @@ OperationStatus buildPortableProjectReference(const Project* project, const char
 	if (child == null)
 		return status;
 	BuildResult* built = buildCapturedProject(child, options, observer, out status,
-		providerDepth + 1, inheritedModuleTargets: moduleTargets, inheritedMemo: memo) finally delete;
+		providerDepth + 1, inheritedModuleTargets: moduleTargets, inheritedMemo: memo,
+		debugLocals: debugDocuments == null ? null : &provider.debugLocals,
+		debugDocuments: debugDocuments) finally delete;
 	if (status != OK || built == null)
 	{
 		if (built != null)
@@ -183,19 +193,32 @@ OperationStatus buildPortableProjectReference(const Project* project, const char
 	}
 	if (key != null)
 		memo.keep(key, built.product);
-	return keepPortableReference(built.product, reference, options.verify, exported, built, providers);
+	status = keepPortableReference(&provider, built.product, reference, options.verify, exported, built,
+		debugDocuments != null, providers);
+	kept = status == OK;
+	return status;
 }
 
-OperationStatus keepPortableReference(const char[] product, const char[] reference, bool verify, bool exported,
-	BuildResult* built, ProjectProviderSet* providers, within allocator)
+OperationStatus keepPortableReference(ProjectProvider* provider, const char[] product, const char[] reference,
+	bool verify, bool exported, BuildResult* built, bool captureDebug, ProjectProviderSet* providers, within allocator)
 {
-	ProjectProvider provider = { .path = new $"{product}", .buildPath = new $"{reference}" };
-	bool kept = false;
-	finally if (!kept) provider.release();
+	provider.path = new $"{product}";
+	provider.buildPath = new $"{reference}";
 	if (provider.path == null || provider.buildPath == null)
 		return RESOURCE_LIMIT;
 	// The project graph already includes the flags from a source-built static reference.
-	OperationStatus status = openProjectProvider(&provider, verify, importFlags: false, exportedView: exported);
+	OperationStatus status;
+	if (!captureDebug)
+		status = openProjectProvider(provider, verify, importFlags: false, exportedView: exported);
+	else
+	{
+		const CampMetadataArtifact* metadata = built.compilation.metadata;
+		nuint length;
+		const byte* bytes = metadata.getImage().getBytes(out length);
+		provider.image = Wstn::openWirImage(bytes, length);
+		status = provider.image == null ? RESOURCE_LIMIT
+			: describeProjectProvider(provider, metadata.metadataReader(), exportedView: exported, importFlags: false);
+	}
 	if (status != OK)
 		return status;
 	if (exported && built != null)
@@ -211,9 +234,7 @@ OperationStatus keepPortableReference(const char[] product, const char[] referen
 			built.cachedProviders = null;
 		}
 	}
-	status = providers.keep((escaped)provider);
-	kept = status == OK;
-	return status;
+	return providers.keep((escaped)*provider);
 }
 
 OperationStatus configurePortableStaticReference(const Project* project, uint child, BuildOptions* options, within allocator)
