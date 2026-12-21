@@ -14,6 +14,8 @@ import subprocess
 import sys
 import tempfile
 
+from check_waystone_exports import check_exports
+
 
 def compile_client(source, executable, dist, rpath):
     subprocess.run(
@@ -175,6 +177,7 @@ def main():
         for name, path in (("camp", args.camp_artifacts), ("waystone", args.waystone_artifacts)):
             for file in (f"{name}.h", f"{name}.shared.wir", f"{name}.shared.manifest", f"lib{name}{suffix}"):
                 shutil.copy2(path / file, dist)
+        check_exports(dist / f"libwaystone{suffix}")
         rpath_flag = f"-Wl,-rpath,{rpath}"
         check_project_run(root, dist, rpath_flag, campc, env)
         check_debugger(root, dist, rpath_flag, env)
