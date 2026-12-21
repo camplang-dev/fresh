@@ -26,12 +26,13 @@ Language-server transcripts live in the [camp-lsp test suite](../camp-lsp/README
 
 ## Steps
 
-`CAMPC ARGS`, `CAMPC_PROGRESS ARGS`, `COPY A B`, `REMOVE P`, `ENV NAME=VALUE`, `FILES GLOB`, `READ_TEXT FILE`, `STDLIB DIR` and `WIR_DEBUG_LINES FILE`, in capitals; an unknown or
+`CAMPC ARGS`, `CAMPC_PROGRESS ARGS`, `COPY A B`, `REMOVE P`, `ENV NAME=VALUE`, `FILES GLOB`, `READ_TEXT FILE`, `SAME_BYTES A B`, `STDLIB DIR` and `WIR_DEBUG_LINES FILE`, in capitals; an unknown or
 lower-case command is an error in the scenario. `CAMPC` passes `--quiet` for build/run/test/cover;
 `CAMPC_PROGRESS` checks default progress, masking only valid timestamps and summary durations. `STDLIB DIR` builds the in-tree standard library into `DIR/lib/std/std.wir`, the
 image an installation holds, and points `CAMP_HOME` at it, for the scenarios that run on the real library; every other scenario
 builds with `--nostdlib` or its own fixture library.
 `READ_TEXT` includes a generated text report in the expected transcript.
+`SAME_BYTES` records whether two files have identical contents.
 
 The scenario folder is copied to `tmp/scenarios/camp-scenarios/KIND/NAME` at the checkout root and becomes the current directory. The
 transcript holds each step, the exit code and the output, with paths relative to that folder; hashes of twelve or more

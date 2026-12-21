@@ -11,3 +11,4 @@
 - [x] **cli-05-09-testCommand** — Test discovery, reports, filters, allocator checking, and factory children have distinct command-line outcomes.
 - [x] **cli-05-10-coverageReports** — Coverage runs the project tests and publishes production-code line, function, and branch reports.
 - [x] **cli-05-12-interpreterOutput** — Interpreter callbacks write ordered stderr records. Running from a build file and a saved WIR image preserves the log and exit status. The command enforces the configured log limit.
+- [x] **cli-05-13-failedPublication** — An invalid entry signature preserves an existing output. After a successful build, another compile error preserves both the WIR image and its build record byte for byte, and the previous image still runs.
