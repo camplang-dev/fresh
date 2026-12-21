@@ -1,0 +1,138 @@
+namespace Camp;
+
+internal escaped string projectTestOutputRoot(const Project* project, const char[] root, bool coverage, within allocator)
+{
+	fixed char[1024] folder = { 'w', 'i', 'r' };
+	uint length = 3;
+	if (!appendBuildArtifactFlags(folder[..], &length, project.configuration))
+		return null;
+	const char[] mode = coverage ? "_COVER" : "_TEST";
+	return new $"{root}/{folder[..length]}{mode}";
+}
+
+escaped string projectTestImagePath(const Project* project, const char[] root, within allocator)
+{
+	BuildModuleDescriptor module = project.graph.getModule(project.rootModule);
+	const char[] file = buildFileName(module.buildPath);
+	const char[] suffix = ".campbuild";
+	if (root.length == 0 || file.length <= suffix.length || file[file.length - suffix.length..].compareTo(suffix) != 0)
+		return null;
+	return new $"{root}/{file[..file.length - suffix.length]}.wir";
+}
+
+const char[] testHarnessRecordPrefix(bool coverage) => coverage ? "camp-cover-harness 1\n" : "camp-test-harness 1\n";
+
+bool testHarnessRecordMatches(const byte[] record, const ProjectTestPreparation* catalog, bool publishedForCoverage)
+{
+	const char[] prefix = testHarnessRecordPrefix(publishedForCoverage);
+	nuint keyEnd = prefix.length + catalog.cacheKey.length;
+	if (record.length <= keyEnd || record[keyEnd] != '\n')
+		return false;
+	const char[] text = { .elements = (const char*)record.elements, .length = record.length };
+	return text[..prefix.length].compareTo(prefix) == 0
+		&& text[prefix.length..keyEnd].compareTo(catalog.cacheKey[..]) == 0;
+}
+
+internal bool reuseProjectTestHarness(const Project* project, ProjectTestPreparation* catalog,
+	out ProjectEntryPoint entry, within allocator)
+{
+	entry = default;
+	string output = projectBuildOutputRoot(project) finally delete;
+	if (output == null)
+		return false;
+	if (reuseProjectTestHarnessMode(project, output, catalog, catalog.includeCoverage, out entry))
+		return true;
+	// A test image has the coverage plan for a later cover run.
+	return catalog.includeCoverage && reuseProjectTestHarnessMode(project, output, catalog, false, out entry);
+}
+
+bool reuseProjectTestHarnessMode(const Project* project, const char[] output, ProjectTestPreparation* catalog,
+	bool publishedForCoverage, out ProjectEntryPoint entry, within allocator)
+{
+	entry = default;
+	string root = projectTestOutputRoot(project, output, publishedForCoverage) finally delete;
+	string path = projectTestImagePath(project, root) finally delete;
+	if (path == null)
+		return false;
+	BuildBinaryReadResult input = readBuildBinaryFile(path);
+	finally delete input.bytes;
+	if (input.status != OK || input.bytes.length == 0)
+		return false;
+	Wstn::WirModuleImage* image = Wstn::openWirImage(input.bytes.elements, input.bytes.length);
+	bool kept = false;
+	finally if (!kept) delete image;
+	if (image == null)
+		return false;
+	Wstn::TestHarnessImageSections sections = Wstn::readTestHarnessImage(image, 0);
+	if (!testHarnessRecordMatches(sections.buildRecord, catalog, publishedForCoverage)
+		|| Wstn::verifyPublishedWir(input.bytes.elements, input.bytes.length) != Wstn::WirDiagnosticCode.OK)
+		return false;
+	CompilationTestDataReader admission = { .bytes = sections.admission, .valid = true };
+	if (admission.word() != 2)
+		return false;
+	uint function = admission.word();
+	uint mode = admission.word();
+	const byte[] key = admission.raw((uint)catalog.cacheKey.length);
+	const char[] fingerprint = { .elements = (const char*)key.elements, .length = key.length };
+	if (function == 0 || mode != (publishedForCoverage ? 2 : 1) || !admission.valid
+		|| admission.cursor != sections.admission.length || fingerprint.compareTo(catalog.cacheKey[..]) != 0
+		|| Wstn::readTestHarnessImage(image, function).admission.length == 0)
+		return false;
+	CompilationTestCatalog* discoveries = compilationReadTestCatalog(sections.catalog) finally delete;
+	if (discoveries == null)
+		return false;
+	CompilationCoveragePlan* coverage = compilationReadCoveragePlan(sections.coverage);
+	if (coverage == null)
+		return false;
+	if (catalog.includeCoverage)
+		catalog.coveragePlan = (escaped CompilationCoveragePlan*)coverage;
+	else
+		delete coverage;
+	catalog.tests = discoveries.tests;
+	discoveries.tests = default;
+	catalog.factories = discoveries.factories;
+	discoveries.factories = default;
+	catalog.cachedImage = (escaped Wstn::WirModuleImage*)image;
+	catalog.publishCachedImage = catalog.includeCoverage != publishedForCoverage;
+	entry = { function, 3 };
+	kept = true;
+	return true;
+}
+
+internal void saveProjectTestHarness(const Project* project, const ProjectTestSuite* suite,
+	const Wstn::WirModuleImage* image, CancellationToken* cancellation, within allocator)
+{
+	if (projectRequestCancelled(cancellation))
+		return;
+	const ProjectTestPreparation* catalog = &suite.catalog;
+	string path = projectTestImagePath(project, suite.reportRoot) finally delete;
+	if (path == null)
+		return;
+	byte[] discoveries = compilationWriteTestCatalog(catalog.tests, catalog.factories) finally delete;
+	if (discoveries.elements == null || catalog.coveragePlan == null)
+		return;
+	byte[] coverage = compilationWriteCoveragePlan(catalog.coveragePlan) finally delete;
+	fixed byte[76] admission = default;
+	CompilationTestDataWriter writer = { .bytes = admission[..], .valid = true };
+	writer.word(2);
+	writer.word(suite.compilation.entryFunction());
+	writer.word(catalog.includeCoverage ? 2 : 1);
+	const char[] prefix = testHarnessRecordPrefix(catalog.includeCoverage);
+	const char[] key = catalog.cacheKey[..];
+	writer.raw({ .elements = (const byte*)key.elements, .length = key.length });
+	string record = new $"{prefix}{key}\n" finally delete;
+	if (record == null || coverage.elements == null || !writer.valid)
+		return;
+	Wstn::TestHarnessImageSections sections = {
+		discoveries, coverage, admission[..], { .elements = (const byte*)record, .length = record.length },
+	};
+	Wstn::WirModuleImage* published = Wstn::composeTestHarnessImage(image, &sections) finally delete;
+	if (published == null)
+		return;
+	nuint length;
+	const byte* bytes = published.getBytes(out length);
+	IoError error = default;
+	FileSystem.createDirectory(suite.reportRoot, true, catch error);
+	if (error == default)
+		writeBuildOutput(path, { .elements = bytes, .length = length }, out error, cancellation);
+}

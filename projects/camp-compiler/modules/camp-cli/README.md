@@ -602,9 +602,10 @@ project that references the production project; only the root module sees `@test
 The complete test harness, discovery catalog, coverage mapping and admission data are saved in
 `NAME.wir` beside the default test reports. This is an ordinary WIR container: test data occupies
 optional sections, and the common `BUILD_RECORD` section is published atomically with the image.
-Unchanged `test` and `cover` invocations share that build; filters, leak policy and report destinations
-are run inputs. Current dependency implementations are loaded for each invocation, and each test still
-gets fresh interpreter state. Changed build inputs or missing, obsolete or incomplete output rebuild it.
+Repeated `test` invocations reuse the test build. A `cover` invocation can use its saved coverage build
+or the saved test build. Filters, leak policy and report destinations are run inputs. Each invocation
+loads current dependency implementations, and each test gets fresh interpreter state. Changed build
+inputs or missing, obsolete or incomplete output rebuild it.
 `--list` can save a declaration-only catalog, which cannot replace an executable test build.
 `campc clean` removes the test build. It has no adjacent build-record file.
 
