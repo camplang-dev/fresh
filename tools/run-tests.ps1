@@ -25,8 +25,9 @@ $script:lines = @()
 
 function Invoke-CampcTest([string]$Dir, [string]$Build, [string[]]$Options = @()) {
 	$compiler = $tool
-	$isScenario = "$Dir/$Build" -eq "$modules/camp-scenarios/camp-scenarios.campbuild"
-	if ("$Dir/$Build" -eq "$modules/camp-testsuite/camp-testsuite.campbuild" -or $isScenario) {
+	$usesScenarioCompiler = "$Dir/$Build" -in @("$modules/camp-scenarios/camp-scenarios.campbuild",
+		"$modules/camp-lsp/camp-lsp.campbuild")
+	if ("$Dir/$Build" -eq "$modules/camp-testsuite/camp-testsuite.campbuild" -or $usesScenarioCompiler) {
 		$installed = if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) { 'bin/campc.exe' } else { 'bin/campc' }
 		$compiler = Join-Path $repoRoot $installed
 		if (-not (Test-Path -LiteralPath $compiler -PathType Leaf)) {
@@ -62,7 +63,7 @@ function Invoke-CampcTest([string]$Dir, [string]$Build, [string[]]$Options = @()
 	try {
 		Remove-Item Env:CAMP_HOME -ErrorAction SilentlyContinue
 		if ($isCampCli) { $env:CAMP_COMPILER_IDENTITY = $campCliIdentity }
-		if ($isScenario) { $env:CAMP_SCENARIO_COMPILER = $compiler }
+		if ($usesScenarioCompiler) { $env:CAMP_SCENARIO_COMPILER = $compiler }
 		$out = & $compiler test $Build @Options 2>&1 | ForEach-Object { "$_" }
 		$status = $LASTEXITCODE
 	} finally {
@@ -70,7 +71,7 @@ function Invoke-CampcTest([string]$Dir, [string]$Build, [string[]]$Options = @()
 		if ($isCampCli) {
 			if ($hadIdentity) { $env:CAMP_COMPILER_IDENTITY = $savedIdentity } else { Remove-Item Env:CAMP_COMPILER_IDENTITY -ErrorAction SilentlyContinue }
 		}
-		if ($isScenario) {
+		if ($usesScenarioCompiler) {
 			if ($null -ne $savedScenarioCompiler) { $env:CAMP_SCENARIO_COMPILER = $savedScenarioCompiler }
 			else { Remove-Item Env:CAMP_SCENARIO_COMPILER -ErrorAction SilentlyContinue }
 		}
@@ -90,7 +91,7 @@ function Write-Summary {
 	if ($script:failed -eq 0) { Write-Output 'result: passed' } else { Write-Output "result: $($script:failed) group(s) failed"; exit 1 }
 }
 
-if ($Command -notin @('bootstrap', 'golden', 'scenario') -and (-not $tool -or -not (Test-Path -LiteralPath $tool -PathType Leaf))) { Write-Error "run-tests: no bootstrap compiler at $tool (set CAMP_BOOTSTRAP_TOOL)"; exit 2 }
+if ($Command -notin @('bootstrap', 'golden', 'scenario', 'module') -and (-not $tool -or -not (Test-Path -LiteralPath $tool -PathType Leaf))) { Write-Error "run-tests: no bootstrap compiler at $tool (set CAMP_BOOTSTRAP_TOOL)"; exit 2 }
 $suite = "$modules/camp-testsuite"
 $scenarios = "$modules/camp-scenarios"
 $lsp = "$modules/camp-lsp"

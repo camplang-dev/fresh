@@ -41,7 +41,9 @@ campc_test() {
 	local tool="$tool"
 	if [ "$build" = std-lib.campbuild ] && [ -x "$repo_root/bin/campc" ]; then tool="$repo_root/bin/campc"; fi
 	local scenario_compiler=""
-	if [ "$dir/$build" = "$modules/camp-testsuite/camp-testsuite.campbuild" ] +		|| [ "$dir/$build" = "$modules/camp-scenarios/camp-scenarios.campbuild" ] +		|| [ "$dir/$build" = "$modules/camp-lsp/camp-lsp.campbuild" ]; then
+	if [ "$dir/$build" = "$modules/camp-testsuite/camp-testsuite.campbuild" ] ||
+		[ "$dir/$build" = "$modules/camp-scenarios/camp-scenarios.campbuild" ] ||
+		[ "$dir/$build" = "$modules/camp-lsp/camp-lsp.campbuild" ]; then
 		tool="$repo_root/bin/campc"
 		if [ ! -x "$tool" ] && [ -x "$tool.exe" ]; then tool="$tool.exe"; fi
 		if [ ! -x "$tool" ]; then
