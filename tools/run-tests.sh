@@ -8,7 +8,6 @@
 #   tools/run-tests.sh scenario cli-03-07     one scenario
 #   tools/run-tests.sh module camp-semantics  one module's unit tests
 #   tools/run-tests.sh changed                unit tests of the modules changed since HEAD (never the golden suite)
-#   tools/run-tests.sh shared-consumer        the Camp client of the shared camp-service library, in its own process (Fresh campc)
 #   tools/run-tests.sh c-clients              the C clients of the Camp and Waystone public headers, strict C99
 #   tools/run-tests.sh bootstrap 12-1-26      the bootstrap-first check of a golden (tools/bootstrap-golden.sh)
 #   tools/run-tests.sh gate                   everything this host runs; only when steering asks
@@ -59,39 +58,8 @@ campc_test() {
 	else
 		need_tool
 	fi
-	local camp_cli_identity=""
-	if [ "$dir" = "$modules/camp-cli" ] && [ "$build" = camp-cli.campbuild ]; then
-		# Fresh selects native tests with `host`; the bootstrap already defaults to native.
-		local test_help
-		if ! test_help="$("$tool" test --help)"; then
-			echo "run-tests: cannot read the selected compiler's test options" >&2
-			exit 2
-		fi
-		set -- --profile RELEASE "$@"
-		case "$test_help" in *'`host`'*) set -- --target host "$@" ;; esac
-		if ! camp_cli_identity="$(python3 - "$tool" <<'PY'
-import hashlib
-import sys
-
-digest = hashlib.sha256()
-with open(sys.argv[1], 'rb') as executable:
-    while True:
-        block = executable.read(1024 * 1024)
-        if not block:
-            break
-        digest.update(block)
-print(digest.hexdigest())
-PY
-)"; then
-			echo "run-tests: cannot compute the camp-cli test compiler identity" >&2
-			exit 2
-		fi
-	fi
 	local out="$logdir/run.$$.txt"
-	if [ -n "$camp_cli_identity" ]; then
-		echo "+ (cd $dir && env -u CAMP_HOME CAMP_COMPILER_IDENTITY=$camp_cli_identity $tool test $build $*)" | tee -a "$log"
-		(cd "$repo_root/$dir" && env -u CAMP_HOME CAMP_COMPILER_IDENTITY="$camp_cli_identity" "$tool" test "$build" "$@") > "$out" 2>&1
-	elif [ -n "$scenario_compiler" ]; then
+	if [ -n "$scenario_compiler" ]; then
 		echo "+ (cd $dir && env -u CAMP_HOME CAMP_SCENARIO_COMPILER=$scenario_compiler $tool test $build $*)" | tee -a "$log"
 		(cd "$repo_root/$dir" && env -u CAMP_HOME CAMP_SCENARIO_COMPILER="$scenario_compiler" "$tool" test "$build" "$@") > "$out" 2>&1
 	else
@@ -169,18 +137,6 @@ case "$command" in
 		[ "$found" -eq 1 ] || echo "run-tests: no module with unit tests changed since HEAD"
 		echo "(the golden suite is never part of 'changed'; add the groups your change concerns)"
 		summary ;;
-	shared-consumer)
-		# The client of the shared library builds camp-service as a shared library with the Fresh compiler, so it runs in its
-		# own process with its own time limit (tests/shared_consumer/run.sh) and not inside a module's test harness.
-		fresh="$repo_root/projects/camp-compiler/bin/campc"
-		[ -x "$fresh" ] || { echo "run-tests: no Fresh compiler at $fresh (run tools/build-debug.sh)" >&2; exit 2; }
-		echo "+ $modules/camp-service/tests/shared_consumer/run.sh $fresh" | tee -a "$log"
-		if "$repo_root/$modules/camp-service/tests/shared_consumer/run.sh" "$fresh" >> "$log" 2>&1; then
-			passed_lines+=("shared-consumer: passed")
-		else
-			passed_lines+=("shared-consumer: FAILED"); failed_groups=$((failed_groups + 1)); echo "  full output: $log"
-		fi
-		summary ;;
 	c-clients)
 		# Builds the Camp and Waystone shared libraries with the Fresh compiler, then compiles and runs the maintained C clients of
 		# their public headers with -std=c99 -pedantic-errors -Wall -Wextra -Werror and both headers (test_clients.py). Unix hosts only.
@@ -234,7 +190,6 @@ case "$command" in
 		done
 		campc_test "$suite" camp-testsuite.campbuild
 		campc_test "$scenarios" camp-scenarios.campbuild
-		step shared-consumer "$repo_root/$modules/camp-service/tests/shared_consumer/run.sh" "$repo_root/projects/camp-compiler/bin/campc"
 		case "$(uname -s)" in
 			Darwin|Linux) step c-clients "$repo_root/tools/run-tests.sh" c-clients ;;
 		esac

@@ -18,4 +18,4 @@ against the generated header and runs it. It prints `ok` and exits 0 when every 
 The same check runs inside `camp-cli`'s `cliUnqualifiedNativeProvider` test (`checkCampCliDelegateHeaderClient`) on macOS
 and Linux, so it runs with the unit tests; `run.sh` is the same steps by hand.
 
-Owner: camp-service maintainers; revisit when the test runner can run a foreign C caller as an `@test` fixture.
+Owner: Camp library maintainers; revisit when the test runner can run a foreign C caller as an `@test` fixture.

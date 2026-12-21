@@ -13,7 +13,7 @@ Fixture runners build copies under their own `tmp/` directory. See
 | `build-debug.sh`, `build-debug.ps1` | Compiler maintainers build modules in dependency order for local development. | Orchestrates several builds and configures the Debug compiler's library lookup. A single compiler invocation builds only its selected projects. | When a build entry point handles both the project graph and Debug installation. |
 | `build-release.sh`, `build-release.ps1` | Compiler maintainers promote a committed tree to an installation. | Builds, stages and smoke-tests the compiler, library and servers before replacing installed artifacts. The build command alone has no promotion step. | When the release orchestrator can stage and verify the complete installation. |
 | `stamp-compiler.sh`, `stamp-compiler.ps1` | Debug and Release builds stamp each compiler they produce. | Gets build identity from Git and the executable on disk outside the compiler. Tests can read the stamp but cannot create the identity. | When build publication writes the identity itself. |
-| `run-tests.sh`, `run-tests.ps1` | Maintainers run targeted checks during development and orchestrate full gates when directed. | Selects project-level runs and gate checks, records combined output, and runs camp-cli natively in RELEASE with one executable hash. An isolated Camp test cannot share that computation with fresh test globals. | When the runner orchestrates repository-wide selections, or the compiler's build identity replaces the camp-cli launch hash. |
+| `run-tests.sh`, `run-tests.ps1` | Maintainers run targeted checks during development and orchestrate full gates when directed. | Selects project-level runs and gate checks and records combined output. A single Camp test cannot orchestrate repository-wide selections. | When the Camp runner can select and report these repository-wide checks directly. |
 | `accept.sh` | Test authors review and accept actual output for explicitly named golden or scenario IDs. | Updating tracked expectations is a separate authoring action. The test runner writes actual output for review. | When the testsuite supports reviewing and accepting selected outputs. |
 | `bootstrap-golden.sh` | Golden authors check a new or changed case against the bootstrap. The shell test wrapper also calls it. | Adapts fixtures for the bootstrap and shows its output or diagnostics before checking the fresh result. The regular golden runs only through fresh. | When the testsuite supports a bootstrap oracle for an individual golden. |
 | `validate.sh`, `validate.ps1` | Maintainers and the test gate run repository checks before merging. | Coordinates checks spanning project manifests, generated files and sources across modules. An `@test` sees one built test project. | When a repository check command covers the same checks on each host. |
@@ -48,27 +48,13 @@ that still use Bootstrap, including language-server transcripts,
 look for it in `CAMP_BOOTSTRAP_TOOL`,
 the first line of the ignored `local/bootstrap-tool` and then `PATH`.
 
-For the `camp-cli` unit suite only, the launcher hashes the selected compiler
-executable once natively and supplies `CAMP_COMPILER_IDENTITY` to that child
-invocation. It selects `--profile RELEASE` and uses `--target host` when the
-selected compiler advertises that native selector in its test help; the bootstrap
-already runs tests natively by default. Other suites and the CLI's own default
-profile are unchanged. Native roots share their Std fixture once per runner
-invocation, so the launcher does not prepare a second copy.
-This preserves fresh globals in every test without hashing the same
-executable again inside each test. The shell launcher uses Python 3;
-PowerShell uses `Get-FileHash`. Other suites retain their caller's environment.
-Tests that check computed, overridden or unknown identities must set or clear
-the override themselves and restore it. Revisit this launch step when the
-whole-compiler build identity is settled.
-
 `accept.sh ID...` shows the diff and copies actual to expected for the named
 golden or scenario IDs. `bootstrap-golden.sh ID` needs Bash (including Git Bash
 on Windows). See [the language golden workflow](../TESTING.md#3-language-goldens).
 
 `generate-diagnostics.py [--check]` uses the Python 3 standard library.
 `validate.sh` looks for Python as `python3` or `python`. See
-[Adding a diagnostic code](../projects/camp-compiler/modules/camp-service/README.md#adding-a-diagnostic-code).
+[the diagnostic catalog format](../projects/camp-compiler/diagnostics/diagnostics.def).
 
 `probe-limits.sh CAMPC STACK` (bash, also under Git bash on Windows) probes the language limits of a
 compiler: 63 levels of expression nesting (parentheses, calls, indexes, casts, prefix operators, assignment right
@@ -102,10 +88,10 @@ installed `bin/campc` unless `--campc` names another; one that finds its own lib
 generated C headers of the bootstrap-built modules are the bootstrap's output and are not part of this corpus.
 
 `validate-portability.sh` is PC-1, run by `validate.sh`. It fails when `camp-syntax`, `camp-symbols`,
-`camp-expansion`, `camp-semantics`, `camp-lowering`, `camp-wir`, `camp-metadata`, `camp-service`, `camp-build`,
-`camp-workspace` or `camp-cli` names a selected or resolved target, a data layout or a target fact's value (the names
-and the reason for each are in the script), outside a three-file allow-list (the Waystone execution file of `camp-wir`,
-`camp_service_execution.camp`, `camp_cli_run.camp`); `DiagnosticLayout` may not reach lowering, emission or metadata.
+`camp-expansion`, `camp-semantics`, `camp-lowering`, `camp-wir`, `camp-metadata`, `camp-frontend`, `camp-build`,
+`camp-workspace` or `campc` names a selected or resolved target, a data layout or a target fact's value outside
+the Waystone execution file of `camp-wir`. The script lists the checked names and their reasons.
+`DiagnosticLayout` may not reach the frontend or the lowering, emission and metadata modules.
 Comments are not read. A new allow-list entry is reviewed by the owner. `run-portability-fixtures.sh` covers it.
 
 `validate-structure.sh` inventories `.campbuild` files by repository-relative
@@ -242,7 +228,7 @@ BUG-644 and BUG-651 through BUG-663. The build wrappers take the bootstrap from
   compares stdout, stderr, exit status and the parsed manifest and results JSON without durations. It is outside
   the `@test` runner for the same reason as `run-cli-parity.sh`: it compares two real executables' streams and
   exit statuses. Owner: compiler maintainers; revisit with `run-cli-parity.sh`. Intended differences are listed in
-  the camp-cli README ("Test command parity"). `CAMPC` overrides the installed Release executable and
+  [Test command parity](../projects/camp-compiler/modules/campc/README.md#test-command-parity). `CAMPC` overrides the installed Release executable and
   `FIXTURES` selects fixtures. Set `CAMP_HOME` if the selected fresh executable needs an explicit library root.
   A fixture's `windows-pending.txt` lists whole `cases.txt` lines left out of the Windows run until a bootstrap fix is
   in a Release (reported as pending; `PARITY_INCLUDE_PENDING=1` runs them); `factory-storage` waits on BUG-587.

@@ -278,7 +278,7 @@ fixture deliberately tests a beta integration boundary and says so.
 ## Independent numbered language suite
 
 `camp-testsuite` is a separate test-only module. Its suite-owned support is
-not included by other modules, and it references `camp-service:shared` only.
+not included by other modules, and it references the shared Camp and Waystone libraries.
 Both `camp-service`'s module-local `output`/`errors` and `camp-syntax`'s
 module-local `tokens`/`cst` support and goldens described above are fully
 retired; this suite does not implement token/CST projection for its own

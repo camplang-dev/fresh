@@ -181,7 +181,7 @@ while IFS=$'\t' read -r module build_path; do
 			esac
 		fi
 		case "$module" in
-			camp-core|camp-syntax|camp-build|camp-workspace|camp-cli|campc)
+			camp-core|camp-syntax|camp-build|camp-workspace|campc)
 				case "$dependency_path" in
 					"$repo_root"/projects/wstn-waystone/*)
 						echo "STRUCT111 frontend-waystone-dependency $module:$dependency" >&2

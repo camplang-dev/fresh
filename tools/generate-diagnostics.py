@@ -8,7 +8,6 @@ is declared in (its header describes the format), and writes
   - modules/camp-diagnostics/src/camp_diagnostic_catalog.camp
   - modules/camp-diagnostics/src/camp_diagnostic_frontend_maps.camp
   - modules/camp-frontend/src/camp_frontend_diagnostic_table.camp
-  - modules/camp-service/src/camp_service_diagnostic_table.camp
   - modules/camp-semantics/src/camp_body_diagnostic_codes.camp
   - modules/camp-semantics/src/camp_signature_diagnostic_codes.camp
   - modules/camp-semantics/src/camp_type_diagnostic_codes.camp
@@ -30,13 +29,11 @@ SHAPED = ('body', 'signature', 'constant')
 FORMS = {'name': 'NAME', 'namespace': 'NAMESPACE', 'qualified': 'QUALIFIED_NAMESPACE'}
 SOURCES = {'subject': 'SUBJECT', 'other': 'OTHER_SUBJECT', 'detail': 'DETAIL'}
 
-SERVICE_FILE = 'camp-service/src/camp_service_diagnostic_table.camp'
 CATALOG_FILE = 'camp-diagnostics/src/camp_diagnostic_catalog.camp'
 FRONTEND_MAPS_FILE = 'camp-diagnostics/src/camp_diagnostic_frontend_maps.camp'
 INPUT_DIAGNOSTICS = ('lexer', 'parser', 'configuration', 'request')
 FRONTEND_TABLE = 'camp-frontend/src/camp_frontend_diagnostic_table.camp'
 FRONTEND_DIAGNOSTICS = ('body', 'signature', 'symbol', 'type', 'constant', 'spec', 'iterator', 'lowering', 'emission')
-SERVICE_DIAGNOSTICS = ('execution', 'session')
 
 # One stage enumeration generated from the table. `visibility` is how the enum is declared.
 STAGES = {
@@ -408,7 +405,6 @@ def main():
         CATALOG_FILE: catalog_file(shared, diagnostics),
         FRONTEND_MAPS_FILE: diagnostic_maps_file(diagnostics, members, INPUT_DIAGNOSTICS, 'public'),
         FRONTEND_TABLE: diagnostic_maps_file(diagnostics, members, FRONTEND_DIAGNOSTICS, 'public'),
-        SERVICE_FILE: diagnostic_maps_file(diagnostics, members, SERVICE_DIAGNOSTICS, 'internal'),
     }
     for stage, (path, _, _, _) in STAGES.items():
         files[path] = stage_file(stage, members)

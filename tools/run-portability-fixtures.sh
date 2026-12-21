@@ -9,7 +9,7 @@ mkdir -p "$scratch"
 work="$(mktemp -d "$scratch/run.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
 
-modules="camp-syntax camp-symbols camp-expansion camp-semantics camp-lowering camp-wir camp-metadata camp-service camp-build camp-workspace camp-cli"
+modules="camp-syntax camp-symbols camp-expansion camp-semantics camp-lowering camp-wir camp-metadata camp-frontend camp-build camp-workspace campc"
 
 fresh() {
 	rm -rf "$work/tree"
@@ -42,15 +42,13 @@ check fail 'fact read in lowering' camp-lowering camp_bad.camp 'bool x = target.
 check fail 'retired name' camp-semantics camp_bad.camp 'SyntaxConfigurationValue[] configurationValues;'
 check fail 'retired name, requirementEnabled' camp-expansion camp_bad.camp 'bool x = requirementEnabled("A");'
 check fail 'layout query' camp-metadata camp_bad.camp 'uint x = getDataLayout();'
-check fail 'target in the cli build path' camp-cli camp_cli_compile.camp 'ResolvedTarget* target;'
+check fail 'target in the CLI' campc camp_bad.camp 'ResolvedTarget* target;'
 check fail 'target in camp-build' camp-build camp_bad.camp 'ResolvedTarget* target;'
 check pass 'build values where permitted' camp-semantics camp_ok.camp 'SyntaxConfigurationValue[] buildValues;'
 check fail 'build values in emission' camp-wir camp_bad.camp 'SyntaxConfigurationValue[] buildValues;'
 check fail 'requirement over build flags in lowering' camp-lowering camp_bad.camp 'bool x = requirementHoldsInBuild("A");'
-check pass 'target in the service execution file' camp-service camp_service_execution.camp 'ResolvedTarget* target;'
-check pass 'target in the cli run file' camp-cli camp_cli_run.camp 'ResolvedTarget* target;'
 check pass 'target in the wir execution file' camp-wir camp_wir_execution.camp 'ResolvedTarget* target;'
-check fail 'target in another service file' camp-service camp_service_compilation.camp 'ResolvedTarget* target;'
+check fail 'target in the front end' camp-frontend camp_bad.camp 'ResolvedTarget* target;'
 check fail 'DiagnosticLayout in lowering' camp-lowering camp_bad.camp 'DiagnosticLayout layout;'
 check pass 'DiagnosticLayout in semantics' camp-semantics camp_ok.camp 'DiagnosticLayout layout;'
 check pass 'a longer name is not the name' camp-semantics camp_ok.camp 'int ResolvedTargetCount;'

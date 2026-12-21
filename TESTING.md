@@ -392,7 +392,6 @@ tools/run-tests.sh golden 12-1-26         # one golden
 tools/run-tests.sh scenario cli/03        # one scenario group
 tools/run-tests.sh scenario cli-03-07     # one scenario
 tools/run-tests.sh module camp-semantics  # one module's unit tests
-tools/run-tests.sh shared-consumer        # Camp client of the shared camp-service library (own process, 900 s limit)
 tools/run-tests.sh c-clients              # C clients of the Camp and Waystone public headers (strict C99, both headers)
 tools/run-tests.sh changed                # unit tests of the modules changed since HEAD
 tools/run-tests.sh bootstrap 12-1-26      # the bootstrap-first check of a golden

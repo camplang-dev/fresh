@@ -2,7 +2,7 @@
 # Builds the Debug profile of beta's modules with the bootstrap compiler: the everyday build loop.
 #
 #   tools/build-debug.sh                build every module, then the Debug compiler's standard library
-#   tools/build-debug.sh camp-cli campc build only the named modules, in dependency order
+#   tools/build-debug.sh camp-core campc build only the named modules, in dependency order
 #   tools/build-debug.sh --plan         print the module order and stop
 #
 # `campc` is copied to projects/camp-compiler/bin/campc and stamped (tools/stamp-compiler.sh). The standard library is
@@ -13,7 +13,7 @@
 # The bootstrap compiler is the first of: CAMP_BOOTSTRAP_TOOL, the first line of local/bootstrap-tool, campc on the path.
 set -euo pipefail
 repo_root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
-plan=(camp-core camp-syntax camp-build camp-target camp-workspace camp-service camp-cli campc camp-lsp camp-lsp-main camp-dap camp-dap-main wstn-core std-lib)
+plan=(camp-core camp-syntax camp-build camp-target camp-workspace campc camp-lsp camp-lsp-main camp-dap camp-dap-main wstn-core std-lib)
 if [ "${1:-}" = "--plan" ]; then
 	printf '%s\n' "${plan[@]}"
 	exit 0

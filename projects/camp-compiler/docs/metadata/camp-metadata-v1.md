@@ -392,7 +392,7 @@ the tables ignores them; `CampMetadataReader.debugLocationAt` reads one row with
 ## `camp.flags` tables
 
 `camp.flags` (set tag `0x43464C47`, major 1, minor 0, preservable) records the project flags a build was made with, so a
-loader can check them without the build graph. It holds one table and is written only by `camp-service`; a module built
+loader can check them without the build graph. It holds one table and is written by the Camp compiler; a module built
 without flags has an empty table.
 
 | ID | Table | Columns |

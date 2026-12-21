@@ -17,41 +17,38 @@ executable only; it is never a source or package dependency.
 
 ## Direct module graph
 
-The direct static references are intentionally explicit; a consumer does not
-repeat a dependency's transitive references.
+Module manifests declare direct static and shared references. The graph below
+covers the compiler pipeline and its shared-library clients.
 
 | Module | Direct references |
 | --- | --- |
 | `camp-core` | — |
 | `camp-syntax` | camp-core, ext-json |
 | `camp-build` | camp-core, ext-argparser |
-| `camp-target-waystone` | camp-core, wstn-core, wstn-target |
+| `camp-target-waystone` | camp-core, shared Waystone |
 | `camp-target` | camp-core, camp-target-waystone |
 | `camp-symbols` | camp-core, camp-syntax |
 | `camp-semantics` | camp-core, camp-syntax, camp-symbols, camp-target |
 | `camp-expansion` | camp-core, camp-syntax, camp-symbols, camp-target, camp-semantics |
 | `camp-lowering` | camp-core, camp-syntax, camp-symbols, camp-target, camp-semantics, camp-expansion |
-| `camp-wir` | camp-core, camp-syntax, camp-symbols, camp-semantics, camp-lowering, camp-target, wstn-core, wstn-bind, wstn-emit, wstn-materialize, wstn-read, wstn-runtime, wstn-target, wstn-target-flat64, wstn-verify, camp-expansion |
-| `camp-metadata` | camp-core, camp-syntax, camp-symbols, camp-target, camp-semantics, camp-expansion, wstn-core, wstn-read, wstn-write, wstn-metadata |
-| `camp-packages` | camp-core, camp-build, camp-metadata, wstn-core, camp-syntax, camp-symbols, camp-target, camp-semantics, camp-expansion |
+| `camp-wir` | camp-core, camp-syntax, camp-symbols, camp-semantics, camp-lowering, camp-target, camp-expansion, shared Waystone |
+| `camp-metadata` | camp-core, camp-build, camp-syntax, camp-symbols, camp-target, camp-semantics, camp-expansion, shared Waystone |
+| `camp-packages` | camp-core, camp-build, camp-metadata, camp-syntax, camp-symbols, camp-semantics, shared Waystone |
 | `camp-workspace` | camp-core, camp-build, camp-syntax, camp-symbols, camp-target, camp-semantics, camp-packages, camp-metadata, camp-expansion |
-| `camp-service` | camp-core, camp-syntax, camp-build, camp-target, camp-workspace, camp-symbols, camp-semantics, camp-metadata, camp-expansion, camp-lowering, camp-wir |
-| `camp-native` | camp-core, wstn-core, wstn-verify, wstn-target, wstn-toolchain, wstn-aot |
-| `camp-cli` | camp-core, camp-syntax, camp-build, camp-target, camp-service, camp-native, ext-argparser, ext-json |
-| `camp-testsuite` (test only) | camp-build, camp-service |
+| `camp-frontend` | camp-core, camp-build, camp-syntax, camp-target, camp-semantics, camp-diagnostics, camp-symbols, camp-expansion, camp-lowering, camp-wir, camp-metadata |
+| `camp-lib` | camp-core, camp-build, camp-diagnostics, camp-target, camp-frontend, camp-metadata, camp-packages, camp-wir, shared Waystone |
+| `campc` | shared Camp, ext-argparser, ext-json |
+| `camp-testsuite` and `camp-scenarios` | shared Camp and shared Waystone |
 
 The `camp-core` module provides stable IDs, source spans/locations, shared
 statuses, service profiles, and exported API conventions. `camp-build` parses
 closed beta `.campbuild` document sets into deterministic module graphs and
 resolves symbolic `-d`/`-c` configuration formulas. `camp-target-waystone`
 contains the opaque Waystone boundary, while `camp-target` exposes the
-compiler-owned read-only target catalog façade. `camp-native` is the bridge from the
-command line to Waystone's C delivery tree and C toolchain, which `camp-cli` may not reference directly.
+compiler-owned read-only target catalog façade.
 `camp-workspace` provides normalized immutable source text, source providers,
-ordered edits, and streaming extraction. `camp-service` provides the initial
-owning service/workspace/snapshot façade, frozen target root, finite memory
-policy, and the bridge from resolved build/target configuration into source
-projection. `camp-syntax` provides compact UTF-8 lexical records, source trivia,
+ordered edits, and streaming extraction. `camp-lib` owns the public compiler,
+project, analysis, build, execution and debugger APIs. `camp-syntax` provides compact UTF-8 lexical records, source trivia,
 lexical diagnostics, reusable re-lexing checkpoints, and target-agnostic
 conditional source regions. `camp-symbols` consumes parsed syntax to retain
 deterministic declaration-only per-file index shards; it does not perform body
@@ -78,19 +75,17 @@ owner-qualified static extensions through source analysis, executable binding,
 lowering, WIR execution, metadata, package lookup, and incremental workspace
 queries. Receiver extensions remain member-shaped only; package reconstruction
 queries them by target type and member name rather than as free declarations.
-`camp-cli` is the `campc` executable: a thin client of the public service API
-with `parse`, `analyze`, `build`, `run`, `metadata` and `api compare` commands.
-`build` and `run` compile a closed project to verified portable WIR and execute
-it in the in-memory Waystone interpreter; see its README. `camp-service` owns
-compilation (`compileProject`), the diagnostic catalog and the execution
-session, so the CLI and direct API callers share one path.
+[`campc`](modules/campc/README.md) dispatches command-line requests and prints
+results from the shared Camp and Waystone APIs. Compilation and execution
+live in the libraries, so command-line tools and direct API callers use the
+same operations.
 
 During bootstrap, `camp-core` does not promise a stable native ABI. Native
 compatibility coverage is deferred until a public ABI is deliberately
 versioned; module behavior is covered through Camp `@test` suites.
 
 `camp-testsuite` is a test-only module outside the production graph: it owns the
-numbered language goldens and links `camp-service` as a shared project. See its
+numbered language goldens and links the shared Camp library. See its
 own README and
 [`../../standards/factorytest-golden-testing.md`](../../standards/factorytest-golden-testing.md).
 

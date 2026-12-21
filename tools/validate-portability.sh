@@ -19,7 +19,7 @@ modules="${PC1_MODULES:-$repo_root/projects/camp-compiler/modules}"
 # Scanned modules: every `src/*.camp` of each, except the allow-listed files. `camp-target` and
 # `camp-target-waystone` (the catalog and its adapter) are the target's own and are not scanned; `camp-native` is the
 # command line's only bridge to the native pipeline (portable C and the host toolchain), so it is the target's too.
-scanned="camp-syntax camp-symbols camp-expansion camp-semantics camp-lowering camp-wir camp-metadata camp-service camp-build camp-workspace camp-cli"
+scanned="camp-syntax camp-symbols camp-expansion camp-semantics camp-lowering camp-wir camp-metadata camp-frontend camp-build camp-workspace campc"
 
 # NAMES: name, the modules where it is still permitted (blank: none), and what it asks. Fields are separated by
 # a "|". A name is matched as a whole word.
@@ -46,7 +46,7 @@ configurationValues||the selected configuration's values (renamed buildValues, w
 requirementEnabled||a fact's value (replaced by requirementProves)
 targetRepresentationKey||a key derived from the selected target
 targetPlanKey||a key derived from the selected target
-buildValues|camp-semantics camp-expansion camp-lowering camp-service|the build's declared flags; the other modules never read them
+buildValues|camp-semantics camp-expansion camp-lowering camp-frontend|the build's declared flags; the other modules never read them
 requirementHoldsInBuild|camp-semantics|a requirement read over the build's declared flags
 EOF
 )"
@@ -54,8 +54,6 @@ EOF
 # The allow-list: files that may name the forbidden things, with the reason (design note section 5).
 allowed="$(cat <<'EOF'
 camp-wir/src/camp_wir_execution.camp|hands the host to the Waystone runtime; reads no fact
-camp-service/src/camp_service_execution.camp|resolves the host after the WIR exists (owner ruling 2026-11-21, Q-17); Compilation holds no target
-camp-cli/src/camp_cli_run.camp|the run, test and projection-tool paths resolve the host, or the target --target names, and hand it on
 EOF
 )"
 

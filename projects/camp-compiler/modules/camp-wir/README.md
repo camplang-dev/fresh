@@ -9,7 +9,7 @@ The module owns no source binding or CLI surface. Its public seam is
 `emitCampWir` (and `emitCampWirWithAvailability` for conditional programs),
 which return a `CampWirModule` or one `CampWirDiagnostic`, and
 `createCampWirExecution`, which creates the persistent `CampWirExecutionSession`
-that `camp-service` drives. Emission records and provenance stay internal.
+that Camp can drive through Waystone. Emission records and provenance stay internal.
 It consumes explicit lowering representations rather than guessing from a
 semantic type ID. The portable scalar table covers `VOID`, `BOOL(1)`, signed
 and unsigned 8/16/32/64-bit integers, native signed/unsigned integers,

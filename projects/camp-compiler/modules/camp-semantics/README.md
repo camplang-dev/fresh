@@ -38,7 +38,7 @@ bound types in a body, supplies the cases a value-returning body must cover with
 joins a specifier's context (`SemanticTypeSystem.setModuleRequirement()`).
 With `setImplicitMode(true)` an unproven use is accepted and `SemanticRequirementContribution` records `!(C) || (R)` for the use's
 proof context C and the declaration's requirement R (just R when C is empty), once per distinct text, at its first position;
-a use whose requirement names `TEST_MODULE` stays an error. The text is the proof pipeline's own; `camp-service` publishes the simplified
+a use whose requirement names `TEST_MODULE` stays an error. The text is the proof pipeline's own; the Camp compiler publishes the simplified
 form (BUG-638 rule 9, see `camp-syntax`).
 
 Concrete Waystone types and callbacks are deliberately not exposed here.

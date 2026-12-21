@@ -25,7 +25,7 @@ must be a target fact or a visible module flag, so a stdlib flag such as `STD_FI
 flags are part of the build. `--explicit-requires` and `--implicit-requires` select the requirement mode (kinds
 `EXPLICIT_REQUIRES`, `IMPLICIT_REQUIRES`); they are one group like the within options, so two different values at one
 level are `BUILD_CONFLICTING_OPTION`. The configuration keeps the written requirements (`getRequirement`); the proof and
-the modes are camp-service's and camp-semantics's, and publishing belongs to the later BETA-029 parts.
+the modes are owned by the Camp compiler and its semantic analysis, and publishing belongs to the later BETA-029 parts.
 
 `--project-reference PATH:static` or `PATH:shared` contributes a direct source-module edge. The graph retains the
 selected mode; an omitted mode means static. Other modes are `PROJECT_REFERENCE_LINK_UNSUPPORTED`. The path is a
@@ -63,7 +63,7 @@ A compile records the root module's `--import` lines as written in its image
 (`camp.imports`). The consumer of that image selects the directives. A bare library name such as `user32`
 is recorded as written and resolved by the host loader. A library with a directory or extension is a file.
 Its image records the alias, and the consumer supplies the file on `run` or `test`.
-See *Native providers of an image* in the camp-cli README.
+Native provider selection is described in the module loading contract.
 `--link` and `--framework` remain B10 AOT
 placeholders. Reference directives are checked at load, with a code and the directive's location: `--project-reference` takes only a `.campbuild` file (a `.wir` is named as the wrong kind), `--reference` only a `.wir` file (a project or a native library is named as the wrong kind), a referenced build file that cannot be read is `MISSING_REFERENCE`, a well-formed `--reference` of a `.wir` is kept as a directive (the compiler reads the file when it builds), and a well-formed `--use` is reported as not yet available (B10P).
 

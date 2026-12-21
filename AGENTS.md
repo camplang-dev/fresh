@@ -154,16 +154,12 @@ These instructions apply to all work under `beta/`.
   that module's source files to the consuming build. Sharing source files
   between modules is exceptional and requires a documented architectural
   justification plus an explicit validation-policy exception.
-- The `camp-service/tests/shared_consumer/` project is an external Camp test
-  consumer of the service's native shared artifact. Its `:shared` reference is
-  confined to that test project; it is excluded from the production module
-  graph by structure validation. Production compiler modules keep static links.
-- `camp-testsuite` is an independent test-only module that links
-  `camp-service` statically. It owns `src/camp_testsuite_*.camp`
-  harness implementation and numbered `goldens/` fixtures; production modules
-  do not reference it. `camp-service`'s and `camp-syntax`'s old asset-based
-  module-local golden fixtures and runners are both fully retired (BETA-013);
-  neither owns any module-local golden fixtures any more.
+- Structure validation permits shared references to the Camp and Waystone
+  library roots. The independent clients in `camp-lib/clients/` exercise the
+  published APIs and native artifacts.
+- `camp-testsuite` is an independent test-only module with shared Camp and
+  Waystone references. It owns `src/camp_testsuite_*.camp` and the numbered
+  `goldens/` fixtures. Production modules do not reference it.
 - The one approved exception for a module wanting discovery-based golden
   fixtures of its own is golden-test support: it may add a guarded,
   representation-neutral `camp-test-support` project's `src/*.camp` (every

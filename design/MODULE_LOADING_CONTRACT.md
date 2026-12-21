@@ -428,7 +428,7 @@ module's formulas (section 7, rule 7).
 - `camp-build/README.md`: references, name checks, the build fingerprint (B9.5).
 - `camp-wir/README.md`: imports, exports and what a module contains (B9.4, B9.5).
 - `camp-metadata/README.md`: the module record, the interface and its fingerprint (B9.4, B9.5).
-- `camp-cli/README.md`: loading at `run` and `test` (B9.6), native providers of an image (ticket 5189).
+- [Camp compiler command-line module](../projects/camp-compiler/modules/campc/README.md).
 - `wstn-runtime/README.md` and `wstn-waystone/docs/runtime/loader.md`: the link checks,
   global linking and the new limits (B9.6).
 - `camp/hq#701` tracks Waystone's fixed result workspaces and the measurements

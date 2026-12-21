@@ -1,7 +1,7 @@
 # The PowerShell twin of build-debug.sh: builds the Debug profile of beta's modules with the bootstrap compiler.
 #
 #   tools\build-debug.ps1                 every module, then the Debug compiler's standard library
-#   tools\build-debug.ps1 camp-cli campc  only the named modules, in dependency order
+#   tools\build-debug.ps1 camp-core campc  only the named modules, in dependency order
 #   tools\build-debug.ps1 -Plan           print the module order and stop
 #
 # `campc.exe` is copied to projects/camp-compiler/bin and stamped; the standard library is built with it to
@@ -11,7 +11,7 @@
 param([switch] $Plan, [Parameter(ValueFromRemainingArguments = $true)] [string[]] $Modules = @())
 $ErrorActionPreference = 'Stop'
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
-$planned = @('camp-core', 'camp-syntax', 'camp-build', 'camp-target', 'camp-workspace', 'camp-service', 'camp-cli', 'campc', 'camp-lsp', 'camp-lsp-main', 'camp-dap', 'camp-dap-main', 'wstn-core', 'std-lib')
+$planned = @('camp-core', 'camp-syntax', 'camp-build', 'camp-target', 'camp-workspace', 'campc', 'camp-lsp', 'camp-lsp-main', 'camp-dap', 'camp-dap-main', 'wstn-core', 'std-lib')
 if ($Plan) { $planned; exit 0 }
 $selected = if ($Modules.Count -eq 0) { $planned } else { $Modules }
 foreach ($name in $selected) { if ($planned -notcontains $name) { throw "build-debug: unknown module '$name'; the modules are: $($planned -join ' ')" } }

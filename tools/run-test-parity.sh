@@ -14,7 +14,7 @@
 # A fixture may hold `windows-pending.txt`, whole case lines from `cases.txt`, that are left out of the run on Windows
 # until the bootstrap fix named in the file's `#` comment is in a Release. They are counted as pending, not as passed.
 #
-# The intended differences are listed in projects/camp-compiler/modules/camp-cli/README.md ("Test command parity").
+# The intended differences are listed in projects/camp-compiler/modules/campc/README.md ("Test command parity").
 # Exit status: 0 when every run matches, 1 on any mismatch, 2 on misuse.
 set -euo pipefail
 

@@ -43,34 +43,18 @@ function Invoke-CampcTest([string]$Dir, [string]$Build, [string[]]$Options = @()
 		Write-Error "run-tests: no bootstrap compiler at $compiler (set CAMP_BOOTSTRAP_TOOL)"
 		exit 2
 	}
-	$isCampCli = $Dir -eq "$modules/camp-cli" -and $Build -eq 'camp-cli.campbuild'
-	if ($isCampCli) {
-		# Fresh selects native tests with `host`; the bootstrap already defaults to native.
-		$testHelp = & $compiler test --help 2>&1
-		if ($LASTEXITCODE -ne 0) { throw "run-tests: cannot read the selected compiler's test options" }
-		$Options = @('--profile', 'RELEASE') + $Options
-		if (($testHelp -join "`n").Contains('`host`')) { $Options = @('--target', 'host') + $Options }
-	}
-	$campCliIdentity = if ($isCampCli) { (Get-FileHash -LiteralPath $compiler -Algorithm SHA256).Hash.ToLowerInvariant() } else { '' }
-	$identitySetup = if ($isCampCli) { '$env:CAMP_COMPILER_IDENTITY = "' + $campCliIdentity + '"; ' } else { '' }
-	Write-Output "+ (cd $Dir; $identitySetup$compiler test $Build $($Options -join ' '))"
+	Write-Output "+ (cd $Dir; $compiler test $Build $($Options -join ' '))"
 	$hadHome = Test-Path Env:CAMP_HOME
 	$savedHome = $env:CAMP_HOME
-	$hadIdentity = Test-Path Env:CAMP_COMPILER_IDENTITY
-	$savedIdentity = $env:CAMP_COMPILER_IDENTITY
 	$savedScenarioCompiler = $env:CAMP_SCENARIO_COMPILER
 	Push-Location (Join-Path $repoRoot $Dir)
 	try {
 		Remove-Item Env:CAMP_HOME -ErrorAction SilentlyContinue
-		if ($isCampCli) { $env:CAMP_COMPILER_IDENTITY = $campCliIdentity }
 		if ($usesScenarioCompiler) { $env:CAMP_SCENARIO_COMPILER = $compiler }
 		$out = & $compiler test $Build @Options 2>&1 | ForEach-Object { "$_" }
 		$status = $LASTEXITCODE
 	} finally {
 		if ($hadHome) { $env:CAMP_HOME = $savedHome } else { Remove-Item Env:CAMP_HOME -ErrorAction SilentlyContinue }
-		if ($isCampCli) {
-			if ($hadIdentity) { $env:CAMP_COMPILER_IDENTITY = $savedIdentity } else { Remove-Item Env:CAMP_COMPILER_IDENTITY -ErrorAction SilentlyContinue }
-		}
 		if ($usesScenarioCompiler) {
 			if ($null -ne $savedScenarioCompiler) { $env:CAMP_SCENARIO_COMPILER = $savedScenarioCompiler }
 			else { Remove-Item Env:CAMP_SCENARIO_COMPILER -ErrorAction SilentlyContinue }
