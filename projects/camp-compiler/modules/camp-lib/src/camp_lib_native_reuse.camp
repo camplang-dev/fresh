@@ -1,0 +1,420 @@
+namespace Camp;
+
+internal struct NativeCompilationCache
+{
+	string directory;
+	BuildResult* result;
+	fixed char[64] key;
+	uint entry;
+	bool keyed;
+}
+
+internal bool openNativeCompilationCache(const char[] product, out escaped string directory, out FileHandle lock,
+	within allocator)
+{
+	directory = null;
+	lock = (FileHandle)(nint)-1;
+	string parent = buildFileParentPath(product) finally delete;
+	if (parent == null)
+		return false;
+	fixed char[64] key;
+	hashCampNativeIdentity(product, key[..]);
+	string path = new $"{parent}/.cache/n{key[..CAMP_NATIVE_CACHE_KEY_LENGTH]}";
+	if (path != null && openCampNativeCache(path, out lock))
+	{
+		directory = path;
+		return true;
+	}
+	delete path;
+	return false;
+}
+
+internal bool fingerprintNativeCompilation(const Project* project, ProjectProviderSet* providers,
+	const ProjectCompilationOptions* options, char[] destination, within allocator)
+{
+	fixed char[64] inputs;
+	if (!fingerprintPortableBuild(project, providers, options.artifact, inputs[..], native: true))
+		return false;
+	fixed byte[32] target;
+	if (!options.providerTarget.copyConfigurationFingerprint(target[..].elements, target.length))
+		return false;
+	uint count;
+	project.configuration.copyNormalized(default, out count);
+	byte[] configuration = new byte[count] finally delete;
+	if ((count != 0 && configuration.elements == null) || project.configuration.copyNormalized(configuration, out count) != OK)
+		return false;
+	Wstn::Sha256* digest = Wstn::Sha256.begin() finally delete;
+	if (digest == null)
+		return false;
+	appendProjectBuildText(digest, "camp-native-compilation 1");
+	appendProjectBuildText(digest, inputs[..]);
+	appendProjectBuildText(digest, project.projectDirectory());
+	appendProjectBuildNumber(digest, (uint)options.providerProfile);
+	appendProjectBuildNumber(digest, options.verify ? 1 : 0);
+	digest.append(target[..].elements, target.length);
+	digest.append(configuration.elements, count);
+	Wstn::Sha256Digest hash;
+	digest.finish(out hash);
+	copyCampNativeDigestHex(&hash, destination);
+	return true;
+}
+
+internal bool reuseNativeCompilation(NativeCompilationCache* cache, const ProjectCompilationOptions* options,
+	within allocator)
+{
+	string receipt = joinBuildFilePath(cache.directory, "compilation.stamp") finally delete;
+	if (receipt == null)
+		return false;
+	IoError error;
+	uint length;
+	string record = readBuildFileText(receipt, out length, out error) finally delete;
+	if (record == null || length < 262)
+		return false;
+	const char[] text = { .elements = record, .length = length };
+	if (text[..64].compareTo(cache.key[..]) != 0 || text[64] != '\n' || text[129] != '\n'
+		|| text[194] != '\n' || text[259] != '\n' || text[length - 1] != '\n')
+		return false;
+	uint entry = 0;
+	uint index = 260;
+	for (; index < length && text[index] != '\n'; index++)
+	{
+		char digit = text[index];
+		if (digit < '0' || digit > '9' || entry > (uint.MAX - (uint)(digit - '0')) / 10)
+			return false;
+		entry = entry * 10 + (uint)(digit - '0');
+	}
+	if (index == 260 || index == length)
+		return false;
+	const char[] sharedScopes = text[index + 1..];
+	string code = joinBuildFilePath(cache.directory, "root.wir") finally delete;
+	if (code == null)
+		return false;
+	BuildBinaryReadResult read = readBuildBinaryFile(code);
+	if (read.status != OK)
+		return false;
+	if (options.verify && Wstn::verifyPublishedWir(read.bytes.elements, read.bytes.length) != Wstn::WirDiagnosticCode.OK)
+	{
+		delete read.bytes;
+		return false;
+	}
+	Wstn::WirModuleImage* image = Wstn::adoptWirImage(read.bytes);
+	if (image == null)
+	{
+		delete read.bytes;
+		return false;
+	}
+	fixed char[64] digest;
+	nativeCompilationImageDigest(image, digest[..]);
+	if (digest[..].compareTo(text[65..129]) != 0)
+	{
+		delete image;
+		return false;
+	}
+	MetadataArtifact* metadata = null;
+	if (options.artifact != BuildArtifact.EXECUTABLE)
+	{
+		string path = joinBuildFilePath(cache.directory, "interface.wir") finally delete;
+		OperationStatus status;
+		metadata = path == null ? null : openMetadataFile(path, options.verify, out status);
+		if (metadata != null)
+			nativeCompilationImageDigest(metadata.getImage(), digest[..]);
+		if (metadata == null || digest[..].compareTo(text[130..194]) != 0)
+		{
+			delete metadata;
+			delete image;
+			return false;
+		}
+	}
+	cache.result.cachedNativeImage = image;
+	cache.result.cachedNativeMetadata = metadata;
+	if (metadata != null && !options.verify && text[195..259].compareTo(UNKNOWN_NATIVE_INTERFACE) != 0)
+	{
+		cache.result.nativeSharedScopes = copyCampLibraryText(sharedScopes);
+		if (sharedScopes.length == 0 || cache.result.nativeSharedScopes.elements != null)
+		{
+			text[195..259].copyTo<char>(cache.result.nativeInterface[..]);
+			cache.result.nativeInterfaceKnown = true;
+		}
+	}
+	cache.entry = entry;
+	return true;
+}
+
+internal void recordNativeCompilation(const NativeCompilationCache* cache, const Wstn::WirModuleImage* image,
+	const Wstn::WirModuleImage* metadata, uint entry, CancellationToken* cancellation, within allocator)
+{
+	string receipt = joinBuildFilePath(cache.directory, "compilation.stamp") finally delete;
+	string code = joinBuildFilePath(cache.directory, "root.wir") finally delete;
+	fixed char[64] imageDigest;
+	fixed char[64] interfaceDigest;
+	fixed char[64] interfaceKey;
+	if (receipt == null || code == null)
+		return;
+	nativeCompilationImageDigest(image, imageDigest[..]);
+	for (uint index = 0; index < interfaceDigest.length; index++)
+	{
+		interfaceDigest[index] = '0';
+		interfaceKey[index] = '0';
+	}
+	IoError error = default;
+	if (FileSystem.exists(receipt))
+		FileSystem.deleteFile(receipt, catch error);
+	if (error != default)
+		return;
+	nuint length;
+	const byte* bytes = image.getBytes(out length);
+	if (writeBuildOutput(code, { .elements = bytes, .length = length }, out error, cancellation) != OK)
+		return;
+	if (metadata != null)
+	{
+		string path = joinBuildFilePath(cache.directory, "interface.wir") finally delete;
+		bytes = metadata.getBytes(out length);
+		if (path == null || writeBuildOutput(path, { .elements = bytes, .length = length }, out error, cancellation) != OK)
+			return;
+		nativeCompilationImageDigest(metadata, interfaceDigest[..]);
+		if (fingerprintNativeInterface(cache.result.compilation.metadata, interfaceKey[..], out cache.result.nativeSharedScopes))
+		{
+			for (uint index = 0; index < interfaceKey.length; index++)
+				cache.result.nativeInterface[index] = interfaceKey[index];
+			cache.result.nativeInterfaceKnown = true;
+		}
+		else
+			for (uint index = 0; index < interfaceKey.length; index++)
+				interfaceKey[index] = '0';
+	}
+	string record = new $"{cache.key[..]}\n{imageDigest[..]}\n{interfaceDigest[..]}\n{interfaceKey[..]}\n{entry}\n{cache.result.nativeSharedScopes}" finally delete;
+	if (record != null)
+	{
+		const char[] text = record;
+		writeBuildOutput(receipt, { .elements = (const byte*)text.elements, .length = text.length }, out error, cancellation);
+	}
+}
+
+inline string UNKNOWN_NATIVE_INTERFACE = "0000000000000000000000000000000000000000000000000000000000000000";
+
+bool fingerprintNativeInterface(CampMetadataArtifact* metadata, char[] destination, out escaped char[] scopes, within allocator)
+{
+	scopes = default;
+	byte[] source = default;
+	finally { delete source; }
+	Table<ProjectSharedTypeUse> uses = default;
+	finally releaseProjectSharedTypes(&uses);
+	ProjectSharedTypeScan scan = { &uses, allocator, OK };
+	CampMetadataSourceOptions options = { CampMetadataSourceLevel.EXPORT, false, 0, 0, true, true };
+	options.observeSharedType = (CampMetadataSharedTypeUse)(fn*)observeProjectSharedType;
+	options.sharedTypeContext = &scan;
+	CampMetadataSourceResult projection = createCampMetadataSourceOpened(metadata.metadataReader(), out source, options);
+	Wstn::Sha256* digest = Wstn::Sha256.begin() finally delete;
+	if (!projection.succeeded() || scan.status != OK || digest == null)
+		return false;
+	appendNativeInterfaceProjection(digest, { .elements = (const char*)source.elements, .length = source.length });
+	Wstn::Sha256Digest identity;
+	digest.finish(out identity);
+	copyCampNativeDigestHex(&identity, destination);
+	nuint length = 0;
+	for (uint use = 0; use < uses.count; use++)
+		length += uses.at(use).name.length + 1;
+	if (length == 0)
+		return true;
+	char[] names = new char[length];
+	if (names.elements == null)
+		return false;
+	nuint offset = 0;
+	for (uint use = 0; use < uses.count; use++)
+	{
+		const char[] name = uses.at(use).name;
+		name.copyTo<char>(names[offset..offset + name.length]);
+		offset += name.length;
+		names[offset++] = '\n';
+	}
+	scopes = (escaped char[])names;
+	return true;
+}
+
+internal OperationStatus keepNativeSharedScopes(ProjectProvider* provider, const char[] scopes, within allocator)
+{
+	ProjectSharedTypeScan scan = { &provider.sharedTypes, allocator, OK };
+	for (nuint start = 0; start < scopes.length;)
+	{
+		nuint end = start;
+		while (end < scopes.length && scopes[end] != '\n')
+			end++;
+		if (end == start || end == scopes.length)
+			return INCOMPATIBLE;
+		const char[] name = scopes[start..end];
+		observeProjectSharedType(&scan, { .elements = (const byte*)name.elements, .length = name.length }, 0);
+		start = end + 1;
+	}
+	return scan.status;
+}
+
+void nativeCompilationImageDigest(const Wstn::WirModuleImage* image, char[] destination)
+{
+	if (formatProjectBuildImageIdentity(image, destination))
+		return;
+	nuint length;
+	const byte* bytes = image.getBytes(out length);
+	Wstn::Sha256Digest digest;
+	Wstn::digestText((const char*)bytes, length, out digest);
+	copyCampNativeDigestHex(&digest, destination);
+}
+
+internal bool fingerprintNativeLink(const char[] tree, const Wstn::AotNativeLinkInput[] links,
+	const ProjectNativeLinkCheck* validation, char[] destination, within allocator)
+{
+	if (tree.length == 0)
+		return false;
+	Wstn::Sha256* digest = Wstn::Sha256.begin() finally delete;
+	if (digest == null)
+		return false;
+	appendProjectBuildText(digest, tree);
+	foreach (ProjectNativeProvider provider in validation.providers)
+		digest.append(provider.publication.bytes[..].elements, provider.publication.bytes.length);
+	foreach (Wstn::AotNativeLinkInput link in links)
+	{
+		const char[] path = { .elements = link.path.bytes, .length = link.path.length };
+		appendProjectBuildText(digest, path);
+		bool named = false;
+		foreach (ProjectNativeProvider provider in validation.providers)
+			named = named || (provider.link != null && provider.link.compareTo(path, configured(OS_WINDOWS)) == 0);
+		if (named)
+			continue;
+		string file = new $"{path}" finally delete;
+		fixed char[64] identity;
+		if (file == null || !digestNativePublication(file, identity[..]))
+			return false;
+		appendProjectBuildText(digest, identity[..]);
+	}
+	Wstn::Sha256Digest hash;
+	digest.finish(out hash);
+	copyCampNativeDigestHex(&hash, destination);
+	return true;
+}
+
+internal bool digestPublishedNativeOutput(BuildResult* result, const char[] name,
+	ProjectNativeLinkCheck* validation, const char[] expected, char[] digest, within allocator)
+{
+	if (result.artifact == BuildArtifact.EXECUTABLE)
+	{
+		if (validation.target.factEnabled("OS_WINDOWS") && validation.providers.length != 0)
+		{
+			string folder = buildFileParentPath(result.product) finally delete;
+			uint detailLength = result.detailLength;
+			bool complete = folder != null && checkPublishedWindowsRuntimes(validation, folder);
+			result.detailLength = detailLength;
+			if (!complete)
+				return false;
+		}
+		return digestNativePublication(result.product, digest);
+	}
+	if (result.artifact != BuildArtifact.SHARED_LIBRARY)
+		return false;
+	string folder = buildFileParentPath(result.product) finally delete;
+	string path = folder == null ? null : new $"{folder}/{name}.shared.wir" finally delete;
+	if (path == null)
+		return false;
+	CheckedProjectPublication* checked = new CheckedProjectPublication();
+	finally { delete checked; }
+	if (checked == null || !validation.target.copyConfigurationFingerprint(checked.target[..].elements, checked.target.length))
+		return false;
+	if (!result.nativeInterfaceKnown)
+	{
+		BuildBinaryReadResult read = readBuildBinaryFile(path);
+		if (read.status != OK)
+			return false;
+		checked.companion = Wstn::adoptWirImage(read.bytes);
+		if (checked.companion == null)
+		{
+			delete read.bytes;
+			return false;
+		}
+	}
+	char[] ownedName = new char[name.length] finally delete;
+	if (ownedName.elements == null)
+		return false;
+	name.copyTo<char>(ownedName);
+	ProjectProvider source = {
+		.path = (escaped string)path, .name = (escaped char[])ownedName,
+		.image = checked.companion, .exportedView = true,
+	};
+	uint detailLength = result.detailLength;
+	OperationStatus outcome = prepareProjectNativeProvider(&checked.files, &source, validation.target, name, result,
+		true, result.nativeInterfaceKnown ? expected : "");
+	result.detailLength = detailLength;
+	if (outcome != OK)
+		return false;
+	checked.files.source = null;
+	copyCampNativeDigestHex(&checked.files.publication, digest);
+	delete result.checkedPublication;
+	result.checkedPublication = checked;
+	checked = null;
+	return true;
+}
+
+internal bool cachedNativeCompanionMatches(string path, const byte[] header, const char[] manifest, within allocator)
+{
+	const char[] expectedCompanion = default;
+	const char[] expectedHeader = default;
+	for (nuint start = 0; start < manifest.length;)
+	{
+		nuint end = start;
+		while (end < manifest.length && manifest[end] != '\n')
+			end++;
+		const char[] line = manifest[start..end];
+		if (line.length == 75 && line[..11].compareTo("companion: ") == 0)
+			expectedCompanion = line[11..];
+		if (line.length > 72 && line[..8].compareTo("header: ") == 0 && line[line.length - 65] == '\t')
+			expectedHeader = line[line.length - 64..];
+		if (expectedCompanion.length != 0 && expectedHeader.length != 0)
+			break;
+		start = end < manifest.length ? end + 1 : end;
+	}
+	if (expectedCompanion.length != 64 || expectedHeader.length != 64)
+		return false;
+	Wstn::Sha256Digest digest;
+	Wstn::digestText((const char*)header.elements, header.length, out digest);
+	fixed char[64] identity;
+	copyCampNativeDigestHex(&digest, identity[..]);
+	if (identity[..].compareTo(expectedHeader) != 0)
+		return false;
+
+	IoError error = default;
+	FileHandle file = FileHandle.open(path, READ, OPEN_EXISTING, SHARE_READ, catch error);
+	if (error != default)
+		return false;
+	finally file.close();
+	ulong length = file.getLength(catch error);
+	// The current Waystone WIR format has a fixed 92-byte header.
+	fixed byte[92] prefix;
+	if (error != default || length < prefix.length || !readNativeIdentityBytes(file, prefix[..]))
+		return false;
+	Wstn::PublishedWirImageIdentity image;
+	if (Wstn::probeWirImage(prefix[..], length, default, out image) != Wstn::WirImageProbeStatus.NEEDS_DIRECTORY
+		|| image.directoryOffset != prefix.length)
+		return false;
+	byte[] directory = new byte[(nuint)image.directorySize] finally delete;
+	if (directory.elements == null || !readNativeIdentityBytes(file, directory))
+		return false;
+	Wstn::WirImageProbeStatus status = Wstn::probeWirImage(prefix[..], length, directory, out image);
+	if (!image.metadataOnly || (status != Wstn::WirImageProbeStatus.OK
+		&& status != Wstn::WirImageProbeStatus.INVALID_BUILD_RECORD))
+		return false;
+	image.storedHash[..].copyTo<byte>(digest.bytes[..]);
+	copyCampNativeDigestHex(&digest, identity[..]);
+	return identity[..].compareTo(expectedCompanion) == 0;
+}
+
+bool readNativeIdentityBytes(FileHandle file, byte[] bytes)
+{
+	IoError error = default;
+	nuint received = 0;
+	while (error == default && received < bytes.length)
+	{
+		nuint count;
+		file.read(bytes[received..], out count, catch error);
+		if (count == 0)
+			return false;
+		received += count;
+	}
+	return error == default;
+}

@@ -7,7 +7,13 @@ export escaped class BuildResult
 {
 	escaped Compilation* compilation;
 	escaped MetadataArtifact* cachedImage;
+	escaped Wstn::WirModuleImage* cachedNativeImage;
+	escaped MetadataArtifact* cachedNativeMetadata;
 	escaped ProjectProviderSet* cachedProviders;
+	escaped CheckedProjectPublication* checkedPublication;
+	fixed char[64] nativeInterface;
+	bool nativeInterfaceKnown;
+	escaped char[] nativeSharedScopes;
 	escaped CompilerDiagnosticSet* errors;
 	escaped string product;
 	escaped CompilerServiceCore* service;
@@ -32,10 +38,19 @@ export escaped class BuildResult
 		{
 			delete this.compilation;
 			delete this.cachedImage;
+			delete this.cachedNativeImage;
+			delete this.cachedNativeMetadata;
 			delete this.cachedProviders;
+			delete this.checkedPublication;
+			delete this.nativeSharedScopes;
 			this.compilation = null;
 			this.cachedImage = null;
+			this.cachedNativeImage = null;
+			this.cachedNativeMetadata = null;
 			this.cachedProviders = null;
+			this.checkedPublication = null;
+			this.nativeInterfaceKnown = false;
+			this.nativeSharedScopes = default;
 			this.reused = false;
 			if (this.errors == null)
 				this.errors = projectCancellationDiagnostics();
@@ -51,7 +66,11 @@ export escaped class BuildResult
 		{
 			delete this.compilation;
 			delete this.cachedImage;
+			delete this.cachedNativeImage;
+			delete this.cachedNativeMetadata;
 			delete this.cachedProviders;
+			delete this.checkedPublication;
+			delete this.nativeSharedScopes;
 			delete this.errors;
 			delete this.product;
 		}
@@ -83,6 +102,8 @@ export escaped class BuildResult
 	/// Borrows the compiled root image until this result is released.
 	export const Wstn::WirModuleImage* getRootImage(const this)
 	{
+		if (this.cachedNativeImage != null)
+			return this.cachedNativeImage;
 		if (this.cachedImage != null)
 			return this.cachedImage.getImage();
 		if (this.compilation == null)
@@ -130,7 +151,7 @@ internal escaped BuildResult* buildCapturedProject(const Project* project, const
 	ProjectBuildObserver observer, out OperationStatus status, uint providerDepth = 0,
 	const ProjectHostModulePlan* inheritedModuleTargets = null, PortableBuildMemo* inheritedMemo = null,
 	ProjectDebugLocals* debugLocals = null, BuildGraph* debugDocuments = null,
-	CancellationToken* cancellation = null, within allocator)
+	CancellationToken* cancellation = null, NativeToolchainSelection* toolchain = null, within allocator)
 {
 	BuildResult* result = new BuildResult();
 	status = RESOURCE_LIMIT;
@@ -173,15 +194,22 @@ internal escaped BuildResult* buildCapturedProject(const Project* project, const
 	else if (result.cTree)
 		status = publishProjectCTree(project, options, result, observer, cancellation);
 	else
-		status = publishCapturedProject(project, options, result, observer, providerDepth, cancellation);
+	{
+		NativeToolchainSelection* local = (toolchain == null ? new NativeToolchainSelection() : null) finally delete;
+		status = publishCapturedProject(project, options, result, observer, providerDepth, cancellation,
+			toolchain == null ? local : toolchain);
+	}
 	result.outcome = status;
+	if (status != OK && !result.portable && !result.cTree && result.product != null)
+		invalidateNativePublication(result.product);
 	if (status == CANCELLED)
 		result.addCancellationDiagnostic();
 	return result;
 }
 
 OperationStatus publishCapturedProject(const Project* project, const BuildOptions* options, BuildResult* result,
-	ProjectBuildObserver observer, uint providerDepth, CancellationToken* cancellation, within Allocator* allocator)
+	ProjectBuildObserver observer, uint providerDepth, CancellationToken* cancellation, NativeToolchainSelection* toolchain,
+	within Allocator* allocator)
 {
 	BuildModuleDescriptor root = project.graph.getModule(project.rootModule);
 	ProjectDescription description = project.describe();
@@ -218,27 +246,44 @@ OperationStatus publishCapturedProject(const Project* project, const BuildOption
 	OperationStatus status;
 	CompilerDiagnosticSet* diagnostics;
 	const Wstn::WaystoneTargetContext* context = (escaped const Wstn::WaystoneTargetContext*)borrowResolvedTargetWaystoneContext(selected);
-	observeProjectBuild(observer, root.name, ProjectBuildPhase.COMPILE, true);
 	ProjectCompilationOptions compilation = { .artifact = artifact, .observer = observer, .cancellation = cancellation,
 		.verify = project.verifyOutput || (options != null && options.verify), .native = true,
 		.target = { platformName, variants.choices[..variants.count] },
 		.nativeMetadataTarget = artifact == BuildArtifact.EXECUTABLE ? null : context, .providerTarget = context,
-		.providerProfile = profile, .providerDepth = providerDepth, .rebuildProviders = options != null && options.rebuild };
-	result.compilation = compileCapturedProject(project, out status, out diagnostics, compilation);
-	result.errors = diagnostics;
-	if (status != OK)
-		return status;
-	const Wstn::WirModuleImage* image = result.compilation.programImage();
-	if (image == null)
-		return INCOMPLETE;
+		.providerProfile = profile, .providerDepth = providerDepth, .nativeToolchain = toolchain,
+		.rebuildProviders = options != null && options.rebuild };
 	const char[] requestedOutput = options == null ? default : options.output;
 	const char[] suffix = variants.suffix[..variants.suffixLength];
 	status = resolveCampNativeOutput(project, selected, root.name, platformName, profile, artifact, requestedOutput, out result.product, suffix);
 	if (status != OK)
 		return status;
+	NativeCompilationCache cache = { .result = result };
+	FileHandle compilationLock;
+	bool cacheOpen = openNativeCompilationCache(result.product, out cache.directory, out compilationLock);
+	finally
+	{
+		compilationLock.close();
+		delete cache.directory;
+	}
+	result.compilation = compileCapturedProject(project, out status, out diagnostics, compilation, cacheOpen ? &cache : null);
+	result.errors = diagnostics;
+	if (status != OK)
+		return status;
+	const Wstn::WirModuleImage* image = result.getRootImage();
+	if (image == null)
+		return INCOMPLETE;
+	const Wstn::WirModuleImage* metadata = null;
+	ProjectProviderSet* providers = result.cachedProviders;
+	uint entry = cache.entry;
+	if (result.compilation != null)
+	{
+		metadata = result.compilation.metadata == null ? null : result.compilation.metadata.getImage();
+		providers = result.compilation.providers;
+		entry = result.compilation.entryFunction();
+	}
+	else if (result.cachedNativeMetadata != null)
+		metadata = result.cachedNativeMetadata.getImage();
 
-	const Wstn::WirModuleImage* metadata = result.compilation.metadata == null
-		? null : result.compilation.metadata.getImage();
 	// An explicit executable name affects publication, not the project's generated C or objects.
 	string intermediateOutput = null;
 	finally { delete intermediateOutput; }
@@ -264,17 +309,59 @@ OperationStatus publishCapturedProject(const Project* project, const BuildOption
 	ProjectNativeBuild build = { .consumer = &consumer, .target = context, .catalog = project.core.borrowWaystoneCatalog(),
 		.platform = platformName, .directory = project.projectDirectory(), .profile = profile,
 		.rebuild = options != null && options.rebuild, .identity = project.core.buildIdentity(), .observer = observer,
-		.cancellation = cancellation,
+		.cancellation = cancellation, .toolchain = toolchain,
 		.hasVariants = variants.count != 0,
 		.workDirectoryCollision = workDirectoryCollision,
-		.intermediateOutput = intermediateOutput };
+		.intermediateOutput = intermediateOutput, .compileKey = cache.keyed ? cache.key[..] : default,
+		.compilationDirectory = cache.directory,
+		.probeOnly = result.cachedNativeImage != null && artifact != BuildArtifact.STATIC_LIBRARY };
 	if (projectRequestCancelled(cancellation))
 		return CANCELLED;
-	status = publishProjectSharedPackages(&build, result.compilation.providers, result);
+	status = publishProjectSharedPackages(&build, providers, result);
 	if (status != OK)
 		return status;
-	return publishProjectNativeImage(&build, root.name, image, metadata, result.compilation.providers,
-		result.compilation.entryFunction(), result);
+	status = publishProjectNativeImage(&build, root.name, image, metadata, providers, entry, result);
+	if (build.probeOnly && status == INCOMPLETE)
+	{
+		build.probeOnly = false;
+		if (artifact == BuildArtifact.SHARED_LIBRARY)
+		{
+			status = loadCachedProjectPrivateImages(project, &compilation, result);
+			if (status != OK)
+				return status;
+			providers = result.cachedProviders;
+		}
+		status = publishProjectNativeImage(&build, root.name, image, metadata, providers, entry, result);
+	}
+	if (status == OK && cache.keyed && result.cachedNativeImage == null
+		&& (result.errors == null || result.errors.count() == 0))
+		recordNativeCompilation(&cache, image, metadata, entry, cancellation);
+	return status;
+}
+
+OperationStatus loadCachedProjectPrivateImages(const Project* project, const ProjectCompilationOptions* options,
+	BuildResult* result, within Allocator* allocator)
+{
+	OperationStatus status;
+	CompilerDiagnosticSet* failure = null;
+	Project* scope = null;
+	finally delete scope;
+	if (projectHasSharedReferences(project.graph))
+	{
+		scope = captureProjectLinkageScope(project, options.providerTarget, out status, out failure, project.rootModule);
+		if (scope != null)
+			project = scope;
+	}
+	else
+		status = OK;
+	if (status == OK)
+		status = loadProjectPrivateStaticImages(project, options, &result.cachedProviders, out failure);
+	if (failure != null)
+	{
+		delete result.errors;
+		result.errors = failure;
+	}
+	return status;
 }
 
 internal struct ProjectNativeBuild
@@ -288,7 +375,11 @@ internal struct ProjectNativeBuild
 	const char[] identity;
 	ProjectBuildObserver observer;
 	CancellationToken* cancellation;
+	NativeToolchainSelection* toolchain;
 	const char[] intermediateOutput;
+	const char[] compileKey;
+	string compilationDirectory;
+	bool probeOnly;
 	bool hasVariants;
 	bool workDirectoryCollision;
 	// The root build's own native libraries and runtime directories; null for a build with none to name.
@@ -323,13 +414,23 @@ internal OperationStatus publishProjectNativeImage(const ProjectNativeBuild* bui
 		if (provider.metadataOnly || provider.sharedPackage)
 		{
 			uint row = nativeCount++;
-			status = prepareProjectNativeProvider(&native[row], provider, build.target, name, result);
+			if (!build.probeOnly && provider.image == null)
+			{
+				status = materializeProviderProjection(provider);
+				if (status != OK)
+					return status;
+			}
+			bool borrow = build.probeOnly || provider.checkedPublication == null || provider.checkedPublication.files.image != null;
+			status = prepareProjectNativeProvider(&native[row], provider, build.target, name, result, borrow, "");
 			if (status != OK)
 				return status;
-			status = campNativeDeliveryStatus(native[row].manifest.addSharedProvider(delivery,
-				campNativeDeliveryText(provider.name), native[row].image));
-			if (status != OK)
-				return status;
+			if (!build.probeOnly)
+			{
+				status = campNativeDeliveryStatus(native[row].manifest.addSharedProvider(delivery,
+					campNativeDeliveryText(provider.name), native[row].image));
+				if (status != OK)
+					return status;
+			}
 			runtimePaths[row] = (escaped)campNativeDeliveryText(native[row].directory);
 			headerModules[row] = (escaped)campNativeDeliveryText(provider.name);
 			if (native[row].link != null)
@@ -376,7 +477,7 @@ internal OperationStatus publishProjectNativeImage(const ProjectNativeBuild* bui
 	ProjectNativeLinkCheck validation = { native[..nativeCount], build.target, name, result, allocator, OK };
 	fixed char[64] fingerprint;
 	observeProjectBuild(build.observer, name, ProjectBuildPhase.FINGERPRINT, true);
-	bool cacheTree = nativeCount == 0 && fingerprintNativeCTree(build, image, providers, name, entry, result.artifact, fingerprint[..]);
+	bool cacheTree = fingerprintNativeCTree(build, image, providers, name, entry, result.artifact, fingerprint[..]);
 	observeProjectBuild(build.observer, name, ProjectBuildPhase.FINGERPRINT, false);
 	return publishCampNativeProduct(delivery, build, result, metadata, links[..linkCount], &validation, name,
 		cacheTree ? fingerprint[..] : default);
@@ -399,8 +500,11 @@ bool fingerprintNativeCTree(const ProjectNativeBuild* build, const Wstn::WirModu
 	appendProjectBuildNumber(digest, entry);
 	appendProjectBuildNumber(digest, (uint)artifact);
 	digest.append(target[..].elements, target.length);
-	appendNativeCTreeImage(digest, image);
-	for (uint index = 0; providers != null && index < providers.visibleCount(); index++)
+	if (build.compileKey.length != 0)
+		appendProjectBuildText(digest, build.compileKey);
+	else
+		appendNativeCTreeImage(digest, image);
+	for (uint index = 0; build.compileKey.length == 0 && providers != null && index < providers.visibleCount(); index++)
 	{
 		ProjectProvider* provider = providers.visibleAt(index);
 		if (provider.apiOnly || provider.apiReference)
@@ -408,6 +512,9 @@ bool fingerprintNativeCTree(const ProjectNativeBuild* build, const Wstn::WirModu
 		appendProjectBuildText(digest, provider.name);
 		appendNativeCTreeImage(digest, provider.image);
 	}
+	if (build.consumer != null)
+		for (uint index = 0; index < build.consumer.runtimeDirectoryCount; index++)
+			appendProjectBuildText(digest, build.consumer.runtimeDirectories[index].of(build.consumer.text[..]));
 	Wstn::Sha256Digest key;
 	digest.finish(out key);
 	copyCampNativeDigestHex(&key, destination);
@@ -534,6 +641,58 @@ OperationStatus publishCampNativeProduct(Wstn::AotDeliveryRequest* delivery, con
 	string product = joinBuildFilePath(stage, buildFileName(result.product)) finally delete;
 	if (tree == null || work == null || product == null)
 		return RESOURCE_LIMIT;
+	fixed char[64] context = default;
+	fixed char[64] toolEnvironment = default;
+	bool reuseObjects = cached && fingerprintProjectNativeObjects(build, cacheKey[..], context[..], toolEnvironment[..]);
+	// Each published executable has its own receipt, even when it shares intermediates.
+	string receipt = (build.compilationDirectory != null ? joinBuildFilePath(build.compilationDirectory, "publication.stamp")
+		: sharedIntermediates && build.intermediateOutput.compareTo(result.product) != 0
+			? new $"{root}/p/{outputKey[..CAMP_NATIVE_CACHE_KEY_LENGTH]}.stamp"
+			: joinBuildFilePath(root, "publication.stamp")) finally delete;
+	fixed char[64] linkKey;
+	bool checkPublication = cached && receipt != null && reuseObjects
+		&& result.artifact != BuildArtifact.STATIC_LIBRARY
+		&& fingerprintNativeLink(fingerprint, links, validation, linkKey[..]);
+	NativePublicationDecision publication = { .result = result, .name = name, .validation = validation,
+		.receipt = receipt, .project = linkKey[..], .environment = context[..], .mayReuse = build.probeOnly };
+	Wstn::AotNativePublicationProbe observePublication = (const char[] toolchain) =>
+	{
+		if (build.toolchain != null && toolchain.length != 0 && toolchain.length <= build.toolchain.identity.length)
+		{
+			toolchain.copyTo<char>(build.toolchain.identity[..]);
+			toolEnvironment[..].copyTo<char>(build.toolchain.environment[..]);
+			build.toolchain.length = (uint)toolchain.length;
+		}
+		return within (allocator) decideNativePublication(&publication, toolchain);
+	};
+	Wstn::AotNativePublicationProbe publicationProbe = checkPublication ? observePublication : default;
+	Wstn::AotNativeCancellationProbe pollCancellation = () => projectRequestCancelled(build.cancellation);
+	Wstn::AotNativeCancellationProbe cancellation = build.cancellation == null ? default : pollCancellation;
+	if (build.probeOnly)
+	{
+		if (build.workDirectoryCollision || !checkPublication || !FileSystem.exists(receipt))
+			return INCOMPLETE;
+		// The empty staging directory lets Waystone check the selected compiler without a C tree.
+		// A receipt miss restarts with the full set of private inputs and the normal tree path.
+		Wstn::AotNativeTreeOptions probe = {
+			.treeDirectory = campNativeDeliveryText(stage), .workDirectory = campNativeDeliveryText(work),
+			.outputPath = campNativeDeliveryText(product), .optimize = build.profile == BuildProfile.RELEASE,
+		};
+		observeProjectBuild(build.observer, name, ProjectBuildPhase.NATIVE_PREPARATION, true);
+		NativeToolchainSelection* selected = build.toolchain;
+		if (selected != null && selected.length != 0 && selected.environment[..].compareTo(toolEnvironment[..]) == 0)
+			decideNativePublication(&publication, selected.identity[..selected.length]);
+		else
+			delivery.buildNativeTreeCancellable(build.target, &probe, default, publicationProbe, cancellation);
+		observeProjectBuild(build.observer, name, ProjectBuildPhase.NATIVE_PREPARATION, false);
+		if (projectRequestCancelled(build.cancellation))
+			return CANCELLED;
+		if (!publication.reused)
+			return INCOMPLETE;
+		result.reused = true;
+		observeProjectBuild(build.observer, name, ProjectBuildPhase.UP_TO_DATE, true);
+		return OK;
+	}
 	// Keep the generated sources at a stable path for the compiler's object receipts.
 	observeProjectBuild(build.observer, name, ProjectBuildPhase.CACHED_NATIVE_IMAGE, true);
 	bool reusedTree = cached && !build.rebuild && fingerprint.length != 0
@@ -593,8 +752,6 @@ OperationStatus publishCampNativeProduct(Wstn::AotDeliveryRequest* delivery, con
 		appendCompilerCatalogDiagnostic(&result.errors.store, BUILD_ARTIFACT_WORK_DIRECTORY);
 		return FAILED;
 	}
-	fixed char[64] context = default;
-	bool reuseObjects = cached && fingerprintProjectNativeObjects(build, cacheKey[..], context[..]);
 	Wstn::AotNativeTreeOptions nativeOptions = {
 		.treeDirectory = campNativeDeliveryText(tree),
 		.workDirectory = campNativeDeliveryText(work),
@@ -624,18 +781,9 @@ OperationStatus publishCampNativeProduct(Wstn::AotDeliveryRequest* delivery, con
 			observeProjectBuild(build.observer, name, ProjectBuildPhase.NATIVE_PREPARATION, true);
 	};
 	Wstn::AotNativeGroupCommandSink commandObserver = build.observer == default ? default : observeCommand;
-	// Reuse the intermediate files, but verify each published executable independently.
-	string receipt = (sharedIntermediates && build.intermediateOutput.compareTo(result.product) != 0
-		? new $"{root}/p/{outputKey[..CAMP_NATIVE_CACHE_KEY_LENGTH]}.stamp" : joinBuildFilePath(root, "publication.stamp")) finally delete;
-	NativePublicationDecision publication = { .artifact = result.product, .receipt = receipt, .project = fingerprint,
-		.environment = context[..], .mayReuse = reusedTree };
-	bool checkPublication = receipt != null && reuseObjects && fingerprint.length != 0 && result.artifact == BuildArtifact.EXECUTABLE
-		&& links.length == 0 && validation.providers.length == 0;
-	Wstn::AotNativePublicationProbe probePublication = (const char[] toolchain) =>
-		within (allocator) decideNativePublication(&publication, toolchain);
-	Wstn::AotNativePublicationProbe publicationProbe = checkPublication ? probePublication : default;
-	Wstn::AotNativeCancellationProbe pollCancellation = () => projectRequestCancelled(build.cancellation);
-	Wstn::AotNativeCancellationProbe cancellation = build.cancellation == null ? default : pollCancellation;
+	publication.mayReuse = reusedTree && !build.rebuild;
+	if (receipt != null && !checkPublication)
+		FileSystem.deleteFile(receipt, catch error);
 	Wstn::AotNativeTreeResult built = delivery.buildNativeTreeCancellable(build.target, &nativeOptions,
 		commandObserver, publicationProbe, cancellation);
 	if (activeCommands == 0)
@@ -656,30 +804,39 @@ OperationStatus publishCampNativeProduct(Wstn::AotDeliveryRequest* delivery, con
 		observeProjectBuild(build.observer, name, ProjectBuildPhase.UP_TO_DATE, true);
 		return OK;
 	}
+	OperationStatus status = OK;
+	fixed char[64] digest;
+	bool record = publication.known && (result.artifact != BuildArtifact.EXECUTABLE
+		|| digestNativePublication(product, digest[..]));
 	if (result.artifact != BuildArtifact.EXECUTABLE)
-		return publishProjectNativeLibrary(delivery, build.target, name, tree, stage, parent, product,
-			&built, result, metadata, out retainStage);
-	if (result.artifact == BuildArtifact.EXECUTABLE && build.target.factEnabled("OS_WINDOWS")
-		&& validation.providers.length != 0)
-		return publishProjectWindowsRuntimes(validation, stage, parent, product, out retainStage);
-	FileSystem.moveFile(product, result.product, true, catch error);
-	if (error != default)
+		status = publishProjectNativeLibrary(delivery, build.target, name, tree, stage, parent, product,
+			&built, result, metadata, record ? digest[..] : default, out retainStage);
+	else if (build.target.factEnabled("OS_WINDOWS") && validation.providers.length != 0)
+		status = publishProjectWindowsRuntimes(validation, stage, parent, product, out retainStage);
+	else
 	{
-		result.fileError = error;
-		return FAILED;
+		error = default;
+		FileSystem.moveFile(product, result.product, true, catch error);
+		if (error != default)
+		{
+			result.fileError = error;
+			status = FAILED;
+		}
 	}
-	if (publication.known)
+	if (status == OK && record)
 	{
-		fixed char[64] digest;
-		if (digestNativePublication(result.product, digest[..]))
-			writeProjectBuildReceipt(receipt, "camp-native-publication 1\n", publication.key[..], digest[..], out error);
+		if (projectRequestCancelled(build.cancellation))
+			return CANCELLED;
+		writeProjectBuildReceipt(receipt, "camp-native-publication 1\n", publication.key[..], digest[..], out error);
 	}
-	return OK;
+	return status;
 }
 
 struct NativePublicationDecision
 {
-	string artifact;
+	BuildResult* result;
+	const char[] name;
+	ProjectNativeLinkCheck* validation;
 	string receipt;
 	const char[] project;
 	const char[] environment;
@@ -691,6 +848,12 @@ struct NativePublicationDecision
 
 bool decideNativePublication(NativePublicationDecision* decision, const char[] toolchain, within allocator)
 {
+	if (toolchain.length == 0)
+	{
+		IoError ignored = default;
+		FileSystem.deleteFile(decision.receipt, catch ignored);
+		return false;
+	}
 	Wstn::Sha256* digest = Wstn::Sha256.begin() finally delete;
 	if (digest == null)
 		return false;
@@ -702,16 +865,53 @@ bool decideNativePublication(NativePublicationDecision* decision, const char[] t
 	digest.finish(out key);
 	copyCampNativeDigestHex(&key, decision.key[..]);
 	decision.known = true;
-	if (!decision.mayReuse)
-		return false;
 	fixed char[64] expected;
 	fixed char[64] actual;
-	decision.reused = readProjectBuildReceipt(decision.receipt, "camp-native-publication 1\n", decision.key[..], expected[..])
-		&& digestNativePublication(decision.artifact, actual[..]) && actual[..].compareTo(expected[..]) == 0;
+	decision.reused = decision.mayReuse
+		&& readProjectBuildReceipt(decision.receipt, "camp-native-publication 1\n", decision.key[..], expected[..])
+		&& digestPublishedNativeOutput(decision.result, decision.name, decision.validation, expected[..], actual[..])
+		&& actual[..].compareTo(expected[..]) == 0;
+	if (!decision.reused)
+	{
+		delete decision.result.checkedPublication;
+		decision.result.checkedPublication = null;
+		IoError ignored = default;
+		FileSystem.deleteFile(decision.receipt, catch ignored);
+	}
 	return decision.reused;
 }
 
-bool digestNativePublication(string path, char[] destination, within allocator)
+internal void invalidateNativePublication(const char[] product, bool clearCompilation = false, within allocator)
+{
+	string parent = buildFileParentPath(product) finally delete;
+	if (parent == null)
+		return;
+	fixed char[64] key;
+	hashCampNativeIdentity(product, key[..]);
+	string path = new $"{parent}/.cache/{key[..CAMP_NATIVE_CACHE_KEY_LENGTH]}/publication.stamp" finally delete;
+	if (path != null)
+	{
+		IoError ignored = default;
+		FileSystem.deleteFile(path, catch ignored);
+	}
+	string native = new $"{parent}/.cache/n{key[..CAMP_NATIVE_CACHE_KEY_LENGTH]}/publication.stamp" finally delete;
+	if (native != null)
+	{
+		IoError ignored = default;
+		FileSystem.deleteFile(native, catch ignored);
+	}
+	if (clearCompilation)
+	{
+		string compiled = new $"{parent}/.cache/n{key[..CAMP_NATIVE_CACHE_KEY_LENGTH]}/compilation.stamp" finally delete;
+		if (compiled != null)
+		{
+			IoError ignored = default;
+			FileSystem.deleteFile(compiled, catch ignored);
+		}
+	}
+}
+
+internal bool digestNativePublication(string path, char[] destination, within allocator)
 {
 	BuildBinaryReadResult input = readBuildBinaryFile(path);
 	finally delete input.bytes;
@@ -727,7 +927,17 @@ bool digestNativePublication(string path, char[] destination, within allocator)
 	return true;
 }
 
-bool fingerprintProjectNativeObjects(const ProjectNativeBuild* build, const char[] outputKey, char[] destination, within allocator)
+internal escaped class NativeToolchainSelection
+{
+	fixed char[64] environment;
+	fixed char[4096] identity;
+	uint length;
+
+	internal NativeToolchainSelection(within this.allocator) { }
+}
+
+bool fingerprintProjectNativeObjects(const ProjectNativeBuild* build, const char[] outputKey, char[] destination,
+	char[] toolEnvironment, within allocator)
 {
 	fixed char[4096] current = default;
 	nuint length = Env.getCurrentDirectory(buffer: current[..]);
@@ -740,9 +950,8 @@ bool fingerprintProjectNativeObjects(const ProjectNativeBuild* build, const char
 	char[] value = new char[32768] finally delete;
 	if (hash == null || value.elements == null)
 		return false;
-	const char[] domain = "camp project objects 2";
+	const char[] domain = "camp project objects 3";
 	hash.append((const byte*)domain.elements, domain.length);
-	hash.append((const byte*)outputKey.elements, outputKey.length);
 	hash.append(target.elements, target.length);
 	appendProjectBuildNumber(hash, (uint)build.profile);
 	byte separator = 0;
@@ -756,6 +965,9 @@ bool fingerprintProjectNativeObjects(const ProjectNativeBuild* build, const char
 		hash.append(&separator, 1);
 	}
 	Wstn::Sha256Digest digest;
+	hash.finish(out digest);
+	copyCampNativeDigestHex(&digest, toolEnvironment);
+	hash.append((const byte*)outputKey.elements, outputKey.length);
 	hash.finish(out digest);
 	copyCampNativeDigestHex(&digest, destination);
 	return true;

@@ -13,9 +13,12 @@ internal struct ProjectNativeProvider
 	escaped string[] enabled;
 	escaped Wstn::NativeManifest* manifest;
 	Wstn::Sha256Digest publication;
+	bool borrowed;
 
 	internal void release(within allocator)
 	{
+		if (this.borrowed)
+			return;
 		delete this.manifest;
 		delete this.link;
 		delete this.library;
@@ -28,13 +31,47 @@ internal struct ProjectNativeProvider
 	}
 }
 
+internal escaped class CheckedProjectPublication
+{
+	ProjectNativeProvider files;
+	escaped Wstn::WirModuleImage* companion;
+	fixed byte[32] target;
+
+	internal CheckedProjectPublication(within this.allocator) { }
+
+	internal ~CheckedProjectPublication()
+	{
+		within (this.allocator)
+		{
+			this.files.release();
+			delete this.companion;
+		}
+	}
+}
+
 internal OperationStatus prepareProjectNativeProvider(ProjectNativeProvider* native, ProjectProvider* source,
-	const Wstn::WaystoneTargetContext* target, const char[] consumer, BuildResult* result, within allocator)
+	const Wstn::WaystoneTargetContext* target, const char[] consumer, BuildResult* result,
+	bool borrowPublication, const char[] producerReceipt, within allocator)
 {
 	// The compilation keeps this provider until the synchronous native build returns.
 	native.source = (escaped ProjectProvider*)source;
 	if (!source.exportedView || source.apiOnly)
 		return INCOMPLETE;
+	if (borrowPublication && source.checkedPublication != null)
+	{
+		fixed byte[32] fingerprint;
+		const char[] actual = { .elements = (const char*)fingerprint[..].elements, .length = fingerprint.length };
+		const char[] expected = { .elements = (const char*)source.checkedPublication.target[..].elements,
+			.length = fingerprint.length };
+		if (target.copyConfigurationFingerprint(fingerprint[..].elements, fingerprint.length)
+			&& actual.compareTo(expected) == 0)
+		{
+			*native = source.checkedPublication.files;
+			native.source = (escaped ProjectProvider*)source;
+			native.borrowed = true;
+			return OK;
+		}
+	}
 	string path = source.publication == null ? source.path : source.publication;
 	native.image = source.companion == null ? source.image : source.companion;
 	const char[] name = source.name;
@@ -56,11 +93,14 @@ internal OperationStatus prepareProjectNativeProvider(ProjectNativeProvider* nat
 	}
 	if (native.manifestPath == null || native.header == null || native.library == null)
 		return RESOURCE_LIMIT;
-	OperationStatus status = collectSettledNativeFlags(native.image, out native.enabled);
-	if (status != OK)
-		return status == RESOURCE_LIMIT ? status
-			: refuseProjectNativeProvider(result, path, "the delivered interface has invalid settled flags");
-	return checkProjectNativeProvider(native, target, consumer, result, true);
+	if (producerReceipt.length == 0)
+	{
+		OperationStatus status = collectSettledNativeFlags(native.image, out native.enabled);
+		if (status != OK)
+			return status == RESOURCE_LIMIT ? status
+				: refuseProjectNativeProvider(result, path, "the delivered interface has invalid settled flags");
+	}
+	return checkProjectNativeProvider(native, target, consumer, result, true, producerReceipt);
 }
 
 internal OperationStatus collectSettledNativeFlags(const Wstn::WirModuleImage* image, out escaped string[] enabled,
@@ -109,7 +149,8 @@ internal OperationStatus collectSettledNativeFlags(const Wstn::WirModuleImage* i
 }
 
 internal OperationStatus checkProjectNativeProvider(ProjectNativeProvider* native,
-	const Wstn::WaystoneTargetContext* target, const char[] consumer, BuildResult* result, bool initial, within allocator)
+	const Wstn::WaystoneTargetContext* target, const char[] consumer, BuildResult* result, bool initial,
+	const char[] producerReceipt, within allocator)
 {
 	BuildBinaryReadResult record = readBuildBinaryFile(native.manifestPath);
 	finally delete record.bytes;
@@ -118,14 +159,21 @@ internal OperationStatus checkProjectNativeProvider(ProjectNativeProvider* nativ
 			: refuseProjectNativeProvider(result, native.manifestPath, "cannot read the shared manifest");
 	Wstn::Sha256Digest identity;
 	Wstn::digestText((const char*)record.bytes.elements, record.bytes.length, out identity);
+	if (producerReceipt.length != 0)
+	{
+		fixed char[64] digest;
+		copyCampNativeDigestHex(&identity, digest[..]);
+		if (digest[..].compareTo(producerReceipt) != 0)
+			return INCOMPATIBLE;
+	}
 	if (!initial)
 		for (nuint index = 0; index < identity.bytes.length; index++)
 			if (identity.bytes[index] != native.publication.bytes[index])
 				return refuseProjectNativeProvider(result, native.manifestPath, "the shared manifest changed during the build");
 	Wstn::NativeManifest* manifest = native.manifest;
+	const char[] text = { .elements = (const char*)record.bytes.elements, .length = record.bytes.length };
 	if (initial)
 	{
-		const char[] text = { .elements = (const char*)record.bytes.elements, .length = record.bytes.length };
 		Wstn::NativeManifestStatus opened;
 		native.manifest = Wstn::NativeManifest.open(text, out opened);
 		manifest = native.manifest;
@@ -169,6 +217,8 @@ internal OperationStatus checkProjectNativeProvider(ProjectNativeProvider* nativ
 			return file.status == RESOURCE_LIMIT ? file.status
 				: refuseProjectNativeProvider(result, path, "cannot read a shared publication file");
 		owned[loaded++].bytes = file.bytes;
+		if (producerReceipt.length != 0 && !manifest.matchesFile(index, file.bytes))
+			return INCOMPATIBLE;
 		files[index] = (escaped Wstn::NativePublicationFile){ name, file.bytes.elements, (uint)file.bytes.length };
 		if (initial && fileRole.compareTo(windows ? "import-library" : "shared-library") == 0)
 		{
@@ -176,6 +226,11 @@ internal OperationStatus checkProjectNativeProvider(ProjectNativeProvider* nativ
 			if (native.link == null)
 				return RESOURCE_LIMIT;
 		}
+	}
+	if (producerReceipt.length != 0)
+	{
+		string companion = native.source.publication == null ? native.source.path : native.source.publication;
+		return cachedNativeCompanionMatches(companion, header.bytes, text) ? OK : INCOMPATIBLE;
 	}
 	Wstn::NativePublicationCheck check = {
 		.companion = native.image, .target = target, .moduleName = campNativeDeliveryText(native.source.name),
@@ -226,7 +281,7 @@ internal bool validateProjectNativeLinks(void* context)
 		for (uint index = 0; index < validation.providers.length; index++)
 		{
 			validation.status = checkProjectNativeProvider(&validation.providers[index], validation.target,
-				validation.consumer, validation.result, false);
+				validation.consumer, validation.result, false, "");
 			if (validation.status != OK)
 				return false;
 		}
@@ -465,7 +520,7 @@ internal OperationStatus buildNativeProjectReference(const Project* project, con
 		return status;
 	}
 	BuildResult* result = buildCapturedProject(child, options, request.observer, out status, request.providerDepth + 1,
-		cancellation: request.cancellation) finally delete;
+		cancellation: request.cancellation, toolchain: request.nativeToolchain) finally delete;
 	if (status != OK)
 	{
 		if (result != null)
@@ -484,12 +539,50 @@ internal OperationStatus buildNativeProjectReference(const Project* project, con
 	within (providers.allocator)
 	{
 		ProjectProvider provider = { .path = new $"{directory}/{name}.shared.wir", .buildPath = new $"{reference}" };
-		status = provider.path == null || provider.buildPath == null ? RESOURCE_LIMIT : openProjectProvider(&provider, request.verify);
+		if (result.checkedPublication != null)
+		{
+			provider.checkedPublication = result.checkedPublication;
+			result.checkedPublication = null;
+			provider.image = provider.checkedPublication.companion;
+			provider.checkedPublication.companion = null;
+		}
+		bool useSelectedInterface = result.nativeInterfaceKnown && !request.verify && !portableRuntime;
+		status = RESOURCE_LIMIT;
+		if (provider.path != null && provider.buildPath != null)
+		{
+			if (provider.checkedPublication != null && provider.image == null && useSelectedInterface)
+			{
+				provider.name = copyProviderMetadataText({ .elements = (const byte*)name.elements, .length = name.length });
+				provider.metadataOnly = true;
+				provider.exportedView = true;
+				provider.settledConfiguration = true;
+				status = provider.name.elements == null ? RESOURCE_LIMIT
+					: keepNativeSharedScopes(&provider, result.nativeSharedScopes);
+			}
+			else
+				status = openProjectProvider(&provider, request.verify);
+		}
+		if (status == OK && useSelectedInterface)
+		{
+			delete provider.interfaceIdentity;
+			provider.interfaceIdentity = copyProviderMetadataText({
+				.elements = (const byte*)result.nativeInterface[..].elements, .length = result.nativeInterface.length });
+			if (provider.interfaceIdentity.elements == null)
+				status = RESOURCE_LIMIT;
+		}
 		if (status == OK)
 		{
 			// Native delivery uses the producer's direct dependencies when staging its runtime files.
-			provider.dependencies = result.compilation.providers;
-			result.compilation.providers = null;
+			if (result.compilation != null)
+			{
+				provider.dependencies = result.compilation.providers;
+				result.compilation.providers = null;
+			}
+			else
+			{
+				provider.dependencies = result.cachedProviders;
+				result.cachedProviders = null;
+			}
 			if (portableRuntime)
 				status = keepProjectRuntimeNativePublication(&provider, request.providerTarget, project.moduleName(), result);
 			if (status == OK)
@@ -515,7 +608,7 @@ OperationStatus keepProjectRuntimeNativePublication(ProjectProvider* provider,
 		return OK;
 	ProjectNativeProvider native = default;
 	finally native.release();
-	OperationStatus status = prepareProjectNativeProvider(&native, provider, target, consumer, diagnostics);
+	OperationStatus status = prepareProjectNativeProvider(&native, provider, target, consumer, diagnostics, false, "");
 	if (status != OK)
 		return status;
 	provider.runtimeLibrary = joinBuildFilePath(native.directory, native.library);
