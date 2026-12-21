@@ -38,3 +38,6 @@ powershell -File tools/build-extension-fixtures.ps1 -Architecture x64
 On Windows, pass `x64` or `x86`. The script locates the Visual Studio C tools
 and configures its own child environment. Both scripts default to `x64` and
 write to `bin/fixtures/<architecture>/`.
+
+The scripts also build `camp-catalog`, which Camp's target, semantics,
+metadata and service tests load through the public catalog builder.

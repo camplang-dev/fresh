@@ -47,7 +47,7 @@ if ($childEnvironment["VSCMD_ARG_TGT_ARCH"] -ne $Architecture) {
 }
 New-Item -ItemType Directory -Force -Path $outputRoot | Out-Null
 
-$names = @("valid", "wrong-abi", "truncated", "missing-callback", "callback-failure", "malicious-count", "wrong-host", "missing-entrypoint")
+$names = @("valid", "wrong-abi", "truncated", "missing-callback", "callback-failure", "malicious-count", "wrong-host", "missing-entrypoint", "camp-catalog")
 for ($index = 0; $index -lt $names.Count; $index++) {
 	$name = $names[$index]
 	$compile = New-Object System.Diagnostics.ProcessStartInfo

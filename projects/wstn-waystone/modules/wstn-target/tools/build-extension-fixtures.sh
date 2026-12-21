@@ -15,7 +15,7 @@ esac
 output_root="$module_root/bin/fixtures/$architecture"
 mkdir -p "$output_root"
 
-names=(valid wrong-abi truncated missing-callback callback-failure malicious-count wrong-host missing-entrypoint)
+names=(valid wrong-abi truncated missing-callback callback-failure malicious-count wrong-host missing-entrypoint camp-catalog)
 for index in "${!names[@]}"; do
 	cc -std=c11 "${flags[@]}" -DWSTN_FIXTURE_KIND="$index" \
 		"$source_file" -o "$output_root/${names[$index]}.$suffix"

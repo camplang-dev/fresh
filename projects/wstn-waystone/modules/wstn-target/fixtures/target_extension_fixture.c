@@ -75,12 +75,39 @@ static uint32_t fixture_invoke_ffi(uint32_t plan_key, const void *request, void 
 	return 4;
 }
 
+#if WSTN_FIXTURE_KIND == 8
+enum
+{
+	fixture_fact = 1,
+	fixture_type_spec = 2,
+	fixture_call_spec = 3,
+	fixture_type_behavior = 7,
+	fixture_qualifier = 11,
+	fixture_pointer_only = 1,
+	fixture_no_op = 0x40000000,
+	fixture_require_const = 1,
+	fixture_forbid_volatile = 8
+};
+
+static const WstnFixtureEntity fixture_entities[] = {
+	{ sizeof(WstnFixtureEntity), fixture_fact, "EXT_FIXTURE", sizeof("EXT_FIXTURE") - 1, NULL, 0, NULL, 0, 0, 0 },
+	{ sizeof(WstnFixtureEntity), fixture_type_spec, "_fixture_type", sizeof("_fixture_type") - 1, NULL, 0, NULL, 0, 4101, 0 },
+	{ sizeof(WstnFixtureEntity), fixture_call_spec, "_fixture_call", sizeof("_fixture_call") - 1, NULL, 0, NULL, 0, 4102, 0 },
+	{ sizeof(WstnFixtureEntity), fixture_type_spec, "_fixture_const", sizeof("_fixture_const") - 1,
+		"OS_WINDOWS", sizeof("OS_WINDOWS") - 1, NULL, 0, 4103, fixture_pointer_only },
+	{ sizeof(WstnFixtureEntity), fixture_type_behavior, "_fixture_const", sizeof("_fixture_const") - 1,
+		NULL, 0, "OS_WINDOWS", sizeof("OS_WINDOWS") - 1, 4104, fixture_no_op },
+	{ sizeof(WstnFixtureEntity), fixture_qualifier, "_fixture_const", sizeof("_fixture_const") - 1,
+		"OS_WINDOWS", sizeof("OS_WINDOWS") - 1, NULL, 0, 0, fixture_require_const | fixture_forbid_volatile },
+};
+#else
 static const WstnFixtureEntity fixture_entities[] = {
 	{ sizeof(WstnFixtureEntity), 1, "EXT_FIXTURE", 11, NULL, 0, NULL, 0, 1, 0 },
 	{ sizeof(WstnFixtureEntity), 2, "_fixture", 8, NULL, 0, NULL, 0, 2, 0 },
 	{ sizeof(WstnFixtureEntity), 3, "_fixturecall", 12, NULL, 0, NULL, 0, 3, 0 },
 	{ sizeof(WstnFixtureEntity), 4, "fixture-target", 14, NULL, 0, NULL, 0, 4, 0 },
 };
+#endif
 
 #if WSTN_FIXTURE_KIND != 7
 WSTN_EXPORT uint32_t Wstn_registerTargetExtension(
@@ -95,10 +122,13 @@ WSTN_EXPORT uint32_t Wstn_registerTargetExtension(
 	descriptor->host_architecture = WSTN_FIXTURE_KIND == 6
 		? (WSTN_HOST_ARCH == 3u ? 2u : 3u)
 		: WSTN_HOST_ARCH;
-	descriptor->identity = "ext.fixture.valid";
-	descriptor->identity_length = 17;
+	static const char catalog_identity[] = "camp.target.fixture";
+	static const char fixture_identity[] = "ext.fixture.valid";
+	descriptor->identity = WSTN_FIXTURE_KIND == 8 ? catalog_identity : fixture_identity;
+	descriptor->identity_length = WSTN_FIXTURE_KIND == 8 ? sizeof(catalog_identity) - 1 : sizeof(fixture_identity) - 1;
 	descriptor->entities = fixture_entities;
-	descriptor->entity_count = WSTN_FIXTURE_KIND == 5 ? UINT32_MAX : 4;
+	descriptor->entity_count = WSTN_FIXTURE_KIND == 5 ? UINT32_MAX
+		: (uint32_t)(sizeof(fixture_entities) / sizeof(fixture_entities[0]));
 	descriptor->probe = WSTN_FIXTURE_KIND == 3
 		? NULL
 		: (void (*)(void))(WSTN_FIXTURE_KIND == 4 ? fixture_fail : fixture_ok);
