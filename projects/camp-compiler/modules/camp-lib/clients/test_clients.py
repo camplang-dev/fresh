@@ -5,6 +5,8 @@ Run after building the Release libraries on a Unix host. By default, use the
 standard-library image from the compiler's installation.
 """
 import argparse
+from contextlib import ExitStack
+import fcntl
 import os
 from pathlib import Path
 import shutil
@@ -58,6 +60,19 @@ def check_native_cache(root, dist, rpath, campc, client_env):
     if objects() != first:
         raise RuntimeError("An unchanged request recompiled its native objects.")
 
+    locks = list(cache.glob("*/lock"))
+    if not locks:
+        raise RuntimeError("The cold request did not create native cache locks.")
+    with ExitStack() as owners:
+        for lock in locks:
+            owner = owners.enter_context(lock.open("rb"))
+            fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        subprocess.run([client], cwd=cache_root, env=env, check=True)
+        if objects() != first:
+            raise RuntimeError("A request changed cached objects while another process held the cache lock.")
+        if any(output.glob(".camp-native-*")):
+            raise RuntimeError("A request left its private staging files after using a busy cache.")
+
     refresh_env = {**env, "CAMP_TEST_REFRESH_NATIVE_OBJECTS": "1"}
     subprocess.run([client], cwd=cache_root, env=refresh_env, check=True)
     updated = objects()
@@ -80,7 +95,7 @@ def check_native_cache(root, dist, rpath, campc, client_env):
         cwd=cache_root, env=env, check=True,
     )
     subprocess.run([camp_client], cwd=cache_root, env=env, check=True)
-    print("Cold, warm, forced and concurrent cache checks and the manifest-only Camp client passed.")
+    print("Cold, warm, busy-cache, forced and concurrent checks and the manifest-only Camp client passed.")
 
 
 def check_project_run(root, dist, rpath, campc, env):
