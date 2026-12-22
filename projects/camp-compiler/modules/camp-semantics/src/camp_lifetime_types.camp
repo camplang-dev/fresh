@@ -1,7 +1,52 @@
 namespace Camp;
 
-/// Most anchors one lifetime fact or annotation names.
-internal inline uint SEMANTIC_LIFETIME_ANCHOR_CAPACITY = 4;
+/// Anchors a lifetime fact holds itself; a larger set continues in its body's anchor pool.
+internal inline uint SEMANTIC_LIFETIME_INLINE_ANCHORS = 4;
+
+/// One anchor beyond a fact's inline ones. A link is never changed once made, so copies of a fact share it.
+internal struct SemanticLifetimeAnchorLink
+{
+	uint anchor;
+	/// The address of the link before this one; zero for the first.
+	nuint previous;
+}
+
+/// Owns the links of one body's lifetime facts, which live no longer than it does.
+/// @remarks A fact holds a link's address as a number: with a pointer field every fact would take part in lifetime
+/// checking, and reading one would need the pool.
+internal struct SemanticLifetimeAnchorPool
+{
+	Table<nuint> links;
+	Allocator* allocator;
+
+	/// Returns the address of a new link after [previous], or zero when there is no memory for one.
+	internal nuint link(uint anchor, nuint previous)
+	{
+		within (this.allocator)
+		{
+			SemanticLifetimeAnchorLink* added = new SemanticLifetimeAnchorLink();
+			if (added == null) return 0;
+			added.anchor = anchor;
+			added.previous = previous;
+			if (!this.links.append((nuint)added))
+			{
+				delete added;
+				return 0;
+			}
+			return (nuint)added;
+		}
+	}
+
+	internal void release()
+	{
+		within (this.allocator)
+		{
+			for (uint index = 0; index < this.links.count; index++)
+				delete (escaped SemanticLifetimeAnchorLink*)*this.links.at(index);
+			this.links.release();
+		}
+	}
+}
 
 /// Classifies the lifetime relation of a pointer-bearing value or slot.
 public enum SemanticLifetimeKind
@@ -59,9 +104,8 @@ public struct SemanticLifetimeAnnotation
 {
 	SemanticLifetimeKind kind;
 	uint anchorCount;
-	/// The anchors in written order: 1-based parameter positions, with
-	/// `SEMANTIC_CONSTOF_THIS_ANCHOR` for the receiver.
-	fixed uint[SEMANTIC_LIFETIME_ANCHOR_CAPACITY] anchors;
+	/// The anchors as a set: bit `position - 1` for each 1-based parameter position, and the last bit for the receiver.
+	fixed uint[4] anchorWords;
 
 	/// Reports whether the declaration writes a lifetime here.
 	public bool written() => this.kind != SemanticLifetimeKind.NONE;
@@ -69,32 +113,81 @@ public struct SemanticLifetimeAnnotation
 	public SemanticLifetimeKind getKind() => this.kind;
 	/// Returns the number of written anchors.
 	public uint getAnchorCount() => this.anchorCount;
-	/// Returns the written anchor at [index]: a 1-based parameter position or the receiver anchor.
-	public uint getAnchor(uint index) => index < this.anchorCount ? this.anchors[index] : 0;
+	/// Returns the written anchor at [index] in parameter order, the receiver last: a 1-based parameter position or the
+	/// receiver anchor.
+	public uint getAnchor(uint index)
+	{
+		uint seen = 0;
+		for (uint word = 0; index < this.anchorCount && word < 4; word++)
+		{
+			uint bits = this.anchorWords[word];
+			for (uint bit = 0; bits != 0; bit++)
+			{
+				if ((bits & 1) != 0 && seen++ == index)
+				{
+					uint position = word * 32 + bit;
+					return position == 127 ? SEMANTIC_CONSTOF_THIS_ANCHOR : position + 1;
+				}
+				bits >>= 1;
+			}
+		}
+		return 0;
+	}
+
+	/// Reports whether the set lists [anchor].
+	internal bool contains(uint anchor)
+	{
+		uint bit = semanticLifetimeAnchorBit(anchor);
+		return bit < 128 && (this.anchorWords[bit / 32] & (1u << (int)(bit % 32))) != 0;
+	}
+
+	/// Adds [anchor] when it is not listed yet; false when the set cannot name it.
+	internal bool include(uint anchor)
+	{
+		uint bit = semanticLifetimeAnchorBit(anchor);
+		if (bit >= 128) return false;
+		if (!this.contains(anchor))
+		{
+			this.anchorWords[bit / 32] |= 1u << (int)(bit % 32);
+			this.anchorCount++;
+		}
+		return true;
+	}
+
+	internal void clearAnchors()
+	{
+		this.anchorCount = 0;
+		for (uint word = 0; word < 4; word++)
+			this.anchorWords[word] = 0;
+	}
+
+	internal bool sameAnchors(SemanticLifetimeAnnotation other)
+	{
+		for (uint word = 0; word < 4; word++)
+			if (this.anchorWords[word] != other.anchorWords[word]) return false;
+		return true;
+	}
+
+	internal uint anchorHash()
+	{
+		uint result = 2166136261;
+		for (uint word = 0; word < 4; word++) result = (result ^ this.anchorWords[word]) * 16777619;
+		return result;
+	}
 }
 
-/// Normalizes a callable relation by parameter position: a bare scoped input is the default,
-/// and an anchor union has no ordering or repeated members.
+/// The bit of an annotation's set that stands for [anchor]; 128 when there is none.
+internal uint semanticLifetimeAnchorBit(uint anchor) => anchor == SEMANTIC_CONSTOF_THIS_ANCHOR ? 127
+	: anchor != 0 && anchor <= 127 ? anchor - 1 : 128;
+
+/// Normalizes a callable relation by parameter position: a bare scoped input is the default.
 internal SemanticLifetimeAnnotation semanticCanonicalCallableLifetime(
 	SemanticLifetimeAnnotation annotation, bool parameter)
 {
 	if (annotation.kind == SemanticLifetimeKind.NONE
 		|| parameter && annotation.kind == SemanticLifetimeKind.SCOPED && annotation.anchorCount == 0)
 		return default;
-	SemanticLifetimeAnnotation result = default;
-	result.kind = annotation.kind;
-	for (uint index = 0; index < annotation.anchorCount; index++)
-	{
-		uint anchor = annotation.anchors[index];
-		uint position = 0;
-		while (position < result.anchorCount && result.anchors[position] < anchor) position++;
-		if (position < result.anchorCount && result.anchors[position] == anchor) continue;
-		for (uint move = result.anchorCount; move > position; move--)
-			result.anchors[move] = result.anchors[move - 1];
-		result.anchors[position] = anchor;
-		result.anchorCount++;
-	}
-	return result;
+	return annotation;
 }
 
 internal bool semanticCallableLifetimesEqual(SemanticLifetimeAnnotation[] first,
@@ -105,8 +198,7 @@ internal bool semanticCallableLifetimesEqual(SemanticLifetimeAnnotation[] first,
 	{
 		if (first[index].kind != second[index].kind || first[index].anchorCount != second[index].anchorCount)
 			return false;
-		for (uint anchor = 0; anchor < first[index].anchorCount; anchor++)
-			if (first[index].anchors[anchor] != second[index].anchors[anchor]) return false;
+		if (!first[index].sameAnchors(second[index])) return false;
 	}
 	return true;
 }
@@ -121,9 +213,7 @@ internal bool semanticCallableLifetimeHasAnchor(SemanticTypeSystem* types, Seman
 	if (relation.kind != SemanticLifetimeKind.SCOPED || relation.anchorCount != 0
 		|| slot != 0 && !callable.isOutParameter(slot - 1))
 	{
-		for (uint index = 0; index < relation.anchorCount; index++)
-			if (relation.anchors[index] == anchor) return true;
-		return false;
+		return relation.contains(anchor);
 	}
 	if (anchor == SEMANTIC_CONSTOF_THIS_ANCHOR)
 		return callable.kind == SemanticTypeKind.DELEGATE || callable.kind == SemanticTypeKind.ONCE;
@@ -160,10 +250,7 @@ internal bool semanticCallableLifetimeAnnotationsEqual(SemanticTypeSystem* types
 		&& (slot == 0 || to.isOutParameter(slot - 1));
 	if (!bareLeft && !bareRight)
 	{
-		if (left.anchorCount != right.anchorCount) return false;
-		for (uint index = 0; index < left.anchorCount; index++)
-			if (left.anchors[index] != right.anchors[index]) return false;
-		return true;
+		return left.sameAnchors(right);
 	}
 	uint count = from.componentCount > to.componentCount ? from.componentCount : to.componentCount;
 	for (uint anchor = 1; anchor <= count; anchor++)
@@ -196,7 +283,7 @@ internal bool semanticRemapCallableLifetime(SemanticTypeSystem* types,
 	result.kind = source.kind;
 	for (uint index = 0; index < source.anchorCount; index++)
 	{
-		uint anchor = source.anchors[index];
+		uint anchor = source.getAnchor(index);
 		if (anchor == SEMANTIC_CONSTOF_THIS_ANCHOR)
 		{
 			if (!semanticAppendCallableLifetimeAnchor(&result, receiver)) return false;
@@ -225,12 +312,7 @@ internal bool semanticRemapCallableLifetime(SemanticTypeSystem* types,
 
 bool semanticAppendCallableLifetimeAnchor(SemanticLifetimeAnnotation* annotation, uint anchor)
 {
-	if (anchor == 0) return false;
-	for (uint index = 0; index < annotation.anchorCount; index++)
-		if (annotation.anchors[index] == anchor) return true;
-	if (annotation.anchorCount == SEMANTIC_LIFETIME_ANCHOR_CAPACITY) return false;
-	annotation.anchors[annotation.anchorCount++] = anchor;
-	return true;
+	return anchor != 0 && annotation.include(anchor);
 }
 
 /// Remaps a stored callable's result and each parameter relation into caller-owned storage.
@@ -259,25 +341,67 @@ internal struct SemanticLifetimeFact
 	uint arrayParameter;
 	uint anchorCount;
 	/// Tagged anchors: see `semanticLifetimeLocalAnchor` and `SEMANTIC_LIFETIME_THIS`.
-	fixed uint[SEMANTIC_LIFETIME_ANCHOR_CAPACITY] anchors;
+	fixed uint[SEMANTIC_LIFETIME_INLINE_ANCHORS] anchors;
+	/// The last of the anchors past the inline ones; meaningful only when [anchorCount] exceeds them.
+	nuint overflow;
 
 	/// Reports whether the fact carries any lifetime knowledge.
 	internal bool present() => this.kind != SemanticLifetimeKind.NONE;
 
+	/// Returns the anchor at [index], in the order the anchors were added.
+	internal uint anchorAt(uint index)
+	{
+		if (index >= this.anchorCount) return 0;
+		if (index < SEMANTIC_LIFETIME_INLINE_ANCHORS) return this.anchors[index];
+		SemanticLifetimeAnchorLink* link = (SemanticLifetimeAnchorLink*)this.overflow;
+		for (uint back = this.anchorCount - 1 - index; back != 0; back--)
+			link = (SemanticLifetimeAnchorLink*)link.previous;
+		return link.anchor;
+	}
+
 	/// Reports whether the fact lists [anchor].
 	internal bool hasAnchor(uint anchor)
 	{
-		for (uint index = 0; index < this.anchorCount; index++)
+		for (uint index = 0; index < this.anchorCount && index < SEMANTIC_LIFETIME_INLINE_ANCHORS; index++)
 			if (this.anchors[index] == anchor)
 				return true;
+		nuint address = this.overflow;
+		for (uint index = SEMANTIC_LIFETIME_INLINE_ANCHORS; index < this.anchorCount; index++)
+		{
+			SemanticLifetimeAnchorLink* link = (SemanticLifetimeAnchorLink*)address;
+			if (link.anchor == anchor)
+				return true;
+			address = link.previous;
+		}
 		return false;
 	}
 
-	/// Adds [anchor] when it is not listed yet and there is room.
-	internal void addAnchor(uint anchor)
+	/// Adds [anchor] when it is not listed yet. Past the inline anchors it goes into [anchorPool].
+	internal void addAnchor(uint anchor, SemanticLifetimeAnchorPool* anchorPool)
 	{
-		if (this.anchorCount < SEMANTIC_LIFETIME_ANCHOR_CAPACITY && !this.hasAnchor(anchor))
+		if (this.hasAnchor(anchor))
+			return;
+		if (this.anchorCount < SEMANTIC_LIFETIME_INLINE_ANCHORS)
+		{
 			this.anchors[this.anchorCount++] = anchor;
+			return;
+		}
+		nuint added = anchorPool.link(anchor,
+			this.anchorCount == SEMANTIC_LIFETIME_INLINE_ANCHORS ? 0 : this.overflow);
+		// Without memory the anchor is left out, as other body records are.
+		if (added == 0)
+			return;
+		this.overflow = added;
+		this.anchorCount++;
+	}
+
+	/// Takes the anchors of [source].
+	internal void copyAnchors(SemanticLifetimeFact source)
+	{
+		this.anchorCount = source.anchorCount;
+		for (uint index = 0; index < SEMANTIC_LIFETIME_INLINE_ANCHORS; index++)
+			this.anchors[index] = source.anchors[index];
+		this.overflow = source.overflow;
 	}
 
 	internal bool stackAllocated() =>
@@ -321,7 +445,10 @@ internal SemanticLifetimeFact semanticLifetimeMake(
 	fact.kind = kind;
 	fact.origin = origin;
 	if (anchor != 0)
-		fact.addAnchor(anchor);
+	{
+		fact.anchors[0] = anchor;
+		fact.anchorCount = 1;
+	}
 	return fact;
 }
 
@@ -330,7 +457,8 @@ internal SemanticLifetimeFact semanticLifetimeMake(
 /// union of the scoped anchors.
 internal SemanticLifetimeFact semanticLifetimeCombineRetained(
 	SemanticLifetimeFact[] facts,
-	uint count)
+	uint count,
+	SemanticLifetimeAnchorPool* anchorPool)
 {
 	bool any = false;
 	bool anyScoped = false;
@@ -351,7 +479,7 @@ internal SemanticLifetimeFact semanticLifetimeCombineRetained(
 			allHeld = allHeld && (fact.origin & (uint)SemanticLifetimeOrigin.HELD_CONTENT) != 0;
 			anyScoped = true;
 			for (uint anchor = 0; anchor < fact.anchorCount; anchor++)
-				result.addAnchor(fact.anchors[anchor]);
+				result.addAnchor(fact.anchorAt(anchor), anchorPool);
 			result.origin |= fact.origin;
 		}
 	}
@@ -371,7 +499,7 @@ internal SemanticLifetimeFact semanticLifetimeCombineRetained(
 	for (uint index = 0; index < count; index++)
 		if (facts[index].kind == SemanticLifetimeKind.UNSCOPED)
 			for (uint anchor = 0; anchor < facts[index].anchorCount; anchor++)
-				result.addAnchor(facts[index].anchors[anchor]);
+				result.addAnchor(facts[index].anchorAt(anchor), anchorPool);
 	return result;
 }
 
@@ -392,7 +520,7 @@ internal bool semanticLifetimeOutlives(SemanticLifetimeFact actual, SemanticLife
 	if (actual.kind == SemanticLifetimeKind.UNSCOPED && actual.anchorCount == 0)
 		return true;
 	for (uint index = 0; index < required.anchorCount; index++)
-		if (!actual.hasAnchor(required.anchors[index]))
+		if (!actual.hasAnchor(required.anchorAt(index)))
 			return false;
 	return actual.kind == SemanticLifetimeKind.SCOPED || actual.kind == SemanticLifetimeKind.UNSCOPED;
 }
