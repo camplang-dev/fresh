@@ -147,6 +147,116 @@ bool selectWirAotNativeConvention(WirImageView image, TargetContext* target,
 	return selector.selectFunctionConvention(arms, first, out convention) == WirPredicateEvaluationStatus.TRUE;
 }
 
+// Opens a selected shared library to read its exports. A provider delivers its import library (`name.lib`) to the link,
+// and the DLL it stands for is `name.dll` beside it.
+ToolchainLibrary* openWirAotSelectedLibrary(TargetAotText value, ToolchainArchitecture architecture,
+	out ToolchainLibraryStatus status, within Allocator* allocator)
+{
+	TargetAotText inspected = value;
+	fixed char[1024] sibling = default;
+	if (inspected.length > 4 && inspected.length < sibling.length && inspected.bytes != null
+		&& (inspected.bytes[inspected.length - 4] == '.')
+		&& (inspected.bytes[inspected.length - 3] == 'l' || inspected.bytes[inspected.length - 3] == 'L')
+		&& (inspected.bytes[inspected.length - 2] == 'i' || inspected.bytes[inspected.length - 2] == 'I')
+		&& (inspected.bytes[inspected.length - 1] == 'b' || inspected.bytes[inspected.length - 1] == 'B'))
+	{
+		for (nuint at = 0; at < inspected.length - 3; at++)
+			sibling[at] = inspected.bytes[at];
+		sibling[inspected.length - 3] = 'd';
+		sibling[inspected.length - 2] = 'l';
+		sibling[inspected.length - 1] = 'l';
+		inspected = { &sibling[0], inspected.length };
+	}
+	return ToolchainLibrary.open(inspected, architecture, out status);
+}
+
+// Whether the C driver's own CRT supplies the library on Windows, so that no selected DLL stands for it.
+bool isWirAotDriverLibrary(TargetAotText value)
+{
+	return sameAotText(value, { "c", 1 }) || sameAotText(value, { "m", 1 });
+}
+
+/// The symbols of the imported native globals that one of the selected shared libraries exports. Windows declares
+/// those globals `dllimport` and no others: data in a static library or an object file is a plain `extern`.
+/// - targets: The target the libraries are for.
+/// - names: The symbols, which borrow the images. The caller deletes the array.
+/// - count: How many of [names] are set.
+/// @remarks A library that cannot be opened exports nothing here; the native build reports it.
+public TargetAotStatus findWirAotSharedData(const WirAotPortableInput[] images, const TargetAotInput[] inputs,
+	ToolchainTargetSet* targets, out TargetAotText[] names, out uint count, within Allocator* allocator)
+{
+	ToolchainArchitecture architecture;
+	findWirAotNativeProfile(targets, out architecture);
+	names = default;
+	count = 0;
+	WirAotInspectedLibrary[] libraries = new WirAotInspectedLibrary[inputs.length + 1] {};
+	finally
+	{
+		for (nuint index = 0; libraries.elements != null && index < libraries.length; index++)
+			delete libraries[index].library;
+		delete libraries;
+	}
+	if (libraries.elements == null)
+		return RESOURCE_LIMIT;
+	bool inspected = false;
+	for (nuint imageIndex = 0; imageIndex < images.length; imageIndex++)
+	{
+		// A provider's native library was compiled when it was built.
+		if (images[imageIndex].nativeProvider.present)
+			continue;
+		const byte[] bytes = { .elements = images[imageIndex].image.bytes, .length = images[imageIndex].image.length };
+		WirReadResult read = readWirImage(bytes);
+		WirSectionView imports = default;
+		if (!read.succeeded() || !read.image.findSection(IMPORTS, out imports))
+			continue;
+		WirAotStringTable strings = default;
+		finally releaseWirAotStringTable(&strings);
+		if (!readWirAotStringTable(bytes, &strings))
+			return RESOURCE_LIMIT;
+		const byte[] records = imports.payload();
+		for (uint index = 0; index < imports.entryCount(); index++)
+		{
+			nuint offset = (nuint)index * WIR_IMPORT_RECORD_SIZE;
+			if ((WirImportSource)records[offset + 5] != NATIVE_LIBRARY || (WirSymbolKind)records[offset + 4] != SYMBOL_GLOBAL)
+				continue;
+			if (!inspected)
+			{
+				inspected = true;
+				for (nuint input = 0; input < inputs.length; input++)
+				{
+					if (inputs[input].kind != TargetAotInputKind.SHARED_LIBRARY
+						|| inputs[input].availability == INTERPRETER_ONLY || isWirAotDriverLibrary(inputs[input].value))
+						continue;
+					ToolchainLibraryStatus status = default;
+					libraries[input].library = openWirAotSelectedLibrary(inputs[input].value, architecture, out status);
+					if (status == ToolchainLibraryStatus.RESOURCE_LIMIT)
+						return RESOURCE_LIMIT;
+				}
+			}
+			TargetAotText symbol = wirAotNativeImportString(&strings, readAotU32(records, offset + 28));
+			TargetAotText library = wirAotNativeImportString(&strings, readAotU32(records, offset + 20));
+			bool unqualified = sameAotText(library, { "__wstn_unqualified", 18 });
+			bool exported = false;
+			for (nuint input = 0; input < inputs.length && !exported; input++)
+				exported = libraries[input].library != null
+					&& (unqualified || sameAotText(library, inputs[input].logicalName))
+					&& libraries[input].library.hasSymbol(symbol);
+			if (!exported)
+				continue;
+			if (names.elements == null)
+			{
+				names = new TargetAotText[AOT_NATIVE_SYMBOL_CAPACITY] {};
+				if (names.elements == null)
+					return RESOURCE_LIMIT;
+			}
+			if (count == names.length)
+				return RESOURCE_LIMIT;
+			names[count++] = symbol;
+		}
+	}
+	return OK;
+}
+
 internal TargetAotStatus prepareWirAotNativeImports(WirAotNativeImports* set, WirAotNativePublication* publication,
 	const WirAotPortableInput[] images, TargetContext* target, const TargetAotInput[] inputs,
 	ToolchainArchitecture architecture, bool linkStaticProviders, within Allocator* allocator)
@@ -170,24 +280,7 @@ internal TargetAotStatus prepareWirAotNativeImports(WirAotNativeImports* set, Wi
 			|| inputs[index].availability == INTERPRETER_ONLY)
 			continue;
 		ToolchainLibraryStatus status = default;
-		// Exports are read from the DLL. A provider delivers its import library (`name.lib`) to the link, and the DLL
-		// it stands for is `name.dll` beside it.
-		TargetAotText inspected = inputs[index].value;
-		fixed char[1024] sibling = default;
-		if (inspected.length > 4 && inspected.length < sibling.length && inspected.bytes != null
-			&& (inspected.bytes[inspected.length - 4] == '.')
-			&& (inspected.bytes[inspected.length - 3] == 'l' || inspected.bytes[inspected.length - 3] == 'L')
-			&& (inspected.bytes[inspected.length - 2] == 'i' || inspected.bytes[inspected.length - 2] == 'I')
-			&& (inspected.bytes[inspected.length - 1] == 'b' || inspected.bytes[inspected.length - 1] == 'B'))
-		{
-			for (nuint at = 0; at < inspected.length - 3; at++)
-				sibling[at] = inspected.bytes[at];
-			sibling[inspected.length - 3] = 'd';
-			sibling[inspected.length - 2] = 'l';
-			sibling[inspected.length - 1] = 'l';
-			inspected = { &sibling[0], inspected.length };
-		}
-		set.libraries[index].library = ToolchainLibrary.open(inspected, architecture, out status);
+		set.libraries[index].library = openWirAotSelectedLibrary(inputs[index].value, architecture, out status);
 		if (set.libraries[index].library == null)
 			return status == RESOURCE_LIMIT ? TargetAotStatus.RESOURCE_LIMIT
 				: refuseWirAotNativeImport(publication, inputs[index].value, default,
@@ -239,20 +332,22 @@ internal TargetAotStatus prepareWirAotNativeImports(WirAotNativeImports* set, Wi
 		for (uint index = 0; index < imports.entryCount(); index++)
 		{
 			nuint offset = (nuint)index * WIR_IMPORT_RECORD_SIZE;
-			if ((WirImportSource)records[offset + 5] != NATIVE_LIBRARY
-				|| (WirSymbolKind)records[offset + 4] != SYMBOL_FUNCTION)
+			WirSymbolKind kind = (WirSymbolKind)records[offset + 4];
+			if ((WirImportSource)records[offset + 5] != NATIVE_LIBRARY || (kind != SYMBOL_FUNCTION && kind != SYMBOL_GLOBAL))
 				continue;
+			bool data = kind == SYMBOL_GLOBAL;
 			WirPredicateEvaluationStatus selected = selector.evaluate(WirConditionEntityKind.IMPORT, 0, readAotU32(records, offset));
 			if (selected == WirPredicateEvaluationStatus.FALSE)
 				continue;
 			if (selected != WirPredicateEvaluationStatus.TRUE)
 				return refuseWirAotNativeImport(publication, default, default, "has an unresolved target condition");
 			TargetAotText symbol = wirAotNativeImportString(strings, readAotU32(records, offset + 28));
-			if (isWirAotAtomicSymbol(symbol))
+			if (!data && isWirAotAtomicSymbol(symbol))
 				continue;
 			TargetAotText library = wirAotNativeImportString(strings, readAotU32(records, offset + 20));
 			ToolchainImportAbi abi = default;
-			if (!readWirAotImportAbi(image, target, strings, records, offset, &bound, &boundReady, out abi))
+			abi.data = data;
+			if (!data && !readWirAotImportAbi(image, target, strings, records, offset, &bound, &boundReady, out abi))
 				return refuseWirAotNativeImport(publication, library, symbol,
 					"has a calling convention or argument layout the native path cannot represent");
 			if (!windows)
@@ -269,6 +364,9 @@ internal TargetAotStatus prepareWirAotNativeImports(WirAotNativeImports* set, Wi
 					return refuseWirAotNativeImport(publication, library, symbol, "is exported by more than one selected library");
 				provider = candidate;
 			}
+			// Data that no selected DLL exports is a static library's or the CRT's, which the link resolves as it is.
+			if (provider == uint.MAX && data)
+				continue;
 			if (provider == uint.MAX)
 			{
 				bool builtin = false;
@@ -283,8 +381,7 @@ internal TargetAotStatus prepareWirAotNativeImports(WirAotNativeImports* set, Wi
 			}
 			// The C driver's own CRT supplies the built-in C/math library on Windows. Do not replace part
 			// of that runtime with a DLL import library (in particular, its allocator and FILE objects).
-			if (target.factEnabled("OS_WINDOWS") && (sameAotText(inputs[provider].value, { "c", 1 })
-				|| sameAotText(inputs[provider].value, { "m", 1 })))
+			if (target.factEnabled("OS_WINDOWS") && isWirAotDriverLibrary(inputs[provider].value))
 			{
 				if (target.factEnabled("ARCH_X86") && abi.stdcall)
 					return refuseWirAotNativeImport(publication, inputs[provider].value, symbol,
