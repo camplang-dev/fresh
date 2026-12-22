@@ -42,7 +42,10 @@ constness, so a version 3 qualified TYPE row writes zero in `element_count`.
 The `qualifier_source` table (0x1016) keeps the declaration, affected TYPE,
 source span, written spelling, and inference flag for a particular use. Source
 spans distinguish occurrences that share the same canonical TYPE. These
-records do not participate in type equality or interface fingerprints. The
+records do not participate in type equality. A use of a callable or iterator
+type also keeps the parameter names it gives its parameters in such a row (see
+Callable parameter names). The interface fingerprint hashes the source projection,
+so a changed parameter name changes it. The
 metadata for a body-local postponed callable keeps its ordinary callable
 shape. Its saved-input clauses are checked when binding the body.
 

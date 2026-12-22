@@ -232,7 +232,7 @@ from an unnamed C99 prototype or Camp extern parameter, or a deliberately
 unnamed WIRS/low-level declaration. Compiler-supplied arguments have deterministic
 `__wstn_` names. Invalid C identifiers and duplicate physical names are refused;
 an explicit name is never silently rewritten. A table slot with no records declares
-its receiver as `ctx` and its other parameters without names. A function-pointer type
+its receiver as `this` and its other parameters without names. A function-pointer type
 reached any other way has no owning parameter declarations and needs no names.
 
 The `u16` at offset 6 of a named `STRUCT` or `UNION` type record can describe
