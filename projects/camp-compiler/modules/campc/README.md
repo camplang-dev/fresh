@@ -15,6 +15,8 @@ also accepts a saved `.wir` image and looks for its compiled providers beside
 the importing image and in the `--runtime-path` directories. Use
 `--project-reference PATH.campbuild:static` or `:shared` for a source project,
 and `--reference FILE.wir` for an already compiled provider.
+A `--reference` is static unless `:shared` follows the file (`FILE.wir:shared`);
+`:static` may be written and changes nothing. The file's name does not decide the kind.
 
 `--natural-min BYTES` and `--natural-max BYTES` take 2, 4, or 8. They default
 to 4 and 8. A command-line width overrides the corresponding build-file value.
