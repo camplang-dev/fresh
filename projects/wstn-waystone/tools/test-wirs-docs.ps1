@@ -11,6 +11,12 @@ New-Item -ItemType Directory -Force -Path tmp | Out-Null
 $runDir = Join-Path tmp ("wirs-docs-" + [Guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $runDir | Out-Null
 
+$missingError = Join-Path $runDir "missing.err"
+& cmd.exe /d /c "`"$Waystone`" verify no-such-probe.wir 2> `"$missingError`""
+if ($LASTEXITCODE -ne 1 -or ([IO.File]::ReadAllText($missingError).TrimEnd("`r", "`n")) -ne "waystone: cannot read 'no-such-probe.wir': file not found") {
+    throw "missing input diagnostic differed"
+}
+
 $assembleHelp = & $Waystone assemble --help
 if ($LASTEXITCODE -ne 0 -or ($assembleHelp -join "`n") -notmatch [regex]::Escape("Usage: waystone assemble INPUT.wirs -o OUTPUT.wir") -or ($assembleHelp -join "`n") -notmatch [regex]::Escape("Exit codes:")) {
     throw "assemble help differed"

@@ -5,7 +5,7 @@ module. The paired `test-wirs-docs` and `test-wirs-interruption` launchers are
 the narrow exceptions.
 
 `test-wirs-docs.sh` and `test-wirs-docs.ps1` execute the built `waystone`
-process to verify its public help, process exit values, standard-input/output
+process to verify its public help, input-error messages, process exit values, standard-input/output
 pipes, and atomic file publication. Those operating-system process and pipe
 boundaries cannot be observed faithfully from an in-process Camp `@test`.
 Invoke the launcher for the host shell from the project root with `WAYSTONE`

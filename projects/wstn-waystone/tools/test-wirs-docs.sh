@@ -10,6 +10,18 @@ fi
 mkdir -p tmp
 run_dir="$(mktemp -d tmp/wirs-docs.XXXXXX)"
 
+set +e
+"${waystone}" verify no-such-probe.wir > "${run_dir}/missing.out" 2> "${run_dir}/missing.err"
+missing_status=$?
+set -e
+if [[ "${missing_status}" -ne 1 ]]; then
+	echo "test-wirs-docs: missing input returned ${missing_status}, expected 1" >&2
+	exit 1
+fi
+test ! -s "${run_dir}/missing.out"
+printf "waystone: cannot read 'no-such-probe.wir': file not found\n" > "${run_dir}/missing.expected"
+cmp "${run_dir}/missing.expected" "${run_dir}/missing.err"
+
 "${waystone}" assemble --help > "${run_dir}/assemble-help.txt"
 grep -F 'Usage: waystone assemble INPUT.wirs -o OUTPUT.wir' "${run_dir}/assemble-help.txt" > /dev/null
 grep -F 'Exit codes:' "${run_dir}/assemble-help.txt" > /dev/null
