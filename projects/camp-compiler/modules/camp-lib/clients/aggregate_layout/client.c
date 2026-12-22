@@ -13,11 +13,11 @@ int main(void)
 	memset(&filled, 0, sizeof filled);
 	record.validate = 1;
 	record.total = 1234567890123;
-	record.name = (void *)"abc";
+	record.name = "abc";
 	record.name_length = 3;
 	record.count = 77;
 	record.tag = 9;
-	record.other = (void *)"yz";
+	record.other = "yz";
 	record.other_length = 2;
 	if (Layout_check(&record) != 1) { printf("check rejected a record filled by C\n"); return 1; }
 	Layout_fill(&filled);
@@ -25,6 +25,11 @@ int main(void)
 		|| filled.count != 77 || filled.tag != 9 || filled.other_length != 2 || memcmp(filled.other, "yz", 2) != 0) {
 		printf("fill wrote a layout the header does not describe\n");
 		return 2;
+	}
+	/* A typed data pointer is read by element; a `void *` field would not compile here. */
+	if (filled.name[1] != 'b' || *filled.other != 'y') {
+		printf("a slice field is not read through its element type\n");
+		return 3;
 	}
 	printf("ok\n");
 	return 0;
