@@ -52,6 +52,25 @@ positional anchors. Legacy unqualified scoped API types keep their original
 writable contract. The interface fingerprint includes the Camp schema
 revision and the resolved source projection.
 
+### Callable parameter names
+
+The parameters of a callable type (`fn`, `delegate`, `once`, `async`) and the slots of an `iter(T, thrown E)` type
+have names, and a call through the callable may pass an argument by name. The names are presentation of one use
+of a type: two uses of one canonical TYPE may name their parameters differently, so they take no part in type
+identity or in the lifetime anchors, which stay positional. A use of a callable or iterator type whose TYPE row is
+`FUNCTION`, `DELEGATE`, `ONCE`, `ASYNC` or `ITERATOR` has one `qualifier_source` row in the declaration that
+contains it: `declaration`, `type` and the source span are the row's usual columns, `inferred` is false, and
+`spelling` lists the parameter names by component position, separated by commas, with nothing for a position that
+has no name (a capability slot). The source projection writes them after each parameter type and as the anchors of
+a written lifetime, so `fn scoped(from) int*(int* from)` and `iter(int value, thrown Fault error)` read as written.
+
+A parameter written without a name has the positional name `arg` and its zero-based position: a `fn` counts its
+written parameters from `arg0`, and a `delegate`, `once` or `async` callable counts its hidden context first, so
+its written parameters begin at `arg1`. An `iter` type is context-bearing: its yielded slot is `arg1` and its
+thrown slot `arg2`. A `thrown` slot of a declaration without a name is `error`, but a callable or iterator
+type names it by position. A projection of an image without these rows keeps the positional names.
+The interface fingerprint hashes the projection, so a changed name changes it. The rows are additive: a reader that does not use them ignores them.
+
 ## Earlier versions
 
 Version 1.2 adds `CALLABLE_IN_PARAMETER` (3) and `CALLABLE_OUT_PARAMETER` (4)
@@ -562,8 +581,8 @@ referenced row. A spelling alone is not the declaration's identity.
   one-based parameter position. The low byte of `flags` is `SCOPED=1`, `UNSCOPED=2` or `ESCAPED=3`;
   bits 8–31 hold a one-based input position, zero for no anchor, or `0xFFFFFF` for the stored context
   (`this`, only on `delegate` and `once`). Each member of an anchor union has one row. `escaped`
-  has one row with no anchor. Parameter names do not affect identity: the source projection uses
-  positional `arg0` names for `fn`, and starts at `arg1` for a callable with context. Images carrying
+  has one row with no anchor. Parameter names do not affect identity; they are carried per use by
+  `qualifier_source` rows (see Callable parameter names). Images carrying
   these rows mark the owning type with `CALLABLE_LIFETIME=16` and require minor version 10;
   older readers that verify row semantics reject the unknown type flag or relationship kind.
   Readers that skip row verification can ignore these additive rows; their source projections
