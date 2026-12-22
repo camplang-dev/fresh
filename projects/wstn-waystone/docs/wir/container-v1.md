@@ -11,7 +11,7 @@ Producer order is the canonical v1 section order. Padding is zero. The 32-byte
 content hash is SHA-256 over the complete image with bytes 60–91 treated as
 zero, together with the payload of the optional fixed-size `BUILD_RECORD` section below.
 The flags field, directory, padding, and all other section bytes remain in the
-hash domain. This producer and both reader paths use format 0.10. Other format versions are rejected;
+hash domain. This producer and both reader paths use format 0.11. Other format versions are rejected;
 there is no compatibility reader for the former inline function-signature records or build-record-free hash domain. An unknown
 required feature or required section, or a record size a section's kind does not
 allow, rejects the image; an unknown optional section is ignored by an
@@ -194,13 +194,13 @@ index of its first record) and `fieldCount`.
 
 ### Physical parameters
 
-`PARAMETERS` (kind 40) is a required semantic section in every format 0.9 and 0.10
+`PARAMETERS` (kind 40) is a required semantic section in every format 0.9, 0.10 and 0.11
 image, including an empty table when no retained declaration has parameters.
 Each fixed physical parameter has one 20-byte, four-byte-aligned record:
 
 | Offset | Width | Field |
 | --- | --- | --- |
-| 0 | 4 | owner domain: 1 function, 2 function import |
+| 0 | 4 | owner domain: 1 function, 2 function import, 3 struct field (format 0.11) |
 | 4 | 4 | one-based owner ID in that domain |
 | 8 | 4 | zero-based physical ordinal |
 | 12 | 4 | physical TypeId, or zero for an untyped slot signature |
@@ -213,6 +213,13 @@ functions use zero. Function import records describe the fixed parameters of
 their referenced function. Variadic ellipses and `void` create no record.
 Names belong to declarations and do not affect shared function-type identity.
 
+A field owner (domain 3, format 0.11) is a struct field whose type is a pointer to a function type, such as a slot of an
+interface dispatch table. Its records name the fixed parameters of that function type: the ordinal and TypeId are the
+function type's own, and the field has records for all of its fixed parameters or for none. A zero name leaves that
+parameter unnamed. The function type itself is shared and carries no names, so two slots of one function type may name
+their parameters differently. A producer that cannot name a slot's parameters distinctly records none for that field.
+A companion keeps the records of every field it keeps, under that field's ID in the companion.
+
 Metadata-only companions retain the complete records for every signature they
 expose, with stable owner, type and string IDs. They omit import rows when the
 companion has no imports. Stripping implementation or debug information never
@@ -224,8 +231,9 @@ and parameter reads. Only genuinely unnamed parameters use `pN`. These arise
 from an unnamed C99 prototype or Camp extern parameter, or a deliberately
 unnamed WIRS/low-level declaration. Compiler-supplied arguments have deterministic
 `__wstn_` names. Invalid C identifiers and duplicate physical names are refused;
-an explicit name is never silently rewritten. Pure function-pointer types have
-no owning parameter declarations and need no names.
+an explicit name is never silently rewritten. A table slot with no records declares
+its receiver as `ctx` and its other parameters without names. A function-pointer type
+reached any other way has no owning parameter declarations and needs no names.
 
 The `u16` at offset 6 of a named `STRUCT` or `UNION` type record can describe
 its public C declaration. Zero uses the default projection. One requests a

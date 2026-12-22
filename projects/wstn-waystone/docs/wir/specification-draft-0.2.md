@@ -3969,6 +3969,13 @@ Format 0.10 adds the `NAMED` type kind (11) and the optional `NAMED_VALUES` sect
 generated C header can name an enumeration or integer newtype. Both readers accept exactly 0.10; old images must be
 rebuilt, without a compatibility path.
 
+Format 0.11 adds the `FIELD` owner domain (3) to the `PARAMETERS` section, so the callable slots of an interface
+dispatch table keep the names of their parameters. The owner is a struct field whose type is a pointer to a function
+type; its records give the name of each fixed parameter of that function type, in the function type's own order and
+with its own parameter types. The function type is shared by every slot and every callback of that shape and stays
+unnamed; only the field carries names. Both readers accept exactly 0.11; old images must be rebuilt, without a
+compatibility path. See [container-v1.md, Physical parameters](container-v1.md#physical-parameters).
+
 ## 48.2 Feature declarations
 
 Modules declare required and optional features. A consumer must reject an unknown required feature before executing or compiling the module.

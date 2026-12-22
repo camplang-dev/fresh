@@ -69,7 +69,9 @@ parameters use this lossless form so assembly and disassembly cannot drop names.
 Semantic `PROC` and `extern` parameter lists contain types without identifiers;
 their fixed parameters are deliberately unnamed and have name StringId zero.
 Pure `FN` types carry ABI types without declaration names. Other WIR versions
-are rejected rather than interpreted as declarations with missing names.
+are rejected rather than interpreted as declarations with missing names. Format 0.11 adds the field owner domain (3):
+the parameters of a table slot, a struct field that holds a function pointer, are named by records of the same
+table, so an image whose slots have names also uses the lossless form.
 
 ### Metadata tables
 
