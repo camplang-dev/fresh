@@ -88,9 +88,10 @@ struct SemanticWirsSwitchCase
 struct SemanticWirsInstruction
 {
 	WirOpcode opcode;
-	byte a;
-	byte b;
-	byte c;
+	// A register operand is up to 65535; the byte of it in bank 0 goes in the word and the bank in a prefix.
+	ushort a;
+	ushort b;
+	ushort c;
 	int immediate;
 	const char[] label;
 	const char[] callee;
@@ -133,6 +134,8 @@ struct SemanticWirsState
 	nuint switchCaseCount;
 	fixed SemanticWirsInstruction[512] instructions;
 	fixed uint[512] instructionLines;
+	// The word offset of each instruction in the function being assembled, after the bank prefixes of the ones before.
+	fixed uint[513] instructionWords;
 	nuint instructionCount;
 	WirTypeId aggregate;
 	const char[] aggregateName;
@@ -428,7 +431,8 @@ void parseSemanticWirsAggregateLine(
 void parseSemanticWirsFunctionLine(
 	SemanticWirsState* state,
 	const char[] line,
-	uint lineNumber)
+	uint lineNumber,
+	within allocator)
 {
 	if (wirsEquals(wirsSecondWord(line), "ENDP"))
 	{
@@ -606,7 +610,7 @@ void parseSemanticWirsCallsite(
 		addSemanticWirsError(state, INVALID_INSTRUCTION_OPERAND, lineNumber, 1, INSTRUCTION, SEMANTIC_DECLARATION_OR_INSTRUCTION);
 		return;
 	}
-	byte first = parseSemanticWirsRegister(state, wirsListItem(values, 0), lineNumber);
+	ushort first = parseSemanticWirsRegister(state, wirsListItem(values, 0), lineNumber);
 	long countValue = 0;
 	if (!parseSemanticWirsLong(wirsListItem(values, 1).trim(), out countValue)
 		|| countValue < 0 || countValue > 255)
@@ -699,14 +703,21 @@ void finishSemanticWirsFunction(
 			REGISTER_DECLARATION);
 		return;
 	}
+	// A banked instruction takes a prefix word, so branch displacements and labels are counted in words.
+	state.instructionWords[0] = 0;
+	for (nuint pc = 0; pc < state.instructionCount; pc++)
+		state.instructionWords[pc + 1] = state.instructionWords[pc] + 1
+			+ (semanticWirsNeedsBankPrefix(state.instructions[pc]) ? 1 : 0);
 	for (nuint pc = 0; pc < state.instructionCount; pc++)
 	{
-		WirInstruction instruction = resolveSemanticWirsInstruction(
+		WirDecodedInstruction instruction = resolveSemanticWirsInstruction(
 			state,
 			state.instructions[pc],
 			(uint)pc,
 			state.instructionLines[pc]);
-		state.emitter.emit(instruction);
+		if (instruction.isBanked())
+			state.emitter.emit(instruction.getPrefix());
+		state.emitter.emit(instruction.getWord());
 	}
 	resolveSemanticWirsSwitchCases(state);
 	state.emitter.finishFunction();
@@ -754,7 +765,7 @@ void resolveSemanticWirsSwitchCases(SemanticWirsState* state)
 		state.emitter.addSwitchCaseFor(
 			state.switchCases[index].id,
 			state.switchCases[index].value,
-			(int)target - ((int)switchPc + 1));
+			(int)state.instructionWords[target] - (int)state.instructionWords[switchPc + 1]);
 	}
 }
 
@@ -1917,7 +1928,8 @@ void beginSemanticWirsFunction(
 void parseSemanticWirsRegisters(
 	SemanticWirsState* state,
 	const char[] line,
-	uint lineNumber)
+	uint lineNumber,
+	within allocator)
 {
 	if (state.registersDeclared)
 	{
@@ -1930,10 +1942,9 @@ void parseSemanticWirsRegisters(
 			REGISTER_DECLARATION);
 		return;
 	}
-	fixed WirTypeId[256] registerTypes = default;
 	const char[] list = line[9..].trim();
 	nuint count = wirsListCount(list);
-	if (count > 255 || count < state.functionParameterCount)
+	if (count > WIR_REGISTER_LIMIT || count < state.functionParameterCount)
 	{
 		addSemanticWirsError(
 			state,
@@ -1942,6 +1953,13 @@ void parseSemanticWirsRegisters(
 			1,
 			REGISTER,
 			REGISTER_DECLARATION);
+		return;
+	}
+	WirTypeId[] registerTypes = new WirTypeId[count + 1];
+	finally delete registerTypes;
+	if (registerTypes.elements == null)
+	{
+		addSemanticWirsError(state, EMITTER_CAPACITY_EXCEEDED, lineNumber, 1, REGISTER, REGISTER_DECLARATION);
 		return;
 	}
 	for (nuint index = 0; index < count; index++)
@@ -1973,10 +1991,10 @@ void parseSemanticWirsRegisters(
 	}
 	state.emitter.beginFunction(
 		state.function,
-		(byte)count,
+		(ushort)count,
 		state.functionParameterCount);
-	for (byte reg = 0; reg < (byte)count; reg++)
-		state.emitter.setRegisterType(reg, registerTypes[reg]);
+	for (uint reg = 0; reg < (uint)count; reg++)
+		state.emitter.setRegisterType((ushort)reg, registerTypes[reg]);
 	state.registersDeclared = true;
 }
 
@@ -2279,11 +2297,22 @@ SemanticWirsInstruction parseSemanticWirsExplicitInstruction(
 			addSemanticWirsError(state, INVALID_INSTRUCTION_OPERAND, lineNumber, (uint)(wirsFindText(line, values) + 1), INSTRUCTION, SEMANTIC_DECLARATION_OR_INSTRUCTION);
 			return default;
 		}
+		ushort a = parseSemanticWirsU16Operand(state, wirsListItem(values, 0), line, lineNumber);
+		ushort b = parseSemanticWirsU16Operand(state, wirsListItem(values, 1), line, lineNumber);
+		ushort c = parseSemanticWirsU16Operand(state, wirsListItem(values, 2), line, lineNumber);
+		// Only a register operand can be above 255: its bank goes in the prefix.
+		byte registers = wirRegisterOperandMask(makeWirABC(opcode, (byte)a, (byte)b, (byte)c));
+		if ((a > 255 && (registers & 1) == 0) || (b > 255 && (registers & 2) == 0) || (c > 255 && (registers & 4) == 0))
+		{
+			uint operand = a > 255 && (registers & 1) == 0 ? 0 : (b > 255 && (registers & 2) == 0 ? 1 : 2);
+			addSemanticWirsError(state, INVALID_INSTRUCTION_OPERAND, lineNumber, (uint)(wirsFindText(line, wirsListItem(values, operand).trim()) + 1), INSTRUCTION, SEMANTIC_DECLARATION_OR_INSTRUCTION);
+			return default;
+		}
 		return {
 			opcode,
-			parseSemanticWirsByteOperand(state, wirsListItem(values, 0), line, lineNumber),
-			parseSemanticWirsByteOperand(state, wirsListItem(values, 1), line, lineNumber),
-			parseSemanticWirsByteOperand(state, wirsListItem(values, 2), line, lineNumber),
+			a,
+			b,
+			c,
 			0,
 			default,
 			default,
@@ -2300,7 +2329,7 @@ SemanticWirsInstruction parseSemanticWirsExplicitInstruction(
 			addSemanticWirsError(state, INVALID_INSTRUCTION_OPERAND, lineNumber, (uint)(wirsFindText(line, values) + 1), INSTRUCTION, SEMANTIC_DECLARATION_OR_INSTRUCTION);
 			return default;
 		}
-		byte a = parseSemanticWirsByteOperand(state, wirsListItem(values, 0), line, lineNumber);
+		ushort a = parseSemanticWirsU16Operand(state, wirsListItem(values, 0), line, lineNumber);
 		if (format == SemanticWirsInstructionFormat.ABX)
 		{
 			ushort bx = parseSemanticWirsU16Operand(state, wirsListItem(values, 1), line, lineNumber);
@@ -2490,7 +2519,7 @@ scoped(operands) SemanticWirsInstruction parseSemanticWirsCall(
 	const char[] operands,
 	uint lineNumber)
 {
-	byte destination = parseSemanticWirsRegister(
+	ushort destination = parseSemanticWirsRegister(
 		state,
 		wirsListItem(operands, 0),
 		lineNumber);
@@ -2510,16 +2539,16 @@ scoped(operands) SemanticWirsInstruction parseSemanticWirsCall(
 	}
 	const char[] arguments = target[open + 1..close];
 	nuint argumentCount = wirsListCount(arguments);
-	byte firstArgument = 0;
+	ushort firstArgument = 0;
 	for (nuint argument = 0; argument < argumentCount; argument++)
 	{
-		byte argumentRegister = parseSemanticWirsRegister(
+		ushort argumentRegister = parseSemanticWirsRegister(
 			state,
 			wirsListItem(arguments, argument),
 			lineNumber);
 		if (argument == 0)
 			firstArgument = argumentRegister;
-		else if (argumentRegister != (byte)(firstArgument + argument))
+		else if (argumentRegister != (ushort)(firstArgument + argument))
 		{
 			addSemanticWirsError(
 				state,
@@ -2546,7 +2575,27 @@ scoped(operands) SemanticWirsInstruction parseSemanticWirsCall(
 	};
 }
 
-WirInstruction resolveSemanticWirsInstruction(
+/// Reports whether an instruction names a register that is not in bank 0.
+/// @remarks A call's B is its first argument register, which the call site holds, so only A is in the word.
+bool semanticWirsNeedsBankPrefix(SemanticWirsInstruction instruction)
+{
+	if (instruction.hasCallee)
+		return instruction.a > 255;
+	return ((uint)instruction.a | (uint)instruction.b | (uint)instruction.c) > 255;
+}
+
+/// Packs a word's operands and the bank prefix its registers need.
+WirDecodedInstruction makeSemanticWirsDecoded(WirInstruction word, ushort a, ushort b, ushort c)
+{
+	WirInstruction prefix = (WirInstruction)0;
+	WirInstruction banks;
+	if (wirBankPrefix(a, b, c, out banks))
+		prefix = banks;
+	WirDecodedInstruction result = { word, prefix };
+	return result;
+}
+
+WirDecodedInstruction resolveSemanticWirsInstruction(
 	SemanticWirsState* state,
 	SemanticWirsInstruction instruction,
 	uint pc,
@@ -2567,7 +2616,7 @@ WirInstruction resolveSemanticWirsInstruction(
 				1,
 				INSTRUCTION,
 				SEMANTIC_DECLARATION_OR_INSTRUCTION);
-			return makeWirABC(NOP, 0, 0, 0);
+			return makeSemanticWirsDecoded(makeWirABC(NOP, 0, 0, 0), 0, 0, 0);
 		}
 		if (instruction.argumentCount != callee.parameterCount
 			&& !callee.imported)
@@ -2579,7 +2628,7 @@ WirInstruction resolveSemanticWirsInstruction(
 				1,
 				INSTRUCTION,
 				SEMANTIC_DECLARATION_OR_INSTRUCTION);
-			return makeWirABC(NOP, 0, 0, 0);
+			return makeSemanticWirsDecoded(makeWirABC(NOP, 0, 0, 0), 0, 0, 0);
 		}
 		byte callsiteId = 0;
 		if (callee.imported || instruction.argumentCount != 0)
@@ -2591,11 +2640,9 @@ WirInstruction resolveSemanticWirsInstruction(
 				callee.returnType);
 			callsiteId = (byte)callsite.raw();
 		}
-		return makeWirABC(
-			CALL_D,
-			instruction.a,
-			(byte)callee.id.raw(),
-			callsiteId);
+		return makeSemanticWirsDecoded(
+			makeWirABC(CALL_D, (byte)instruction.a, (byte)callee.id.raw(), callsiteId),
+			instruction.a, 0, 0);
 	}
 	if (instruction.format == 4)
 	{
@@ -2603,9 +2650,9 @@ WirInstruction resolveSemanticWirsInstruction(
 		if (rodata.isNone())
 		{
 			addSemanticWirsError(state, WIRS_UNRESOLVED_SYMBOL, lineNumber, 1, INSTRUCTION, SEMANTIC_DECLARATION_OR_INSTRUCTION);
-			return makeWirABC(NOP, 0, 0, 0);
+			return makeSemanticWirsDecoded(makeWirABC(NOP, 0, 0, 0), 0, 0, 0);
 		}
-		return makeWirABx(ADDR_RODATA, instruction.a, (ushort)rodata.raw());
+		return makeSemanticWirsDecoded(makeWirABx(ADDR_RODATA, (byte)instruction.a, (ushort)rodata.raw()), instruction.a, 0, 0);
 	}
 	if (instruction.format == 5)
 	{
@@ -2613,29 +2660,28 @@ WirInstruction resolveSemanticWirsInstruction(
 		if (global.isNone())
 		{
 			addSemanticWirsError(state, WIRS_UNRESOLVED_SYMBOL, lineNumber, 1, INSTRUCTION, SEMANTIC_DECLARATION_OR_INSTRUCTION);
-			return makeWirABC(NOP, 0, 0, 0);
+			return makeSemanticWirsDecoded(makeWirABC(NOP, 0, 0, 0), 0, 0, 0);
 		}
-		return makeWirABx(ADDR_GLOBAL, instruction.a, (ushort)global.raw());
+		return makeSemanticWirsDecoded(makeWirABx(ADDR_GLOBAL, (byte)instruction.a, (ushort)global.raw()), instruction.a, 0, 0);
 	}
 	if (!instruction.hasLabel)
 	{
 		if (instruction.format == 1 || instruction.format == (byte)SemanticWirsInstructionFormat.ASBX)
-			return makeWirAsBx(
-				instruction.opcode,
-				instruction.a,
-				(short)instruction.immediate);
+			return makeSemanticWirsDecoded(
+				makeWirAsBx(instruction.opcode, (byte)instruction.a, (short)instruction.immediate),
+				instruction.a, 0, 0);
 		if (instruction.format == (byte)SemanticWirsInstructionFormat.ABX)
-			return makeWirABx(
-				instruction.opcode,
-				instruction.a,
-				(ushort)((uint)instruction.b | ((uint)instruction.c << 8)));
+			return makeSemanticWirsDecoded(
+				makeWirABx(
+					instruction.opcode,
+					(byte)instruction.a,
+					(ushort)((uint)instruction.b | ((uint)instruction.c << 8))),
+				instruction.a, 0, 0);
 		if (instruction.format == (byte)SemanticWirsInstructionFormat.AX)
-			return makeWirAx(instruction.opcode, (uint)instruction.immediate);
-		return makeWirABC(
-			instruction.opcode,
-			instruction.a,
-			instruction.b,
-			instruction.c);
+			return makeSemanticWirsDecoded(makeWirAx(instruction.opcode, (uint)instruction.immediate), 0, 0, 0);
+		return makeSemanticWirsDecoded(
+			makeWirABC(instruction.opcode, (byte)instruction.a, (byte)instruction.b, (byte)instruction.c),
+			instruction.a, instruction.b, instruction.c);
 	}
 
 	uint target = 0;
@@ -2648,20 +2694,20 @@ WirInstruction resolveSemanticWirsInstruction(
 			1,
 			INSTRUCTION,
 			SEMANTIC_DECLARATION_OR_INSTRUCTION);
-		return makeWirABC(NOP, 0, 0, 0);
+		return makeSemanticWirsDecoded(makeWirABC(NOP, 0, 0, 0), 0, 0, 0);
 	}
-	int displacement = (int)target - ((int)pc + 1);
+	// The displacement is in words from the word after the branch, and the target is the first word of its
+	// instruction, which is its bank prefix when it has one.
+	int displacement = (int)state.instructionWords[target] - (int)state.instructionWords[pc + 1];
 	if (instruction.format == 2)
-		return makeWirAx(
-			instruction.opcode,
-			(uint)displacement & (uint)0xFFFFFF);
-	return makeWirAsBx(
-		instruction.opcode,
-		instruction.a,
-		(short)displacement);
+		return makeSemanticWirsDecoded(
+			makeWirAx(instruction.opcode, (uint)displacement & (uint)0xFFFFFF), 0, 0, 0);
+	return makeSemanticWirsDecoded(
+		makeWirAsBx(instruction.opcode, (byte)instruction.a, (short)displacement),
+		instruction.a, 0, 0);
 }
 
-byte parseSemanticWirsRegister(
+ushort parseSemanticWirsRegister(
 	SemanticWirsState* state,
 	const char[] text,
 	uint lineNumber)
@@ -2671,7 +2717,7 @@ byte parseSemanticWirsRegister(
 	if (value.length < 2
 		|| (value[0] != 'r' && value[0] != 'R')
 		|| !value[1..].tryParse(out index)
-		|| index > 255)
+		|| index > WIR_REGISTER_LIMIT - 1)
 	{
 		addSemanticWirsError(
 			state,
@@ -2682,7 +2728,7 @@ byte parseSemanticWirsRegister(
 			SEMANTIC_DECLARATION_OR_INSTRUCTION);
 		return 0;
 	}
-	return (byte)index;
+	return (ushort)index;
 }
 
 short parseSemanticWirsShort(
