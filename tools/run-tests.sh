@@ -32,10 +32,30 @@ passed_lines=()
 usage() { sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 need_tool() { [ -x "$tool" ] || { echo "run-tests: no bootstrap compiler (set CAMP_BOOTSTRAP_TOOL, or write its path in local/bootstrap-tool)" >&2; exit 2; }; }
 
+# ensure_target_fixtures DIR: the target-catalog tests load shared libraries built from wstn-target's fixture source, which
+# no build step makes. Builds them for the host architecture when they are missing or older than their source, so a
+# fresh clone (or a pre-12-21 flat fixture folder) does not make the catalog tests fail or abort.
+ensure_target_fixtures() {
+	case "$1" in */camp-semantics|*/camp-metadata|*/camp-target|*/wstn-target) ;; *) return 0 ;; esac
+	local target="$repo_root/projects/wstn-waystone/modules/wstn-target" arch suffix
+	case "$(uname -s):$(uname -m)" in
+		Darwin:arm64) arch=arm64; suffix=dylib ;;
+		Darwin:*) arch=x64; suffix=dylib ;;
+		Linux:x86_64) arch=x64; suffix=so ;;
+		*) return 0 ;;
+	esac
+	local built="$target/bin/fixtures/$arch/camp-catalog.$suffix"
+	if [ ! -f "$built" ] || [ "$target/fixtures/target_extension_fixture.c" -nt "$built" ]; then
+		echo "+ $target/tools/build-extension-fixtures.sh $arch" | tee -a "$log"
+		"$target/tools/build-extension-fixtures.sh" "$arch" >> "$log" 2>&1 || echo "run-tests: could not build the target fixtures" >&2
+	fi
+}
+
 # campc_test DIR BUILDFILE [campc test options...]: runs one module's tests and records its group lines.
 campc_test() {
 	local dir="$1" build="$2"
 	shift 2
+	ensure_target_fixtures "$dir"
 	# The library's `std-beta.campbuild` uses the beta's own options, so the installed beta campc runs its suite.
 	local tool="$tool"
 	if [ "$build" = std-lib.campbuild ] && [ -x "$repo_root/bin/campc" ]; then tool="$repo_root/bin/campc"; fi

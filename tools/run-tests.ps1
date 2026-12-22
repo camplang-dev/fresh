@@ -23,7 +23,22 @@ Set-Content -Path $log -Value ''
 $script:failed = 0
 $script:lines = @()
 
+# The target-catalog tests load shared libraries built from wstn-target's fixture source, which no build step makes.
+# Build them (Windows) when they are missing or older than their source.
+function Initialize-TargetFixtures([string]$Dir) {
+	if ($Dir -notmatch '/(camp-semantics|camp-metadata|camp-target|wstn-target)$') { return }
+	if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) { return }
+	$target = Join-Path $repoRoot 'projects/wstn-waystone/modules/wstn-target'
+	$built = Join-Path $target 'bin/fixtures/x64/camp-catalog.dll'
+	$source = Join-Path $target 'fixtures/target_extension_fixture.c'
+	if (-not (Test-Path -LiteralPath $built) -or (Get-Item $source).LastWriteTime -gt (Get-Item $built).LastWriteTime) {
+		Write-Output "+ build-extension-fixtures.ps1 -Architecture x64"
+		& (Join-Path $target 'tools/build-extension-fixtures.ps1') -Architecture x64 | Out-Null
+	}
+}
+
 function Invoke-CampcTest([string]$Dir, [string]$Build, [string[]]$Options = @()) {
+	Initialize-TargetFixtures $Dir
 	$compiler = $tool
 	$usesScenarioCompiler = "$Dir/$Build" -in @("$modules/camp-scenarios/camp-scenarios.campbuild",
 		"$modules/camp-lsp/camp-lsp.campbuild")
