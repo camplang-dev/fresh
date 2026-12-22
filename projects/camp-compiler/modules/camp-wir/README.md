@@ -82,7 +82,8 @@ more, the emitter spills values to typed local objects and reloads them through
 scratch registers. A call
 carries at most 16 arguments. Hard format limits are 65535 functions per module
 (a direct call names its callee through a callsite descriptor and `ADDR_FUNC`
-carries a 16-bit function number) and a 31-bit stride or allocation size.
+carries a 16-bit function number), 65535 local objects per function (an instruction names one by its
+number within its function; `LOCAL_OBJECT_LIMIT` reports a function with more) and a 31-bit stride or allocation size.
 A conditional branch has a 16-bit displacement, 32767 instructions forward or
 32768 back, and an unconditional jump a 24-bit one. A conditional branch that
 cannot reach its target is widened: it skips the jump that follows it, to a
@@ -92,7 +93,7 @@ forward or 8388608 back, reports `BRANCH_RANGE_EXCEEDED`.
 
 Every failure is a `CampWirDiagnostic` and publishes no module. A code names
 the cause: `FUNCTION_CAPACITY_EXCEEDED`, `REGISTER_CAPACITY_EXCEEDED`,
-`CALL_ARGUMENT_LIMIT` and `FORMAT_LIMIT` are limits of the input size;
+`CALL_ARGUMENT_LIMIT`, `FORMAT_LIMIT` and `LOCAL_OBJECT_LIMIT` are limits of the input size;
 `BRANCH_RANGE_EXCEEDED` is a jump past 24 bits; `UNSUPPORTED_LOWERING` is reserved for a scalar or native calling convention
 that WIR has no form for; `INVALID_LOWERING` is an internal invariant failure
 that the caller reports as an internal error. `EMISSION_FAILED` covers a failed
