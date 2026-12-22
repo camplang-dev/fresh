@@ -497,7 +497,7 @@ In memory, the target binder defines the object representation. At call boundari
 
 ## 10.1 Virtual registers
 
-Each function declares between 0 and 255 registers. The function record stores the count in one byte. Register numbers are zero-based, and every register has one static `TypeId` for the entire function version.
+Each function declares between 0 and 65535 registers. The function record stores the count in two bytes. Register numbers are zero-based, and every register has one static `TypeId` for the entire function version. A register above 255 is named by a register bank prefix (section 20.7); the instruction itself keeps its one-byte operands. A function's parameter count, and the argument count of a callsite, stay below 256.
 
 Registers hold scalar values, pointers, function pointers, `b1`, stack marks, or implementation-defined opaque scalar handles. Aggregate values reside in memory and are manipulated through addresses.
 
@@ -1228,9 +1228,9 @@ struct WaystoneFunction {
     uint32_t code_first;
     uint32_t code_count;
 
-    uint8_t register_count;
+    uint16_t register_count;
     uint8_t parameter_count;
-    uint16_t reserved;
+    uint8_t reserved;
 
     uint32_t reg_type_first;
     uint32_t local_object_first;
@@ -1268,7 +1268,7 @@ local objects
 intrinsics
 ```
 
-An 8-bit table supports the common compact form. A 16-bit wide descriptor form exists for functions that reference more than 255 entities of a given hot category.
+An 8-bit table supports the common compact form. A 16-bit wide descriptor form exists for functions that reference more than 255 entities of a given hot category. A wide descriptor record is 20 bytes and holds its three register operands as 16-bit values.
 
 ## 17.8 Callsites
 
@@ -1466,6 +1466,12 @@ Execution of an instruction has one of four outcomes:
 
 AOT optimization may exploit undefined-behaviour contracts but must preserve defined traps.
 
+## 20.7 Register bank prefix
+
+`BANK` (opcode `B3`, format ABC) extends the register operands of the instruction that follows it. Its A, B and C bytes are the bank of that instruction's A, B and C operand; a register operand is then `(bank << 8) | byte`, so a function can use registers 0 through 65535. An operand that is not a register is not extended. The prefix and the instruction after it are two words of the code section, and the pair executes as one instruction: a displacement counts words, and a branch may not target the word after a prefix.
+
+The verifier rejects a prefix that is the last word of a function, that is followed by another prefix or by a wide form, that has a nonzero bank for an operand that is not a register, or whose three banks are all zero. It checks the extended register against the function's register count like any other. An instruction whose registers are all below 256 never has a prefix, so a function of that size has the code it had before the prefix existed. A compiled function treats the prefix as no operation: it names the registers of the next instruction and nothing else.
+
 # 21. Opcode allocation summary
 
 The following allocation is normative for draft version 1. Unlisted values are reserved.
@@ -1483,6 +1489,7 @@ The following allocation is normative for draft version 1. Unlisted values are r
 | `A0-A2` | debug and lifetime events |
 | `A3` | observable logging |
 | `A8-B1` | wide descriptor forms |
+| `B3` | register bank prefix |
 | `F0-FE` | future standardized portable instructions |
 | `FF` | invalid opcode |
 
@@ -3819,14 +3826,14 @@ when those choices affect native AOT or target binding.
 
 ## 45.3 Register allocation
 
-The producer performs a lightweight virtual-register allocation sufficient for the 8-bit register namespace. It should prioritize:
+The producer performs a lightweight virtual-register allocation. A function whose values fit the first 256 registers needs no prefix, so it should prioritize:
 
 - source parameters and frequently used locals;
 - common expression temporaries;
 - contiguous argument ranges at calls; and
 - stable debug locations in debug builds.
 
-When pressure exceeds 255 registers, spill to typed local objects using `LOAD.LOCAL`/`STORE.LOCAL`. Mark compiler spills so AOT can re-promote them.
+When pressure exceeds 255 registers, use registers above 255 through the register bank prefix, which costs one extra word for each instruction that names one. Past 65535 registers, spill to typed local objects using `LOAD.LOCAL`/`STORE.LOCAL`. Mark compiler spills so AOT can re-promote them.
 
 ## 45.4 Control flow
 
@@ -3975,6 +3982,8 @@ type; its records give the name of each fixed parameter of that function type, i
 with its own parameter types. The function type is shared by every slot and every callback of that shape and stays
 unnamed; only the field carries names. Both readers accept exactly 0.11; old images must be rebuilt, without a
 compatibility path. See [container-v1.md, Physical parameters](container-v1.md#physical-parameters).
+
+Format 0.12 adds the register bank prefix (section 20.7). A function record stores its register count in two bytes at offset 20 and its parameter count at offset 22, a callsite record stores its first argument register and its result and pointer registers in two bytes, and a wide descriptor record is 20 bytes. Both readers accept exactly 0.12; old images must be rebuilt, without a compatibility path. A function that uses only registers below 256 has the same code section as before.
 
 ## 48.2 Feature declarations
 

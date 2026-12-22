@@ -11,7 +11,7 @@ Producer order is the canonical v1 section order. Padding is zero. The 32-byte
 content hash is SHA-256 over the complete image with bytes 60–91 treated as
 zero, together with the payload of the optional fixed-size `BUILD_RECORD` section below.
 The flags field, directory, padding, and all other section bytes remain in the
-hash domain. This producer and both reader paths use format 0.11. Other format versions are rejected;
+hash domain. This producer and both reader paths use format 0.12. Other format versions are rejected;
 there is no compatibility reader for the former inline function-signature records or build-record-free hash domain. An unknown
 required feature or required section, or a record size a section's kind does not
 allow, rejects the image; an unknown optional section is ignored by an
@@ -58,7 +58,7 @@ but not currently emitted), 2 `OPTIONAL_DEBUG`, 3 `METADATA_TABLES`, 4 `PREDICAT
 `FILES` (kind 2) and `ORIGINS` (kind 33, optional and ignorable) record the
 source file and producing module of types, globals and functions, as defined by
 [origins-v1.md](origins-v1.md). Kinds 30–32 are `MATERIALIZATION`,
-`WIDE_DESCRIPTORS` and `CONSTRAINT_ORIGINS`.
+`WIDE_DESCRIPTORS` and `CONSTRAINT_ORIGINS`. A `WIDE_DESCRIPTORS` record is 20 bytes: id (4), function (4), kind (1), a reserved byte, the three register operands as `u16` at offsets 10, 12 and 14, and the entity (4) at offset 16. A callsite record is 24 bytes, with the first argument register as `u16` at offset 8, the argument count at offset 10, the result register as `u16` at offset 20 and the pointer register as `u16` at offset 22.
 
 `BUILD_RECORD` is kind 35. It is optional and nonsemantic: exactly one 192-byte
 entry, entry size 192, flags `OPTIONAL_UNKNOWN_IGNORABLE` (8), reserved zero.
@@ -151,7 +151,7 @@ read-only global holds the same typed static initializer as any global (specific
 
 `REG_TYPES` contains four-byte `TypeId` entries. Each `FUNCTIONS` record names
 its vector with the zero-based `reg_type_first` entry index at byte offset 24
-and the register count at byte offset 20. This permits exact independent type
+and the register count, two bytes, at byte offset 20; the parameter count is the byte at offset 22 and byte 23 is reserved. This permits exact independent type
 vectors for every function and retains the container-wide 32-bit ID model.
 
 `FUNCTION_TYPES` (kind 34) is a required semantic section when an image has

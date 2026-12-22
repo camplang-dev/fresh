@@ -476,8 +476,11 @@ Labels are local to the current function. The canonical disassembler emits one
 label for each instruction as `L0`, `L1`, and so on. Branch displacements are
 converted to these symbolic labels.
 
-A register operand is `r` followed by a decimal number from 0 through 255. It
-must be within the current `REGISTERS` vector. An immediate operand is a decimal
+A register operand is `r` followed by a decimal number from 0 through 65535. It
+must be within the current `REGISTERS` vector. A register above 255 is encoded
+with a register bank prefix (specification section 20.7), which the assembler
+inserts and the disassembler prints on the same line as the instruction it
+precedes; a prefix is never written on a line of its own. An immediate operand is a decimal
 or hexadecimal integer accepted by its opcode. A direct call target is an
 earlier function name followed by a parenthesized comma-separated register list:
 
@@ -515,7 +518,9 @@ INST LDI16 ASBX 0, -7
 INST JMP AX -1
 ```
 
-`ABC` supplies the three encoded byte fields, `ABX` supplies one byte and one
+`ABC` supplies the three encoded fields, each a byte, or up to 65535 where the
+opcode takes a register in that operand, `ABX` supplies one byte (or a register
+up to 65535) and one
 unsigned 16-bit field, `ASBX` supplies one byte and one signed 16-bit field,
 and `AX` supplies the signed 24-bit field. The mnemonic selects one required
 form; the assembler does not infer a field, a type, or a reference from an
