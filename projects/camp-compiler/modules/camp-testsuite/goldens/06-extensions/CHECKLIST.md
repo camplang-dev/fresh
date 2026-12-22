@@ -43,4 +43,4 @@ Sources: [S04] — Overload Selector Shape; [S06] — Receiver-Relative Types, S
 
 ### 06-2. Extension declaration validity
 
-- [x] **06-2-01-extensionDeclarationPlacement** (E, PASSING) — One source reports both an invalid out-of-scope instance field and a fixed-array receiver parameter with distinct messages and precise owner/type spans. Addition preserving SYM002,SEM041.
+- [x] **06-2-01-extensionDeclarationPlacement** (E, PASSING) — One source reports an invalid out-of-scope instance field and method and a fixed-array receiver parameter, without cascades, with distinct messages and precise owner/type spans. Addition preserving SYM002,SEM041.
