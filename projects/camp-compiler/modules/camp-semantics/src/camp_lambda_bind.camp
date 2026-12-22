@@ -10,6 +10,8 @@ internal struct SemanticLambdaSlot
 	SemanticTypeId type;
 	/// The slot is written `escaped`.
 	bool escapedSlot;
+	/// The slot is the completion of an async callee that reports an error.
+	bool deliversError;
 }
 
 /// One lambda expression of the body being bound, with the callable shape its slot requires.
@@ -273,7 +275,7 @@ SemanticTypeId bodyCallableValueArgumentType(
 	SyntaxNodeDescriptor call,
 	SyntaxNodeDescriptor list,
 	SyntaxNodeDescriptor argument,
-	SemanticTypeId stepResult, SourceLocation* surface = null)
+	SemanticTypeId stepResult, SourceLocation* surface = null, bool* deliversError = null)
 {
 	SemanticTypeId calleeType = !stepResult.isNone() ? stepResult
 		: expressionAwaitedValueCalleeType(state.types, state.signatures, state.symbols, state.tree,
@@ -303,6 +305,9 @@ SemanticTypeId bodyCallableValueArgumentType(
 			if (written[index].id != argument.id)
 				continue;
 			uint slot = binding.getSlot(index);
+			if (deliversError != null)
+				*deliversError = callable.asyncCompletionHasError()
+					&& slot == semanticAsyncCompletionSlot(state.types, callable);
 			if (surface != null) *surface = bodyCallableArgumentSource(state, &names, slot);
 			return slot < SEMANTIC_ARGUMENT_BINDING_CAPACITY && slot < callable.componentCount
 				&& !callable.isThrownParameter(slot) && !callable.isWithinParameter(slot)
@@ -331,6 +336,9 @@ SemanticTypeId bodyCallableValueArgumentType(
 			return (SemanticTypeId)0;
 		if (entry.node.id == argument.id)
 		{
+			if (deliversError != null)
+				*deliversError = callable.asyncCompletionHasError()
+					&& ordinal == semanticAsyncCompletionSlot(state.types, callable);
 			if (surface != null)
 			{
 				SemanticArgumentNames names = semanticBodyCallableArgumentNames(state,
@@ -387,7 +395,8 @@ SemanticLambdaSlot bodyLambdaArgumentSlot(
 			state.signatures, state.symbols, state.tree, primary, state.locals.range(0, state.locals.count),
 			state.signature, state.constants);
 		if (step.category != SemanticValueCategory.CALLABLE && !step.type.isNone())
-			slot.type = bodyCallableValueArgumentType(state, call, list, argument, step.type, written);
+			slot.type = bodyCallableValueArgumentType(state, call, list, argument, step.type, written,
+				&slot.deliversError);
 		return slot;
 	}
 	SemanticBoundExpressionDescriptor bound = describeSemanticExpression(state.types,
@@ -398,7 +407,8 @@ SemanticLambdaSlot bodyLambdaArgumentSlot(
 		selectedId = bodyUniqueNamedCallee(state, call);
 	if (selectedId.isNone())
 	{
-		slot.type = bodyCallableValueArgumentType(state, call, list, argument, (SemanticTypeId)0, written);
+		slot.type = bodyCallableValueArgumentType(state, call, list, argument, (SemanticTypeId)0, written,
+			&slot.deliversError);
 		return slot;
 	}
 	SemanticSignatureDescriptor* selected = state.signatures.signatureRef(selectedId);
@@ -439,6 +449,8 @@ SemanticLambdaSlot bodyLambdaArgumentSlot(
 		if (valueOrdinal++ != supplied)
 			continue;
 		slot.type = parameter.type;
+		slot.deliversError = ((uint)parameter.flags & (uint)SemanticParameterFlags.GENERATED_COMPLETION) != 0
+			&& !selected.asyncThrownType.isNone();
 		if (written != null) *written = { selected.document, parameter.typeSpan };
 		slot.escapedSlot = parameter.getLifetime().getKind() == SemanticLifetimeKind.ESCAPED;
 		uint genericCount = selected.getGenericParameterCount();
@@ -955,11 +967,53 @@ internal void bindSemanticLambdaParameter(
 	}
 	SemanticTypeId expected = semanticErasedPayload(state.types,
 		state.types.getComponent(callable.componentStart + ordinal));
+	local.deliveredCompletion = !written && callable.asyncCompletionHasError()
+		&& ordinal == semanticAsyncCompletionSlot(state.types, callable);
+	// The error of an async callee arrives in the completion's `thrown` slot, so a lambda that writes it says so.
+	bool unmarkedError = written && frame.slot.deliversError && ordinal + 1 == callable.componentCount
+		&& ((uint)signatureParameterFlags(state.tree,
+			bodyDirectNode(state.tree, parameter, SyntaxNodeKind.VALUE_PARAMETER, 0))
+			& (uint)SemanticParameterFlags.THROWN) == 0;
 	if (!written)
 		local.type = expected;
-	else if (!bodyLambdaTypesAgree(state, local.type, expected))
+	else if (unmarkedError || !bodyLambdaTypesAgree(state, local.type, expected))
 		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.LAMBDA_PARAMETER_TYPE,
 			bodyFirstTypeDescendant(state.tree, parameter).span);
+}
+
+/// Reports whether [value] is a completion handed to an async lambda, or an `auto` copy of one.
+internal bool bodyValueIsDeliveredCompletion(SemanticBodyBindState* state, SyntaxNodeDescriptor value)
+{
+	if (value.kind != SyntaxNodeKind.QUALIFIED_NAME_EXPRESSION)
+		return false;
+	fixed char[SEMANTIC_SIGNATURE_TEXT_CAPACITY] name = default;
+	uint length = bodyLastIdentifier(state.tree, value, name);
+	uint nameBuckets = state.nameHeads.count;
+	if (length == 0 || nameBuckets == 0)
+		return false;
+	for (uint entry = (*state.nameHeads.at(semanticNameHash(name[..length]) & (nameBuckets - 1)));
+		entry != 0; entry = state.locals.at(entry - 1).previousSameName)
+	{
+		SemanticLocalRecord* local = state.locals.at(entry - 1);
+		if (local.declarationSpan.start <= value.span.start && local.scopeEnd > value.span.start
+			&& bodyTextEquals(local.name(), name[..length]))
+			return local.deliveredCompletion;
+	}
+	return false;
+}
+
+/// Reports whether [value] is a callable that cannot be the completion of a call whose async callee reports an
+/// error. The error arrives by value: a lambda written at the call takes it, its parameter marked `thrown`, and so
+/// does the completion handed to an async lambda. No written callable type does.
+internal bool bodyRefusesDeliveredError(SemanticBodyBindState* state, SyntaxNodeDescriptor value)
+{
+	if (value.kind == SyntaxNodeKind.LAMBDA_EXPRESSION || bodyValueIsDeliveredCompletion(state, value))
+		return false;
+	SemanticBoundExpressionDescriptor described = describeSemanticExpression(state.types, state.signatures,
+		state.symbols, state.tree, value, state.locals.range(0, state.locals.count), state.signature,
+		state.constants);
+	return described.category == SemanticValueCategory.CALLABLE
+		|| semanticCallableTypeKind(state.types.typeKind(semanticUnqualifiedType(state.types, described.type)));
 }
 
 /// Checks the expression body of the lambda [lambda] against the result its target requires. A block
