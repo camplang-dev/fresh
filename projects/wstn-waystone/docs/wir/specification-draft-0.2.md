@@ -799,6 +799,8 @@ A global that a `WIR_MODULE` import names is the storage of the provider's globa
 
 A global that a `NATIVE_LIBRARY` import of kind `SYMBOL_GLOBAL` names is a data symbol of that library, such as a C `extern int counter;`: the importing module declares a global of the symbol's type without an initializer, and reads, writes and address-of use the symbol's own storage. The record names the library and the symbol; its calling convention is `CDECL` and its flags are zero. The verifier refuses an initializer, a missing library name or entry name, and any other convention or flag (format 0.8).
 
+A native build for Windows reads the exports of the selected shared libraries to declare such a global. A symbol one of them exports is declared `dllimport`; any other is a plain external declaration, which binds a static library's data. When a selected shared library and a static library on the link both define the symbol, the shared library's definition is the one bound.
+
 ## 13.4 Native and interpreted interoperation
 
 Mixed execution uses typed thunks at the boundary. A thunk marshals Waystone semantic arguments and results to the selected native ABI or vice versa. The function slot remains stable regardless of whether its current implementation is interpreted, AOT-compiled, or native-imported.
