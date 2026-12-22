@@ -1233,8 +1233,8 @@ struct WaystoneFunction {
     uint8_t reserved;
 
     uint32_t reg_type_first;
-    uint32_t local_object_first;
-    uint32_t local_object_count;
+    uint32_t local_object_first;   // offset 28: row index of the function's first local object
+    uint32_t local_object_count;   // offset 32: at most 65535
 
     uint32_t ref_table_set;
     uint32_t callsite_first;
@@ -1245,6 +1245,8 @@ struct WaystoneFunction {
     DebugFunctionId debug_info;
 };
 ```
+
+The `LOCAL_OBJECTS` rows of one function are consecutive: the record's `local_object_first` is the zero-based row of its first local object and `local_object_count` the number of rows it owns. The `LocalObjectId` in each row, and the `Bx` operand of `ADDR.LOCAL`, `LOAD.LOCAL`, `STORE.LOCAL` and `OBJECT.ZERO`, is the object's number within its function, counted from one, so two functions both have a local object 1 and a module can have more than 65535 local objects in all. A function with more than 65535 cannot be numbered. The verifier checks that each function's rows are in range, name the function and are numbered from one, and that every local operand is between 1 and the function's count.
 
 A `FunctionVersion` at runtime points to this immutable record plus its bound side tables and any replacement generation metadata.
 
@@ -1807,7 +1809,7 @@ ADDR.RODATA rA, #object
 ADDR.FUNC   rA, #function
 ```
 
-`ADDR.LOCAL` yields a pointer to the current frame's named addressable local object. The local descriptor determines the target type, placement within frame storage, lifetime, and alignment.
+`ADDR.LOCAL` yields a pointer to the current frame's named addressable local object. The local descriptor determines the target type, placement within frame storage, lifetime, and alignment. `#local` is the object's number within the current function, counted from one (section 17.6).
 
 `ADDR.GLOBAL` yields the current stable address of a global or static object through its `GlobalSlot` binding.
 
@@ -1991,7 +1993,7 @@ The type determines size, alignment, address spaces, and whether a special copy 
 OBJECT.ZERO #local
 ```
 
-`Bx` is the ID of one of the current function's local objects. `A` is zero and the instruction reads no register.
+`Bx` is the number of one of the current function's local objects, counted from one within the function. `A` is zero and the instruction reads no register.
 
 Initializes that local object to the C semantic zero-initialized state for its type. This is not necessarily equivalent to filling all bytes with zero because a pointer member may have a non-zero null representation or a target may define other non-zero semantic zero representations.
 
@@ -3984,6 +3986,8 @@ unnamed; only the field carries names. Both readers accept exactly 0.11; old ima
 compatibility path. See [container-v1.md, Physical parameters](container-v1.md#physical-parameters).
 
 Format 0.12 adds the register bank prefix (section 20.7). A function record stores its register count in two bytes at offset 20 and its parameter count at offset 22, a callsite record stores its first argument register and its result and pointer registers in two bytes, and a wide descriptor record is 20 bytes. Both readers accept exactly 0.12; old images must be rebuilt, without a compatibility path. A function that uses only registers below 256 has the same code section as before.
+
+Format 0.13 numbers local objects within their function. A function record stores the row of its first local object at offset 28 and its count of local objects at offset 32, a `LOCAL_OBJECTS` row stores the object's number within its function in its `LocalObjectId` field, and the operand of `ADDR.LOCAL`, `LOAD.LOCAL`, `STORE.LOCAL` and `OBJECT.ZERO` is that number, so the 65535 limit applies to each function and not to the module. Both readers accept exactly 0.13; old images must be rebuilt, without a compatibility path. A module whose functions are numbered the same either way, because only one function has local objects, differs only in the version.
 
 ## 48.2 Feature declarations
 

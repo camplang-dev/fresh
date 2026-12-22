@@ -389,7 +389,9 @@ errors explicit while preserving the exact final byte sequence in WIR.
 constant expression; omitted initialization is zero storage. `READONLY` marks a
 global that no instruction stores to; its initializer is as static as any global's.
 `LOCAL` appears in a `PROC` before `REGISTERS`, belongs to that function, and
-creates a WIR local-object record.
+creates a WIR local-object record. A function's local objects are numbered from
+one in declaration order, and an instruction such as `ADDR.LOCAL` names one by
+that number within its own function.
 
 ```wirs
 Int TYPE c_int
