@@ -163,6 +163,9 @@ A data signature describes an external object; it adds no storage, initializer o
 `GLOBALS` section to the companion. Static references bind the exported storage directly.
 Shared data references on Windows declare that object with `dllimport`.
 
+Consuming a static library through its companion is not supported yet: Camp refuses a direct reference to one, and
+a consumer references the library's project with `:static` instead.
+
 `makeNativeCompanionForTarget` combines producer-selected metadata with types
 selected by the binder for explicit target facts. Bound integer and struct heads
 become their selected shapes, inactive fields and static function types are
