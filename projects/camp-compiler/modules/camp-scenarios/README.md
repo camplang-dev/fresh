@@ -26,12 +26,13 @@ Language-server transcripts live in the [camp-lsp test suite](../camp-lsp/README
 
 ## Steps
 
-`CAMPC ARGS`, `CAMPC_PROGRESS ARGS`, `COPY A B`, `REMOVE P`, `ENV NAME=VALUE`, `FILES GLOB`, `READ_TEXT FILE`, `SAME_BYTES A B`, `STDLIB DIR` and `WIR_DEBUG_LINES FILE`, in capitals; an unknown or
+`CAMPC ARGS`, `CAMPC_PROGRESS ARGS`, `CCLIENT SOURCE PROJECT NAME [PROJECT NAME ...]`, `COPY A B`, `REMOVE P`, `ENV NAME=VALUE`, `FILES GLOB`, `READ_TEXT FILE`, `SAME_BYTES A B`, `STDLIB DIR` and `WIR_DEBUG_LINES FILE`, in capitals; an unknown or
 lower-case command is an error in the scenario. `CAMPC` passes `--quiet` for build/run/test/cover;
 `CAMPC_PROGRESS` checks default progress, masking only valid timestamps and summary durations. `STDLIB DIR` builds the in-tree standard library into `DIR/lib/std/std.wir`, the
 image an installation holds, and points `CAMP_HOME` at it, for the scenarios that run on the real library; every other scenario
 builds with `--nostdlib` or its own fixture library.
 A standalone `""` in a `CAMPC` or `CAMPC_PROGRESS` step passes one empty argument.
+`CCLIENT` compiles and runs a separate C source against the named shared projects built for host Release in the same scenario. It invokes the host C compiler (`CC` or clang/GCC on Unix; `cl.exe` from a prepared MSVC environment on Windows), includes each delivered public-header directory, links each delivered library in the given order, and compares the client's exit status and output. The step needs at least one project/name pair; it is for delivered C clients, not a general-purpose build command.
 `READ_TEXT` includes a generated text report in the expected transcript.
 `SAME_BYTES` records whether two files have identical contents.
 
