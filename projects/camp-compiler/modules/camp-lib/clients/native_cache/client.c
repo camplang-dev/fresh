@@ -42,8 +42,8 @@ static int check_source(char *source, const char *path, long expected, int inval
     char build_path[] = "work/app.campbuild";
     char source_path[] = "work/src/main.camp";
     CampBuildInput documents[] = {
-        {build_path, sizeof build_path - 1, manifest, sizeof manifest - 1, CampBuildInputKind_MANIFEST},
-        {source_path, sizeof source_path - 1, source, strlen(source), CampBuildInputKind_SOURCE}
+        {build_path, sizeof build_path - 1, (const uint8_t *)manifest, sizeof manifest - 1, CampBuildInputKind_MANIFEST},
+        {source_path, sizeof source_path - 1, (const uint8_t *)source, strlen(source), CampBuildInputKind_SOURCE}
     };
     CampServiceOptions options = {CampServiceProfile_IDE_BASIC, 0, NULL, 0};
     CampOperationStatus status;
