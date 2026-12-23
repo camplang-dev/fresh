@@ -94,5 +94,6 @@ or GCC `-O0 -g`. Keep the same CRT selection for the archive and consumer.
 Native debuggers can break on generated C names such as `__wstn_runtime_open`
 and inspect typed parameters and fields such as `options.importCount`. Add the
 runtime module's source directory to the debugger's source search path for the
-generated `#line` mappings. The v1 C API does not expose the interpreted WIR
+generated `#line` mappings, which a tree has when it is built with debug
+information. The v1 C API does not expose the interpreted WIR
 debugger's breakpoint, stepping or inspection operations.
