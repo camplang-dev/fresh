@@ -1,23 +1,18 @@
 namespace Wstn;
 
-/// Records the eligible targets where a predicate is known true or false.
-/// @remarks A target absent from both masks has an unresolved fact.
-public struct WirAotPredicateTargets
-{
-	ulong trueOn;
-	ulong falseOn;
-}
-
 struct WirAotPortableMacro
 {
 	fixed char[TARGET_CATALOG_NAME_CAPACITY] text;
 	uint length;
 }
 
-/// Evaluates one portable image's predicate pool over a deterministic target set.
+/// Evaluates one portable image's predicate pool as conditions over its facts.
+/// @remarks A catalog fact stays a variable of its conditions. Any other fact is fixed by the build's facts, and a fact
+/// the build does not fix is unresolved. The eligible targets only say which `WSTN_TARGET_*` macros the tree's condition
+/// header defines the catalog facts from.
 public escaped class WirAotPortablePredicates
 {
-	fixed WirAotPredicateTargets[WIR_PREDICATE_MAX_EVALUATION_NODES + 1] values;
+	fixed WirAotCond[WIR_PREDICATE_MAX_EVALUATION_NODES + 1] conds;
 	fixed WirAotPortableMacro[TOOLCHAIN_TARGET_CAPACITY] macros;
 	uint predicateCount;
 	uint count;
@@ -30,6 +25,10 @@ public escaped class WirAotPortablePredicates
 	Allocator* factAllocator;
 	// The pointer size in bytes of each target, by mask bit index.
 	fixed uint[TOOLCHAIN_TARGET_CAPACITY] pointerSizes;
+	// The decision diagrams of the conditions, and what allocated them.
+	escaped WirAotCondPool* pool;
+	bool anyUnresolved;
+	WirAotCond requirementOn;
 
 	WirAotPortablePredicates(uint predicateCount)
 	{
@@ -39,18 +38,115 @@ public escaped class WirAotPortablePredicates
 	internal ~WirAotPortablePredicates()
 	{
 		within (this.conditionAllocator) delete this.conditionOrder;
-		within (this.factAllocator) delete this.facts;
+		within (this.factAllocator)
+		{
+			delete this.facts;
+			delete this.pool;
+		}
 	}
 
 	/// Returns the mask of every selected target.
 	public ulong allTargets() => this.all;
 
-	/// Returns truth masks for an image predicate. Predicate zero is implicit true.
-	public WirAotPredicateTargets evaluate(WirPredicateId predicate)
+	/// Returns the condition of an image predicate. Predicate zero is implicit true.
+	public WirAotCond evaluate(WirPredicateId predicate)
 	{
 		if (predicate.raw() > this.predicateCount)
 			return default;
-		return this.values[predicate.raw()];
+		return this.conds[predicate.raw()];
+	}
+
+	/// What the image requires of every build: what its code is written under.
+	internal WirAotCond requirement() => this.requirementOn;
+	internal WirAotCond always() => { WIR_AOT_COND_ALWAYS };
+	internal WirAotCond never() => { WIR_AOT_COND_NEVER };
+	internal bool isAlways(WirAotCond value) => value.id == WIR_AOT_COND_ALWAYS;
+	internal bool isNever(WirAotCond value) => value.id == WIR_AOT_COND_NEVER;
+	internal WirAotCond and(WirAotCond left, WirAotCond right) => this.pool.and(left, right);
+	internal WirAotCond or(WirAotCond left, WirAotCond right) => this.pool.or(left, right);
+	internal WirAotCond not(WirAotCond value) => this.pool.not(value);
+	/// The condition that holds where [value] holds and [other] does not.
+	internal WirAotCond without(WirAotCond value, WirAotCond other) => this.pool.without(value, other);
+	/// Whether [value] holds wherever [enclosing] holds.
+	internal bool implies(WirAotCond enclosing, WirAotCond value) =>
+		enclosing.id == value.id || value.id == WIR_AOT_COND_ALWAYS
+		|| this.pool.without(enclosing, value).id == WIR_AOT_COND_NEVER;
+	// A guard is written over every value of the facts, so that its text does not depend on the eligible targets. What an
+	// image may do is still judged on those targets alone: combinations of facts that none of them has do not count.
+	/// Whether [value] holds on no eligible target.
+	internal bool onNoTarget(WirAotCond value) => value.id == WIR_AOT_COND_NEVER || this.targetsWhere(value) == 0;
+	/// Whether [value] holds on every eligible target where [enclosing] holds.
+	internal bool covers(WirAotCond enclosing, WirAotCond value) =>
+		enclosing.id == value.id || value.id == WIR_AOT_COND_ALWAYS || this.onNoTarget(this.pool.without(enclosing, value));
+	internal bool resourcesRanOut() => this.pool.hasFailed();
+	internal WirAotCondPool* conditionPool() => this.pool;
+	/// A condition that agrees with [value] wherever [care] holds.
+	internal WirAotCond constrainedBy(WirAotCond value, WirAotCond care) => this.pool.constrained(value, care);
+
+	/// Whether [value] depends on a fact that the build leaves unresolved.
+	/// Whether [value] is unknown anywhere [active] holds.
+	internal bool isUnknownUnder(WirAotCond value, WirAotCond active) =>
+		!this.isNever(active) && this.isUnknown(value);
+	internal bool isUnknown(WirAotCond value) => this.anyUnresolved && this.dependsOnUnresolved(value.id, 0);
+
+	bool dependsOnUnresolved(uint node, uint depth)
+	{
+		if (node < 2 || depth > 4096)
+			return false;
+		uint fact = this.pool.variableOf(node);
+		if (fact < this.facts.length && this.facts[fact].kind == WIR_AOT_FACT_UNRESOLVED)
+			return true;
+		return this.dependsOnUnresolved(this.pool.lowOf(node), depth + 1)
+			|| this.dependsOnUnresolved(this.pool.highOf(node), depth + 1);
+	}
+
+	/// The condition that holds exactly where one of the eligible targets in [mask] is the target.
+	/// @remarks Only a link between images uses it, to carry what one image knows about targets into another.
+	internal WirAotCond fromTargets(ulong mask)
+	{
+		if (mask == 0)
+			return this.never();
+		if ((mask & this.all) == this.all)
+			return this.always();
+		WirAotCond result = this.never();
+		for (uint target = 0; target < this.count; target++)
+		{
+			ulong bit = (ulong)1 << (int)target;
+			if ((mask & bit) == 0)
+				continue;
+			WirAotCond cube = this.always();
+			for (uint fact = 0; fact < this.facts.length; fact++)
+			{
+				if (this.facts[fact].kind != WIR_AOT_FACT_TARGET)
+					continue;
+				WirAotCond literal = this.pool.fact(fact);
+				if ((this.facts[fact].trueOn & bit) == 0)
+					literal = this.pool.not(literal);
+				cube = this.pool.and(cube, literal);
+			}
+			result = this.pool.or(result, cube);
+		}
+		return result;
+	}
+
+	/// The eligible targets on which [value] holds, as a mask by catalog order.
+	internal ulong targetsWhere(WirAotCond value)
+	{
+		ulong where = 0;
+		for (uint target = 0; target < this.count; target++)
+		{
+			ulong bit = (ulong)1 << (int)target;
+			uint node = value.id;
+			while (node >= 2)
+			{
+				uint fact = this.pool.variableOf(node);
+				bool holds = fact < this.facts.length && (this.facts[fact].trueOn & bit) != 0;
+				node = holds ? this.pool.highOf(node) : this.pool.lowOf(node);
+			}
+			if (node == 1)
+				where |= bit;
+		}
+		return where;
 	}
 
 	/// Reads a target macro by mask bit index, in catalog order.
@@ -70,13 +166,16 @@ public escaped class WirAotPortablePredicates
 	// Reads the image's fact names, in fact-ID order from one. Returns false when they are malformed or memory runs out.
 	internal bool readFacts(WirImageView image, within allocator)
 	{
+		this.factAllocator = allocator;
+		this.pool = within (allocator) new WirAotCondPool();
+		if (this.pool == null)
+			return false;
 		WirSectionView section;
 		if (!image.findSection(MATERIALIZATION, out section) || section.entryCount() == 0)
 			return true;
 		const byte[] bytes = section.payload();
 		if ((nuint)section.entryCount() > bytes.length / 5)
 			return false;
-		this.factAllocator = allocator;
 		this.facts = within (allocator) new WirAotPortableFact[section.entryCount()] { ? };
 		if (this.facts.elements == null)
 			return false;
@@ -98,20 +197,35 @@ public escaped class WirAotPortablePredicates
 
 	internal uint pointerSizeAt(uint index) => this.pointerSizes[index];
 
-	// Records what the target last added is: its pointer size and the facts [assignments] set.
-	internal void noteTarget(uint pointerSize, const WirFactAssignment[] assignments)
+	// Records what the target last added is: its pointer size and the facts [assignments] set. A catalog fact is a
+	// variable. Another fact is fixed to what the first target gives it, and unresolved when any target leaves it out.
+	internal void noteTarget(uint pointerSize, const WirFactAssignment[] assignments, TargetContext* context)
 	{
 		this.pointerSizes[this.count - 1] = pointerSize;
 		ulong bit = (ulong)1 << (int)(this.count - 1);
-		for (nuint index = 0; index < assignments.length; index++)
+		bool first = this.count == 1;
+		for (nuint index = 0; index < this.facts.length; index++)
 		{
-			uint fact = assignments[index].fact.raw();
-			if (assignments[index].value && fact != 0 && (nuint)fact <= this.facts.length)
-				this.facts[fact - 1].trueOn |= bit;
+			bool known = index < assignments.length && !assignments[index].fact.isNone();
+			bool value = known && assignments[index].value;
+			if (isWirAotCatalogFact(context, this.facts[index].name))
+			{
+				this.facts[index].kind = WIR_AOT_FACT_TARGET;
+				if (value)
+					this.facts[index].trueOn |= bit;
+				continue;
+			}
+			uint kind = !known ? WIR_AOT_FACT_UNRESOLVED : value ? WIR_AOT_FACT_TRUE : WIR_AOT_FACT_FALSE;
+			if (first)
+				this.facts[index].kind = kind;
+			else if (this.facts[index].kind != kind)
+				this.facts[index].kind = WIR_AOT_FACT_UNRESOLVED;
+			if (value)
+				this.facts[index].trueOn |= bit;
 		}
 	}
 
-	internal bool addTarget(TargetAotText macro, WirPredicatePoolView pool, const WirFactAssignment[] facts)
+	internal bool addTarget(TargetAotText macro)
 	{
 		if (this.count >= this.macros.length || macro.length > TARGET_CATALOG_NAME_CAPACITY)
 			return false;
@@ -121,40 +235,63 @@ public escaped class WirAotPortablePredicates
 		this.macros[this.count].length = macro.length;
 		this.count++;
 		this.all |= bit;
-		this.values[0].trueOn |= bit;
-		for (uint index = 1; index <= this.predicateCount; index++)
-		{
-			WirPredicateId predicate = (WirPredicateId)index;
-			WirAotPredicateTargets value = this.evaluateForTarget(pool, predicate, facts, bit);
-			this.values[index].trueOn |= value.trueOn;
-			this.values[index].falseOn |= value.falseOn;
-		}
 		return true;
 	}
 
-	WirAotPredicateTargets evaluateForTarget(WirPredicatePoolView pool, WirPredicateId predicate,
-		const WirFactAssignment[] facts, ulong bit)
+	// Reads every predicate of [pool] as a condition over the image's facts.
+	internal bool buildConditions(WirPredicatePoolView view)
 	{
-		WirPredicateOpcode operation = pool.operation(predicate);
-		if (operation == WirPredicateOpcode.TRUE)
-			return { bit, 0 };
-		if (operation == WirPredicateOpcode.FALSE)
-			return { 0, bit };
-		uint first = pool.first(predicate);
-		if (operation == FACT)
+		for (nuint index = 0; index < this.facts.length; index++)
+			if (this.facts[index].kind == WIR_AOT_FACT_UNRESOLVED)
+				this.anyUnresolved = true;
+		this.conds[0] = { WIR_AOT_COND_ALWAYS };
+		for (uint index = 1; index <= this.predicateCount; index++)
 		{
-			if (first > facts.length || facts[first - 1].fact.isNone())
-				return default;
-			return facts[first - 1].value ? { bit, 0 } : { 0, bit };
+			WirPredicateId predicate = (WirPredicateId)index;
+			WirPredicateOpcode operation = view.operation(predicate);
+			if (operation == WirPredicateOpcode.TRUE)
+			{
+				this.conds[index] = { WIR_AOT_COND_ALWAYS };
+				continue;
+			}
+			if (operation == WirPredicateOpcode.FALSE)
+			{
+				this.conds[index] = { WIR_AOT_COND_NEVER };
+				continue;
+			}
+			uint first = view.first(predicate);
+			if (operation == FACT)
+			{
+				if (first == 0 || first > this.facts.length)
+					return false;
+				uint kind = this.facts[first - 1].kind;
+				this.conds[index] = kind == WIR_AOT_FACT_TRUE ? this.always()
+					: kind == WIR_AOT_FACT_FALSE ? this.never() : this.pool.fact(first - 1);
+				continue;
+			}
+			WirAotCond left = this.conds[first];
+			if (operation == NOT)
+				this.conds[index] = this.pool.not(left);
+			else if (operation == AND)
+				this.conds[index] = this.pool.and(left, this.conds[view.second(predicate)]);
+			else
+				this.conds[index] = this.pool.or(left, this.conds[view.second(predicate)]);
 		}
-		WirAotPredicateTargets left = this.values[first];
-		if (operation == NOT)
-			return { left.falseOn & bit, left.trueOn & bit };
-		WirAotPredicateTargets right = this.values[pool.second(predicate)];
-		if (operation == AND)
-			return { left.trueOn & right.trueOn & bit, (left.falseOn | right.falseOn) & bit };
-		return { (left.trueOn | right.trueOn) & bit, left.falseOn & right.falseOn & bit };
+		return !this.pool.hasFailed();
 	}
+}
+
+bool isWirAotCatalogFact(TargetContext* context, const char[] atom)
+{
+	fixed char[TARGET_CATALOG_NAME_CAPACITY] name = default;
+	for (uint index = 0; index < context.factCount(); index++)
+	{
+		FactInfo fact;
+		uint length;
+		if (context.factAt(index, out fact) && fact.copyName(name, out length) && name[..length].compareTo(atom) == 0)
+			return true;
+	}
+	return false;
 }
 
 /// Reports whether portable predicate evaluation is ready for lowering.
@@ -198,6 +335,12 @@ public WirAotPortablePredicateResult prepareWirAotPortablePredicates(WirImageVie
 			return { code, null };
 		}
 	}
+	if (!predicates.buildConditions(pool))
+	{
+		WirDiagnosticCode code = predicates.resourcesRanOut() ? EMITTER_CAPACITY_EXCEEDED : PREDICATE_MALFORMED;
+		delete predicates;
+		return { code, null };
+	}
 	WirEntitySelector conditions = createWirEntitySelector(image, default, true);
 	finally conditions.release();
 	if (conditions.allocationFailed())
@@ -206,6 +349,19 @@ public WirAotPortablePredicateResult prepareWirAotPortablePredicates(WirImageVie
 		return { CONDITION_RESOURCE_LIMIT, null };
 	}
 	if (!indexWirAotConditions(predicates, &conditions))
+	{
+		delete predicates;
+		return { EMITTER_CAPACITY_EXCEEDED, null };
+	}
+	// The module requirement is the conjunction of its contributions. Everything the tree defines is under it.
+	predicates.requirementOn = predicates.always();
+	for (uint at = 0; at < conditions.conditionCount(); at++)
+	{
+		WirConditionRecord record = conditions.conditionAt(at);
+		if (record.entityKind == WirConditionEntityKind.MODULE_REQUIREMENT)
+			predicates.requirementOn = predicates.and(predicates.requirementOn, predicates.evaluate(record.predicate));
+	}
+	if (predicates.resourcesRanOut())
 	{
 		delete predicates;
 		return { EMITTER_CAPACITY_EXCEEDED, null };
@@ -232,8 +388,8 @@ WirDiagnosticCode addWirAotPortableTarget(WirAotPortablePredicates* predicates, 
 		return EMITTER_CAPACITY_EXCEEDED;
 	if (status != OK)
 		return TARGET_BINDING_FAILURE;
-	if (!predicates.addTarget(targetMacro.macro, pool, facts))
+	if (!predicates.addTarget(targetMacro.macro))
 		return EMITTER_CAPACITY_EXCEEDED;
-	predicates.noteTarget((uint)context.getDataLayout().getPointerByteSize(), facts);
+	predicates.noteTarget((uint)context.getDataLayout().getPointerByteSize(), facts, context);
 	return OK;
 }
