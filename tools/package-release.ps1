@@ -107,10 +107,7 @@ foreach ($current in $arches) {
 	& (Join-Path $PSScriptRoot 'stamp-compiler.ps1') -Compiler (Join-Path $layout 'bin\campc.exe') -Release $Version
 	Copy-Item -LiteralPath (Join-Path $repoRoot 'extras\editors') -Destination (Join-Path $layout 'extras\editors') -Recurse
 	Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'release-readme.md') -Destination (Join-Path $layout 'README.md')
-	foreach ($document in 'LICENSE', 'TRADEMARKS.md') {
-		$source = Join-Path $repoRoot $document
-		if (Test-Path -LiteralPath $source) { Copy-Item -LiteralPath $source -Destination (Join-Path $layout $document) }
-	}
+	Copy-Item -LiteralPath (Join-Path $repoRoot 'LICENSE') -Destination (Join-Path $layout 'LICENSE')
 	[System.IO.File]::WriteAllText((Join-Path $layout 'VERSION'), "$Version`n$commit`nwin-$current`n", $utf8)
 	$archive = Join-Path $OutputDir "$package.zip"
 	if (Test-Path -LiteralPath $archive) { Remove-Item -Force -LiteralPath $archive }

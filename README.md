@@ -83,3 +83,9 @@ then run these commands from this directory:
 `tools/README.md`). See
 `tools/README.md` for the current orchestration and validation boundaries and
 `TESTING.md` for how to run, write and keep tests.
+
+## License
+
+Camp is licensed under the MIT License. See `LICENSE`.
+
+Programs compiled with Camp are not considered derivative works of Camp merely because they were compiled with Camp, linked with the Camp standard library/runtime, or contain compiler-generated support code.

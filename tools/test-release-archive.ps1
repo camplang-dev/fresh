@@ -25,7 +25,7 @@ try {
 	$root = Join-Path $work $package
 	if (-not (Test-Path -LiteralPath $root -PathType Container)) { throw "test-release-archive: the archive does not hold one folder named $package" }
 	foreach ($file in 'bin\campc.exe', 'bin\camp-lsp.exe', 'bin\camp-dap.exe', 'bin\campc.stamp', 'bin\camp.dll', 'bin\waystone.dll', 'lib\std\std.wir',
-			'VERSION', 'README.md', 'extras\editors\README.md', 'extras\editors\vscode\vscode-camp.vsix') {
+			'VERSION', 'LICENSE', 'README.md', 'extras\editors\README.md', 'extras\editors\vscode\vscode-camp.vsix') {
 		if (-not (Test-Path -LiteralPath (Join-Path $root $file) -PathType Leaf)) { Write-Failure "missing $file" }
 	}
 	$campc = Join-Path $root 'bin\campc.exe'
