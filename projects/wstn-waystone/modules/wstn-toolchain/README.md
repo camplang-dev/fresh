@@ -135,6 +135,12 @@ Target macros and detection conditions (`describeToolchainTargetMacro`) live
 here, not in the target catalog.
 The current `__WSTN_TARGET_*` macros are temporary until after the B10N gate.
 
+A C tree's fact macros are named `<MODULE>_<FACT>`: the module's name in
+capitals with every other character as an underscore, then the fact's name, for
+example `APP_OS_WINDOWS`. The entry module is named by the build's output name.
+A tree's `Makefile` and `build.bat` write them, with the target macro, to
+`build/settings.h`.
+
 ## Compiler messages
 
 `parseToolchainCompilerLine` and `nextToolchainCompilerMessage` read a tool log
