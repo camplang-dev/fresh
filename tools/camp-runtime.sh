@@ -60,6 +60,12 @@ relocate_camp_runtime() {
 		case "$file" in
 			*.dylib) changes+=(-id "@rpath/${file##*/}") ;;
 		esac
+		# A staged image loads only what is beside it, so it names no build folder.
+		local rpath rpaths
+		rpaths="$(otool -l "$file" | sed -En 's/^[[:space:]]+path (\/.*) \(offset [0-9]+\)$/\1/p' | sort -u)" || return
+		while IFS= read -r rpath; do
+			[ -z "$rpath" ] || changes+=(-delete_rpath "$rpath")
+		done <<< "$rpaths"
 		# Every image searches its own directory, so a library finds its sibling whichever image loads it first, and an
 		# external client only needs an rpath (or the library directory) to link either library.
 		if ! otool -l "$file" | grep -A2 LC_RPATH | grep -q 'path @loader_path '; then

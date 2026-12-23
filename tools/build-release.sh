@@ -144,6 +144,16 @@ for library in "$repo_root"/bin/libcamp.dylib "$repo_root"/bin/libwaystone.dylib
 	otool -l "$library" | grep -A2 LC_RPATH | grep -q 'path @loader_path ' \
 		|| { echo "build-release: ${library##*/} has no @loader_path rpath" >&2; exit 1; }
 done
+# An installed macOS image must not name a build folder, or it would load the libraries there instead of its own.
+if [ -f "$repo_root/bin/libcamp.dylib" ]; then
+	for image in "$repo_root/bin/$name" "$repo_root/bin/$lsp_name" "$repo_root/bin/$dap_name" \
+		"$repo_root/bin/libcamp.dylib" "$repo_root/bin/libwaystone.dylib"; do
+		if otool -l "$image" | grep -A2 LC_RPATH | grep -q 'path /'; then
+			echo "build-release: ${image##*/} keeps a build-folder rpath" >&2
+			exit 1
+		fi
+	done
+fi
 echo "build-release: installed $repo_root/bin/$name ($(cat "$repo_root/bin/campc.stamp"))"
 echo "build-release: installed $repo_root/bin/$lsp_name"
 echo "build-release: installed $repo_root/bin/$dap_name"
