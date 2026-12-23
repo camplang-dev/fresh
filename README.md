@@ -24,8 +24,16 @@ numbered `B1-*.md` through `B11-*.md` segment plans live there as well.
 - `tmp/` — ignored temporary work, including migration rehearsals.
 
 Generated `bin/`, `pub/`, `cache/`, and `tmp/` directories are ignored at every
-level. `extras/` will be introduced only when syntax-highlighting or IDE assets
-are ready to be maintained.
+level.
+- `extras/` — editor support: the VS Code extension (`vscode-camp`), installers
+  for other editors and the syntax files.
+
+## Editor support
+
+After `tools/build-release`, run the installer for your editor from
+`extras/editors/` (`install.sh`, or `install.ps1` on Windows). The installers
+use the `camp-lsp` in `bin/`, and the VS Code extension runs `campc` and
+`camp-dap` from beside it. See `extras/editors/README.md`.
 
 ## Quick start
 
