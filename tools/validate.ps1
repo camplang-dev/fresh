@@ -21,7 +21,6 @@ Set-Location -LiteralPath $repoRoot
 Invoke-Check 'validate-structure' { & $bash 'tools/validate-structure.sh' }
 Invoke-Check 'validate-portability' { & $bash 'tools/validate-portability.sh' }
 Invoke-Check 'validate-seeded-world' { & $bash 'tools/validate-seeded-world.sh' }
-Invoke-Check 'sync-std-lib' { & (Join-Path $repoRoot 'tools/sync-std-lib.ps1') -Verify }
 Invoke-Check 'validate-projection-coverage' { & $bash 'tools/validate-projection-coverage.sh' }
 Invoke-Check 'validate-public-docs' { & $bash 'tools/validate-public-docs.sh' }
 Invoke-Check 'generate-diagnostics' { & $bash -c 'if command -v python3 > /dev/null 2>&1; then python3 tools/generate-diagnostics.py --check; else python tools/generate-diagnostics.py --check; fi' }

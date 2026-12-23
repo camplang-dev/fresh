@@ -206,7 +206,6 @@ case "$command" in
 		}
 		# validations, then the fixture scripts
 		step validate "$repo_root/tools/validate.sh"
-		step std-sync-fixtures "$repo_root/tools/run-std-sync-fixtures.sh"
 		step structure-fixtures "$repo_root/tools/run-structure-fixtures.sh"
 		step portability-fixtures "$repo_root/tools/run-portability-fixtures.sh"
 		step cross-compile "$repo_root/tools/cross-compile-check.sh"

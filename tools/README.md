@@ -24,13 +24,11 @@ Fixture runners build copies under their own `tmp/` directory. See
 | `validate-projection-coverage.sh` | Shell validation scans API golden comments in one Python process and checks the inventory with the existing extended-regexp matcher. | Matches the coverage inventory to the set of tracked golden declarations. Each golden exercises one projection case. | When golden discovery enforces the shared coverage inventory. |
 | `validate-public-docs.sh` | Shell validation checks that public and exported compiler declarations have documentation. | API documentation is a source-level requirement beyond the result of a compiled test. | When compiler lint enforces this policy and its accessor and destructor exceptions. |
 | `generate-diagnostics.py` | Compiler maintainers regenerate diagnostics after editing `diagnostics.def`. Shell validation runs `--check`. | Generates several sources and code maps from one input. The compiler needs the generated definitions to build before tests can run. | When the compiler build generates and checks these definitions. |
-| `sync-std-lib.sh`, `sync-std-lib.ps1` | Library maintainers update or compare a bootstrap library snapshot. Validation checks the tracked stamp. | Reconciles a shared source tree with a separate installation and verifies file hashes before compilation. | When a package or build step can import and verify the shared source set and exclusions. |
 | `smoke-lsp.sh`, `smoke-lsp.ps1` | Release builds and maintainers check a staged or installed language server. | Uses real process pipes to cover protocol framing, diagnostics, hover, shutdown and trace output. Unit tests stop at the server's in-process boundary. | When the Camp harness can exercise the installed server and capture its streams. |
 | `smoke-dap.sh`, `smoke-dap.ps1` | Release builds and maintainers check a staged or installed debug adapter. | Uses real process pipes to cover a debug session from launch to disconnect, including the adapter's exit status. | When the Camp harness can drive a complete installed-adapter session. |
 | `smoke-ext-packages.sh` | Maintainers check an installed compiler's external package workflow. | Packs, verifies, publishes and restores through a disposable feed and compares installed-package and source-reference execution. This spans several CLI processes and a real feed. | When package scenarios can drive that complete installed-compiler workflow. |
 | `run-cli-parity.sh` | Compiler maintainers check the installed `campc run` CLI against output goldens and command-line smoke cases. | Covers the OS argument vector, exit status and separate stdout and stderr streams of the installed executable. The golden harness checks the language in process. | When the Camp test runner can launch the installed compiler and capture these outputs. |
 | `run-portability-fixtures.sh` | The test gate and maintainers changing the portability check run it against small generated module trees. | Verifies allowed and rejected source patterns at the validator's filesystem and exit-status boundary. | When the replacement portability lint tests the same examples directly. |
-| `run-std-sync-fixtures.sh` | The test gate and maintainers changing the sync tool exercise its modes and failures on generated libraries. | Checks the sync process exit, tracked changes and file contents, including missing, changed and excluded files. | When the sync tool can be exercised through an equivalent file and process harness. |
 | `run-tests.sh c-clients` | The gate runs it on macOS and Linux. Maintainers can run it directly after changing a public header or the library build. | Builds the Camp and Waystone shared libraries with the installed compiler (`build-release.sh`) and compiles the maintained C clients against the published headers with the system C compiler under `-std=c99 -pedantic-errors -Wall -Wextra -Werror`. Runs them with the matching standard library image and compares the installed Waystone library with the public export list. A Camp `@test` cannot compile external C against the published headers. On Windows, run `python projects/camp-compiler/modules/camp-lib/clients/check_waystone_exports.py PATH_TO_WAYSTONE_DLL` from the Visual Studio Developer Command Prompt to check the DLL. | Retire it if the Camp test runner can compile and run external C clients. |
 | `run-structure-fixtures.sh` | The test gate and maintainers changing graph validation exercise valid and invalid manifests and a missing tool. | A project test cannot compile an invalid module graph or remove tools from the validator's process path. | When a replacement graph check can exercise the same negative cases. |
 | `structure-fixtures/` | `run-structure-fixtures.sh` reads the graph and source-inclusion examples. | They supply intentionally malformed repository structures separate from the buildable source tree. | Retire with the structure runner if the replacement covers these cases. |
@@ -111,15 +109,6 @@ Camp `@test` suite. A successful build installs the host `campc` executable
 directly in `projects/camp-compiler/bin/`; target-specific build intermediates
 remain below that directory.
 
-## Standard-library synchronization
-
-`sync-std-lib.sh` and `sync-std-lib.ps1` keep `projects/std-lib` byte-identical
-to the shared set of a bootstrap installation's library and write
-`projects/std-lib/std-sync.stamp`. They take `--source`/`-Source` or derive the
-library from the installation containing `CAMP_BOOTSTRAP_TOOL`, and offer update,
-check and verify modes (see `projects/std-lib/README.md`). `validate.sh` runs the
-stamp verification, which needs no bootstrap.
-
 ## Compiler stamp
 
 `build-debug.sh`, `build-release.sh` and their PowerShell twins write `campc.stamp` beside each compiler they produce, through
@@ -196,16 +185,11 @@ bootstrap, then runs `build-release.sh`.
 
 ## Minimum bootstrap version
 
-The B8 segment requires a bootstrap Release `campc` that carries the prepared
-standard library (canonical configuration names, `@import`, the reserved atomic
-identities, the shared and bootstrap-only build split, and the C-free library
-code), and whose library is the one `projects/std-lib` was synchronized from
-(its fixes for BUG-586 and BUG-588 changed library tests, so an older
-installation fails `sync-std-lib.sh --check`). The minimum version is
-`v0.14.0-preview.1+7fd7affe4fe36d2aa83fa2410e58c83c2aba3abc`, with fixes for
-BUG-644 and BUG-651 through BUG-663. The build wrappers take the bootstrap from
-`CAMP_BOOTSTRAP_TOOL`. Fresh builds from a Release installation alone.
-The cross-compile check needs `v0.15.0-preview.1` or later.
+Building Fresh with Bootstrap, for the first pin and for the cross-compile
+check, needs a Release `campc` of a recent enough version. The minimum version
+is `0.15.0-preview.1`, the last regular Bootstrap release. The build wrappers
+take the compiler from `CAMP_BOOTSTRAP_TOOL`. Fresh builds from a Release
+installation alone.
 
 ## External test commands
 

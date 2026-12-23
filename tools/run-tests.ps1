@@ -178,7 +178,6 @@ switch ($Command) {
 		$bash = Find-Bash
 		Set-Location -LiteralPath $repoRoot
 		Invoke-Step 'validate' { & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $repoRoot 'tools/validate.ps1') }
-		Invoke-Step 'std-sync-fixtures' { & $bash 'tools/run-std-sync-fixtures.sh' }
 		Invoke-Step 'structure-fixtures' { & $bash 'tools/run-structure-fixtures.sh' }
 		Invoke-Step 'portability-fixtures' { & $bash 'tools/run-portability-fixtures.sh' }
 		Invoke-Step 'cross-compile' { & $bash 'tools/cross-compile-check.sh' }

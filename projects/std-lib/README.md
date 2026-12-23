@@ -1,16 +1,16 @@
 # Beta Standard Library
 
-This is beta's copy of the standard library. The bootstrap compiler's copy is
-authoritative: the Camp sources, tests and main build file form a shared set
-that both compilers compile unchanged, and this directory holds that set
-byte-for-byte. Beta needs no C input and no C compiler for it.
+This is the Camp standard library, and this copy is the canonical one.
+Bootstrap's copy is frozen at its last release; the cross-compile check
+(`TESTING.md` section 7) shows that Bootstrap can still build the sources here.
+The library needs no C input and no C compiler.
 
 ## Layout
 
-- `std-lib.campbuild`: the main build file, synchronized (the bootstrap names it
+- `std-lib.campbuild`: the main build file (Bootstrap names it
   `std.campbuild`). It ends with optional includes of `std-bootstrap.campbuild`
-  (bootstrap only, never copied here) and `std-beta.campbuild`.
-- `src/` and `tests/`: the library source and its `@test` suite, synchronized.
+  (Bootstrap's own, not kept here) and `std-beta.campbuild`.
+- `src/` and `tests/`: the library source and its `@test` suite.
 - `std-beta.campbuild`: the only library build input that exists in beta alone.
   It configures `STD_FILE` and `STD_TIMER` by formula (the bootstrap's formulas,
   written with canonical target facts), never configures `STD_PLATFORM_HOOKS`,
@@ -18,7 +18,6 @@ byte-for-byte. Beta needs no C input and no C compiler for it.
   `STD_FILE` holds, and `kernel32` on Windows. Every private extern is
   unqualified, so each must be exported by exactly one active provider. The library's image records those lines in
   its own `camp.imports`, so `campc` adds no provider for it; the lines are decided when a program starts.
-- `std-sync.stamp`: the bootstrap version and a SHA-256 per synchronized file.
 - `README.md`: this file.
 
 ## Use
@@ -44,22 +43,3 @@ bootstrap-only. All 30 pass under beta on Windows, Linux and macOS, with the
 bootstrap's results for the same tests, since stage B8N gave the interpreter host
 memory, native call stubs and native error translation. The run needs no C
 compiler and no C99 frontend.
-
-## Synchronization
-
-Synchronized files are not edited by hand. `tools/sync-std-lib.sh` (or
-`tools/sync-std-lib.ps1`) copies the shared set from a bootstrap installation's
-`lib/std` directory and rewrites the stamp:
-
-```sh
-tools/sync-std-lib.sh --source <installation>/lib/std   # update
-tools/sync-std-lib.sh --check                          # compare source, copy and stamp
-tools/sync-std-lib.sh --verify                         # compare copy and stamp only
-```
-
-Without `--source` the tool derives the library from the installation that
-contains `CAMP_BOOTSTRAP_TOOL`. `tools/validate.sh` runs `--verify`, which needs
-no bootstrap installation. A change that beta needs in the library is made in
-the bootstrap's copy first and arrives here by synchronization.
-
-`tools/run-std-sync-fixtures.sh` covers the tool itself.

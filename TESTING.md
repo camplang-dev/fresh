@@ -387,8 +387,8 @@ tools/run-tests.sh cross                  # Bootstrap still builds Fresh and the
 tools/run-tests.sh gate                   # everything this host runs; only when steering asks
 ```
 
-- `gate` includes the fixture scripts (`run-std-sync-fixtures.sh`,
-  `run-structure-fixtures.sh`, `run-portability-fixtures.sh`), the
+- `gate` includes the fixture scripts (`run-structure-fixtures.sh`,
+  `run-portability-fixtures.sh`), the
   validations and the cross-compile check, so the list of what a gate runs lives in one place, in the
   repository. `c-clients` needs a Unix host, so on Windows `gate` says that it
   skips it.

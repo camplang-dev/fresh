@@ -14,44 +14,16 @@ These instructions apply to all work under `beta/`.
 - Alpha may be invoked only as a pinned external bootstrap tool or behavior
   oracle where the active stage permits it.
 
-## Beta issue tracking
+## Issue tracking
 
-- Track beta issues with `tix` from the parent camplang workspace root. Its
-  central `tickets/` directory is intentionally outside beta and unversioned.
-  Ticket management is permitted outside the implementation boundary. Do not
-  create repo-local or remote ticket stores.
-- Make all ticket changes through tix commands, never direct ticket-file
-  edits. Use `tix edit` for body changes without a dedicated command; command
-  failures do not authorize bypassing tix. Criteria use the exact heading
-  `## Acceptance Criteria`. `tix check <id> <number>` toggles one 1-based
-  checkbox per invocation; inspect current state before changing it and
-  verify afterward. See onboarding for command usage and error handling.
-- Follow the ticket workflow in the workspace's
-  `handoffs/beta-handoff-onboarding.md`, including direct assignments,
-  preparation, commits, testing, and review. `fix ticket <id>` authorizes a
-  scoped fix, verification, and commit, but no push; `prepare to fix` waits for
-  a start instruction. Numbered-stage requirements still apply where relevant.
-- Every beta ticket has tag `beta`; compiler tickets also use `camp` and/or
-  `waystone` as applicable. Other tags require prior user approval; suggest
-  new tags instead of inventing them.
-- Search existing tickets before recommending a new one. Creating tickets
-  requires approval unless autonomous creation was explicitly authorized.
-  Assigned tickets may be updated with status, notes, acceptance checkboxes,
-  and dependencies without another approval; do not silently change scope.
-- Fence every code example, repro, command, diagnostic text and identifier
-  list in a ticket with backticks: inline code in single backticks, anything
-  longer than a line in a fenced block (use a language tag such as `camp`),
-  formatted over several lines rather than squeezed onto one. Never escape
-  characters such as `*` inside a fence. Put the text in a file and pass it to
-  tix rather than relying on shell quoting; check the result with `tix show`.
-- Keep concise timestamped ticket notes for decisions, blockers, and results.
-  Implementation agents submit verified committed work as `review`; the user
-  or orchestrator accepts it as `done`. Do not delete/archive tickets without
-  instruction. Use `on-hold` and a next-action note for blocked work.
+- Work is tracked in Gitea: issues in `camp/hq`, conversation in `camp/chat`.
+  Follow `camp/hq`'s `AGENTS.md` for taking, updating and submitting work, and
+  for who files and closes issues.
+- Report a defect or a question you meet along the way as a finding or a
+  question in `camp/chat`, as `camp/hq`'s `AGENTS.md` describes. Do not record
+  anything in the Bootstrap repository's `tests/OutstandingBugs.md`.
 - Canonical plans remain authoritative for architecture and numbered stages.
-  The issues in `camp/hq` track actionable work. Bootstrap defects continue under the existing
-  `dev/tests/OutstandingBugs.md` protocol, including its standing authorization
-  to record confirmed bugs. A separate beta blocker ticket requires approval.
+  The issues in `camp/hq` track actionable work.
 - `TESTING.md` is the testing policy: which kind of test to write, where it
   goes, how to run, accept and move tests. Read it before writing or moving a
   test. Where this file and `TESTING.md` disagree on testing, `TESTING.md`
@@ -89,9 +61,6 @@ These instructions apply to all work under `beta/`.
   editing.
 - At stage start, develop a working checklist from the completion criteria that
   identifies the initial test matrix and every required artifact or measurement.
-- Read and keep the bootstrap repository's `tests/OutstandingBugs.md` in
-  context while writing beta code and while testing beta code. Apply documented
-  workarounds and constraints before diagnosing a new bootstrap issue.
 - Treat token and execution efficiency as an ongoing project constraint. Prefer
   bounded stage requests, batch related edits before testing, preserve valid
   cumulative evidence, and avoid exploratory work outside the active stage.
@@ -195,8 +164,7 @@ These instructions apply to all work under `beta/`.
 - A passing test without a required platform, artifact, measurement, or
   compatibility result does not close a criterion.
 - Do not mark deferred work complete. When an unresolved issue needs tracking
-  beyond the canonical plans, recommend a tix ticket with its consequence and
-  next action; create it only when authorized. Until approval, report the
-  finding in the assigned ticket or required handoff response.
+  beyond the canonical plans, report it as a finding with its consequence and
+  next action.
 - Do not weaken a criterion to match the implementation. Update the plan only
   through an explicit reviewed planning decision.
