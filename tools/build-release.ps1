@@ -1,8 +1,8 @@
 # The PowerShell twin of build-release.sh: promotes the working tree to the installed release. It builds the Release
-# `campc` with the bootstrap compiler and the standard library image with it, checks that nothing is newly broken, and
+# `campc` with the pinned compiler and the standard library image with it, checks that nothing is newly broken, and
 # only then replaces bin\campc.exe, bin\campc.stamp, the Camp and Waystone runtime libraries, lib\std\std.wir, the language server bin\camp-lsp.exe and the debug adapter bin\camp-dap.exe below the
 # repository root. The Release camp-lsp must pass tools\smoke-lsp.ps1 over real pipes before it is installed. It refuses a tree
-# with uncommitted changes under projects/ or tools/. The bootstrap is the first of CAMP_BOOTSTRAP_TOOL, the first line
+# with uncommitted changes under projects/ or tools/. The pinned compiler (TESTING.md section 7) is the first of CAMP_BOOTSTRAP_TOOL, the first line
 # of local/bootstrap-tool, and campc on the path.
 $ErrorActionPreference = 'Stop'
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
@@ -20,7 +20,9 @@ $tool = $env:CAMP_BOOTSTRAP_TOOL
 $localTool = Join-Path $repoRoot 'local/bootstrap-tool'
 if (-not $tool -and (Test-Path $localTool)) { $tool = (Get-Content $localTool -TotalCount 1) }
 if (-not $tool) { $found = Get-Command campc -ErrorAction SilentlyContinue; if ($found) { $tool = $found.Source } }
-if (-not $tool -or -not (Test-Path -LiteralPath $tool -PathType Leaf)) { throw 'build-release: no bootstrap compiler (set CAMP_BOOTSTRAP_TOOL, or write its path in local/bootstrap-tool)' }
+if (-not $tool -or -not (Test-Path -LiteralPath $tool -PathType Leaf)) { throw 'build-release: no pinned compiler (set CAMP_BOOTSTRAP_TOOL, or write its path in local/bootstrap-tool; TESTING.md section 7)' }
+. (Join-Path $PSScriptRoot 'native-target.ps1')
+$target = @(Get-NativeTargetOptions $tool)
 $modules = Join-Path $repoRoot 'projects/camp-compiler/modules'
 $compilerBin = Join-Path $repoRoot 'projects/camp-compiler/bin'
 $savedHome = $env:CAMP_HOME
@@ -33,7 +35,7 @@ function Invoke-In([string] $Directory, [scriptblock] $Block, [string] $What) {
 
 try {
 	Write-Output 'build-release: Release campc'
-	Invoke-In (Join-Path $modules 'campc') { & $tool build campc.campbuild --profile RELEASE } 'the campc Release build'
+	Invoke-In (Join-Path $modules 'campc') { & $tool build campc.campbuild @target --profile RELEASE } 'the campc Release build'
 	$artifact = Get-ChildItem -LiteralPath $compilerBin -Directory | Where-Object { $_.Name -like '*_RELEASE' } |
 		ForEach-Object { Get-ChildItem -LiteralPath $_.FullName -File | Where-Object { $_.Name -eq 'campc.exe' -or $_.Name -eq 'campc' } } |
 		Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
@@ -42,7 +44,7 @@ try {
 	& (Join-Path $PSScriptRoot 'stamp-compiler.ps1') -Compiler $artifact.FullName
 
 	Write-Output 'build-release: Release camp-lsp'
-	Invoke-In (Join-Path $modules 'camp-lsp-main') { & $tool build camp-lsp-main.campbuild --profile RELEASE } 'the camp-lsp Release build'
+	Invoke-In (Join-Path $modules 'camp-lsp-main') { & $tool build camp-lsp-main.campbuild @target --profile RELEASE } 'the camp-lsp Release build'
 	$lspArtifact = Get-ChildItem -LiteralPath $compilerBin -Directory | Where-Object { $_.Name -like '*_RELEASE' } |
 		ForEach-Object { Get-ChildItem -LiteralPath $_.FullName -File | Where-Object { $_.Name -eq 'camp-lsp.exe' -or $_.Name -eq 'camp-lsp' } } |
 		Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
@@ -50,7 +52,7 @@ try {
 	$lspName = $lspArtifact.Name
 
 	Write-Output 'build-release: Release camp-dap'
-	Invoke-In (Join-Path $modules 'camp-dap-main') { & $tool build camp-dap-main.campbuild --profile RELEASE } 'the camp-dap Release build'
+	Invoke-In (Join-Path $modules 'camp-dap-main') { & $tool build camp-dap-main.campbuild @target --profile RELEASE } 'the camp-dap Release build'
 	$dapArtifact = Get-ChildItem -LiteralPath $compilerBin -Directory | Where-Object { $_.Name -like '*_RELEASE' } |
 		ForEach-Object { Get-ChildItem -LiteralPath $_.FullName -File | Where-Object { $_.Name -eq 'camp-dap.exe' -or $_.Name -eq 'camp-dap' } } |
 		Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1

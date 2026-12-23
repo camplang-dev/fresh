@@ -21,10 +21,10 @@ It is production-compiled because a static dependent test module cannot import
 an API guarded by `requires (TEST_MODULE)`; it registers no host image or
 platform-specific behavior.
 
-Run its focused Camp tests with the pinned bootstrap tool:
+Run its focused Camp tests with the pinned compiler (`TESTING.md` section 7):
 
 ```sh
-"$CAMP_BOOTSTRAP_TOOL" test camp-target.campbuild
+"$CAMP_BOOTSTRAP_TOOL" test camp-target.campbuild --target host
 ```
 
 Direct static references: `camp-core` and `camp-target-waystone`.

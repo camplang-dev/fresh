@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Promotes the working tree to the installed release: builds the Release `campc` with the bootstrap compiler, builds the
+# Promotes the working tree to the installed release: builds the Release `campc` with the pinned compiler, builds the
 # standard library image with it, checks that nothing is newly broken, and only then replaces bin/campc,
 # bin/campc.stamp, the Camp and Waystone runtime libraries, lib/std/std.wir, the language server bin/camp-lsp and the debug adapter bin/camp-dap below the repository root. Afterwards
 # `bin/campc` needs no environment variable: it
@@ -11,9 +11,9 @@
 # release has a new compiler, so everything rebuilds; there is no cache. The checks are the standard library image, Hello
 # World and a `List<int>` program built and run by the staged compiler with no CAMP_HOME, and the build and tests of
 # ext-json, ext-argparser and ext-ansiterm with it (nothing of them is copied). The Release `camp-lsp` is built with the
-# bootstrap compiler too and must pass tools/smoke-lsp.sh over real pipes before it is installed; the Release `camp-dap` likewise passes tools/smoke-dap.sh. The bootstrap
-# compiler is the first of:
-# CAMP_BOOTSTRAP_TOOL, the first line of local/bootstrap-tool, campc on the path.
+# same compiler and must pass tools/smoke-lsp.sh over real pipes before it is installed; the Release `camp-dap` likewise passes tools/smoke-dap.sh. The pinned
+# compiler (TESTING.md section 7) is the first of: CAMP_BOOTSTRAP_TOOL, the first line of local/bootstrap-tool, campc on
+# the path. A Bootstrap compiler works too; that is how the pin itself is first built.
 set -euo pipefail
 repo_root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 
@@ -31,14 +31,16 @@ fi
 tool="${CAMP_BOOTSTRAP_TOOL:-}"
 [ -n "$tool" ] || { [ -f "$repo_root/local/bootstrap-tool" ] && tool="$(head -n 1 "$repo_root/local/bootstrap-tool")"; }
 [ -n "$tool" ] || tool="$(command -v campc 2> /dev/null || true)"
-[ -x "$tool" ] && [ ! -d "$tool" ] || { echo "build-release: no bootstrap compiler (set CAMP_BOOTSTRAP_TOOL, or write its path in local/bootstrap-tool)" >&2; exit 2; }
+[ -x "$tool" ] && [ ! -d "$tool" ] || { echo "build-release: no pinned compiler (set CAMP_BOOTSTRAP_TOOL, or write its path in local/bootstrap-tool; TESTING.md section 7)" >&2; exit 2; }
 
 modules="$repo_root/projects/camp-compiler/modules"
 compiler_bin="$repo_root/projects/camp-compiler/bin"
+source "$repo_root/tools/native-target.sh"
+target="$(native_target_options "$tool")"
 
 # --- build the Release campc ------------------------------------------------------------------------------------
 echo "build-release: Release campc"
-(cd "$modules/campc" && "$tool" build campc.campbuild --profile RELEASE)
+(cd "$modules/campc" && "$tool" build campc.campbuild $target --profile RELEASE)
 artifact=''
 while IFS= read -r -d '' candidate; do
 	if [ -z "$artifact" ] || [ "$candidate" -nt "$artifact" ]; then artifact="$candidate"; fi
@@ -46,7 +48,7 @@ done < <(find "$compiler_bin" -mindepth 2 -maxdepth 2 -type f \( -path '*_RELEAS
 [ -n "$artifact" ] || { echo "build-release: the Release build did not produce a campc under $compiler_bin" >&2; exit 1; }
 case "$artifact" in *.exe) name='campc.exe' ;; *) name='campc' ;; esac
 echo "build-release: Release camp-lsp"
-(cd "$modules/camp-lsp-main" && "$tool" build camp-lsp-main.campbuild --profile RELEASE)
+(cd "$modules/camp-lsp-main" && "$tool" build camp-lsp-main.campbuild $target --profile RELEASE)
 lsp_artifact=''
 while IFS= read -r -d '' candidate; do
 	if [ -z "$lsp_artifact" ] || [ "$candidate" -nt "$lsp_artifact" ]; then lsp_artifact="$candidate"; fi
@@ -55,7 +57,7 @@ done < <(find "$compiler_bin" -mindepth 2 -maxdepth 2 -type f \( -path '*_RELEAS
 case "$lsp_artifact" in *.exe) lsp_name='camp-lsp.exe' ;; *) lsp_name='camp-lsp' ;; esac
 
 echo "build-release: Release camp-dap"
-(cd "$modules/camp-dap-main" && "$tool" build camp-dap-main.campbuild --profile RELEASE)
+(cd "$modules/camp-dap-main" && "$tool" build camp-dap-main.campbuild $target --profile RELEASE)
 dap_artifact=''
 while IFS= read -r -d '' candidate; do
 	if [ -z "$dap_artifact" ] || [ "$candidate" -nt "$dap_artifact" ]; then dap_artifact="$candidate"; fi

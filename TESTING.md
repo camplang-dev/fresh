@@ -60,8 +60,8 @@ The rules that go with the table:
    `tests/assets/`, or the test belongs in a golden kind.
 3. **An assertion about a diagnostic, an output or an exit code belongs in a
    golden or scenario**, not a unit test.
-4. **Prefer a language golden over a scenario.** It runs in memory and has
-   a bootstrap oracle; a scenario touches disk.
+4. **Prefer a language golden over a scenario.** It runs in memory; a
+   scenario touches disk.
 5. **Language features get goldens, never unit tests.** Unit tests at a
    module are for its API and internal contracts. They do not stand in for
    golden evidence.
@@ -151,18 +151,9 @@ left out when empty.
 - **Skipped placeholders** (`ID-name.skip.camp`) keep the ID and a one-line
   Purpose, with no code and no expected file.
 
-**The bootstrap oracle (bootstrap first).**
-- Run every new or changed `output` or `errors` row through the bootstrap
-  (`$CAMP_BOOTSTRAP_TOOL`, the Release `dev/bin/campc`) before you trust
-  beta's result. Build it as the harness does: `--artifact exec`,
-  `--nostdlib` and the four `-d TEST_*` facts.
-  `tools/run-cli-parity.sh` shows the exact build file.
-- If they differ, re-read the semantics documents. Never guess. If the
-  documents settle it, fix beta, or record a bootstrap bug (a BB queue
-  entry). If they do not, ask.
-- A row the bootstrap is known to get wrong says so in the header, naming
-  the bug. Remove the remark when a bootstrap Release fixes it.
-- `api` goldens and beta-only features have no oracle.
+**Checking a result.** Read the actual output before you accept it. If it
+surprises you, re-read the semantics documents; never guess. If they settle it,
+fix the compiler. If they do not, ask.
 
 **Checklists.**
 - Every golden ID has a line in its group's checklist: state, purpose and
@@ -209,8 +200,6 @@ build file carries `--name`, which is the module name of its `.wir`.
 - **Modes.** `output` and `errors`. An `api` cross-module golden is not
   supported yet.
 - **Locations** print relative to the golden folder (`lib/lib.camp(3,5)`).
-- **The bootstrap oracle** runs the `source` kind only, as one project build.
-  A difference in the `wir` kind is beta's alone.
 - **Expand first.** A project golden about crossing a module is converted to
   this mode rather than given a twin.
 
@@ -289,7 +278,7 @@ CAMPC run app/app.campbuild
   Windows work.
 - `editor/NN-area/`: editor goldens (section 6).
 
-**Groups, IDs and the bootstrap:**
+**Groups and IDs:**
 - Each numbered group is one parent `@test`, and each scenario is a child
   you can filter, as with goldens.
 - IDs have the form `cli-03-07-name` or `targets-02-01-name`. They are
@@ -298,9 +287,8 @@ CAMPC run app/app.campbuild
   to them all the same.
 - Each group has a `CHECKLIST.md` with one line per ID. The module root has
   a summary with one line per group.
-- Scenarios are beta-only, because the bootstrap's command line is a
-  different product. `tools/run-cli-parity.sh` and
-  `tools/run-test-parity.sh` stay as the parity checks.
+- `tools/run-cli-parity.sh` stays as the check of the installed executable's
+  arguments, streams and exit status.
 
 ## 6. Editor goldens
 
@@ -343,8 +331,8 @@ int main() => tw/*^symbol^definition^documentation^references*/ice(4);
 - **Before a commit,** run the module tests and golden groups the change
   touches, plus `tools/compare-outputs.sh` against the newest record. These
   checks show nothing obvious is broken; they are not exhaustive.
-- **While the bootstrap still builds Fresh,** run a Fresh self-build for
-  every change that adds or changes a language rule.
+- **Run a Fresh self-build** for every change that adds or changes a
+  language rule.
 - **Full suites run only at a gate, or when steering asks.** After a fix
   found by a full run, rerun only the affected groups, not the whole suite
   again, and only on hosts that already had a full run.
@@ -363,10 +351,11 @@ int main() => tw/*^symbol^definition^documentation^references*/ice(4);
 run; `tools/build-release.sh` promotes a committed tree to `bin/` and `lib/`
 (`tools/README.md`, "Builds"). The golden suite uses the installed Fresh
 compiler and runs natively against the shared Camp and Waystone libraries.
-The explicit `bootstrap` command checks a single language fixture with Bootstrap.
+Builds and the other unit tests use the pinned compiler (below).
 
 **Without the script.** Run these commands from the beta root. The module
-example uses `CAMP_BOOTSTRAP_TOOL` set to the Release Bootstrap compiler.
+example uses `CAMP_BOOTSTRAP_TOOL` set to the pinned compiler, which needs
+`--target host` because Fresh builds WIR by default.
 
 ```sh
 # one golden group (parents are testsuite01Structure ... testsuite24Attributes)
@@ -374,7 +363,7 @@ bin/campc test projects/camp-compiler/modules/camp-testsuite/camp-testsuite.camp
 # one golden
 bin/campc test projects/camp-compiler/modules/camp-testsuite/camp-testsuite.campbuild --target host --profile RELEASE --filter 'testsuite12Lifetimes/12-1-26-localScopeOutlives'
 # one module's unit tests
-"$CAMP_BOOTSTRAP_TOOL" test projects/camp-compiler/modules/camp-semantics/camp-semantics.campbuild
+"$CAMP_BOOTSTRAP_TOOL" test projects/camp-compiler/modules/camp-semantics/camp-semantics.campbuild --target host
 ```
 
 `--filter` matches a test's manifest ID, qualified name or simple name, and
@@ -394,19 +383,70 @@ tools/run-tests.sh scenario cli-03-07     # one scenario
 tools/run-tests.sh module camp-semantics  # one module's unit tests
 tools/run-tests.sh c-clients              # C clients of the Camp and Waystone public headers (strict C99, both headers)
 tools/run-tests.sh changed                # unit tests of the modules changed since HEAD
-tools/run-tests.sh bootstrap 12-1-26      # the bootstrap-first check of a golden
+tools/run-tests.sh cross                  # Bootstrap still builds Fresh and the shared Std
 tools/run-tests.sh gate                   # everything this host runs; only when steering asks
 ```
 
 - `gate` includes the fixture scripts (`run-std-sync-fixtures.sh`,
-  `run-structure-fixtures.sh`, `run-portability-fixtures.sh`) and the
-  validations, so the list of what a gate runs lives in one place, in the
+  `run-structure-fixtures.sh`, `run-portability-fixtures.sh`), the
+  validations and the cross-compile check, so the list of what a gate runs lives in one place, in the
   repository. `c-clients` needs a Unix host, so on Windows `gate` says that it
   skips it.
 - `changed` never expands to the golden suite. Add the groups your change
   concerns yourself.
 - Results are one line per group, plus a summary to paste into a commit or
   ticket.
+
+### The pinned compiler
+
+Fresh is built by a **pinned Fresh compiler**: a Release build of the Gitea
+tag `pin/2026-12-23`. It stays until Fresh has its own release on GitHub.
+The build and test scripts take it from `CAMP_BOOTSTRAP_TOOL`, else from the
+first line of the ignored `local/bootstrap-tool` (the names are kept from the
+time Bootstrap did this job).
+
+Build it once per machine, from your Fresh clone, in a worktree of its own.
+Bootstrap builds the tag, then the result builds the tag again:
+
+```sh
+git fetch --tags
+git worktree add --detach ../pin pin/2026-12-23
+CAMP_BOOTSTRAP_TOOL="$HOME/.camp/bin/campc" ../pin/tools/build-release.sh
+CAMP_BOOTSTRAP_TOOL="$(cd ../pin && pwd)/bin/campc" ../pin/tools/build-release.sh
+printf '%s\n' "$(cd ../pin && pwd)/bin/campc" > local/bootstrap-tool
+```
+
+```powershell
+git fetch --tags
+git worktree add --detach ..\pin pin/2026-12-23
+$env:CAMP_BOOTSTRAP_TOOL = "$HOME\.camp\bin\campc.exe"; ..\pin\tools\build-release.ps1
+$env:CAMP_BOOTSTRAP_TOOL = (Resolve-Path ..\pin\bin\campc.exe).Path; ..\pin\tools\build-release.ps1
+Set-Content local\bootstrap-tool $env:CAMP_BOOTSTRAP_TOOL
+Remove-Item Env:CAMP_BOOTSTRAP_TOOL
+```
+
+The first command of each pair names a Bootstrap release, here the one its
+installer puts in `.camp`; any Bootstrap `v0.15.0-preview.1` or later does.
+
+- The pin compiles Fresh with its own standard library. Source that needs a
+  newer compiler or library waits for a new pin.
+- Never update the pin worktree in place. A new pin is a new tag, named in
+  this section, and each machine builds it again.
+
+### The cross-compile check
+
+Bootstrap `v0.15.0-preview.1` or later must still build Fresh and the shared
+standard library. Run the check at gates, and when a ticket asks:
+
+```sh
+tools/run-tests.sh cross [BOOTSTRAP_CAMPC]
+```
+
+It builds the committed tree in a scratch copy: `campc`, `camp-lsp`,
+`camp-dap` and the shared library sources. The Bootstrap compiler is the
+argument, else `CAMP_CROSS_TOOL`, else `~/.camp/bin/campc`. It replaces the
+parity runs and the bootstrap-first goldens; differences in behaviour are no
+longer compared or recorded.
 
 **Keeping rebuilds down:**
 - `camp-testsuite` and `camp-scenarios` link the distributed Camp and
@@ -482,7 +522,6 @@ and camp-lowering. They move to the kinds above, incrementally.
    - steering sets a share of each later stage for dedicated moves, until
      the inventory has no G, X, S or D rows left;
    - this should finish before the command line and API freeze in B10F.
-6. **Bootstrap first** applies to every moved language golden row.
 
 ## 10. Tests the later segments add
 

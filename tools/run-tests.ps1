@@ -1,5 +1,5 @@
 # The PowerShell twin of run-tests.sh (TESTING.md section 7): golden, scenario, module, changed and gate.
-# `bootstrap ID` runs tools/bootstrap-golden.sh and needs bash (Git bash on Windows).
+# `cross [CAMPC]` runs tools/cross-compile-check.sh and needs bash (Git bash on Windows).
 #
 #   tools/run-tests.ps1 golden 12
 #   tools/run-tests.ps1 golden 12-1-26
@@ -7,6 +7,7 @@
 #   tools/run-tests.ps1 scenario cli-03-07
 #   tools/run-tests.ps1 module camp-semantics
 #   tools/run-tests.ps1 changed
+#   tools/run-tests.ps1 cross
 #   tools/run-tests.ps1 gate
 param([Parameter(Position = 0)][string]$Command, [Parameter(Position = 1)][string]$Argument)
 $ErrorActionPreference = 'Stop'
@@ -16,6 +17,7 @@ $localTool = Join-Path $repoRoot 'local/bootstrap-tool'
 if (-not $tool -and (Test-Path $localTool)) { $tool = (Get-Content $localTool -TotalCount 1) }
 if (-not $tool) { $found = Get-Command campc -ErrorAction SilentlyContinue; if ($found) { $tool = $found.Source } }
 $modules = 'projects/camp-compiler/modules'
+. (Join-Path $PSScriptRoot 'native-target.ps1')
 $logDir = Join-Path $repoRoot 'tmp/run-tests'
 New-Item -ItemType Directory -Force -Path $logDir | Out-Null
 $log = Join-Path $logDir 'LAST.log'
@@ -80,9 +82,11 @@ function Invoke-CampcTest([string]$Dir, [string]$Build, [string[]]$Options = @()
 		# support module (through camp-scenarios and camp-lsp), so the installed beta campc runs both suites.
 		$compiler = $installed
 	} elseif (-not $compiler -or -not (Test-Path -LiteralPath $compiler -PathType Leaf)) {
-		Write-Error "run-tests: no bootstrap compiler at $compiler (set CAMP_BOOTSTRAP_TOOL)"
+		Write-Error "run-tests: no pinned compiler at $compiler (set CAMP_BOOTSTRAP_TOOL; TESTING.md section 7)"
 		exit 2
 	}
+	# The pinned compiler builds WIR by default; unit tests run as native programs.
+	if ($compiler -eq $tool) { $Options = @(Get-NativeTargetOptions $compiler) + $Options }
 	Write-Output "+ (cd $Dir; $compiler test $Build $($Options -join ' '))"
 	$hadHome = Test-Path Env:CAMP_HOME
 	$savedHome = $env:CAMP_HOME
@@ -115,7 +119,7 @@ function Write-Summary {
 	if ($script:failed -eq 0) { Write-Output 'result: passed' } else { Write-Output "result: $($script:failed) group(s) failed"; exit 1 }
 }
 
-if ($Command -notin @('bootstrap', 'golden', 'scenario', 'module') -and (-not $tool -or -not (Test-Path -LiteralPath $tool -PathType Leaf))) { Write-Error "run-tests: no bootstrap compiler at $tool (set CAMP_BOOTSTRAP_TOOL)"; exit 2 }
+if ($Command -notin @('cross', 'golden', 'scenario', 'module') -and (-not $tool -or -not (Test-Path -LiteralPath $tool -PathType Leaf))) { Write-Error "run-tests: no pinned compiler at $tool (set CAMP_BOOTSTRAP_TOOL; TESTING.md section 7)"; exit 2 }
 $suite = "$modules/camp-testsuite"
 $scenarios = "$modules/camp-scenarios"
 $lsp = "$modules/camp-lsp"
@@ -162,7 +166,12 @@ switch ($Command) {
 		Write-Output "(the golden suite is never part of 'changed'; add the groups your change concerns)"
 		Write-Summary
 	}
-	'bootstrap' { & bash (Join-Path $repoRoot 'tools/bootstrap-golden.sh') $Argument; exit $LASTEXITCODE }
+	'cross' {
+		. (Join-Path $PSScriptRoot 'find-bash.ps1')
+		Set-Location -LiteralPath $repoRoot
+		$arguments = @('tools/cross-compile-check.sh'); if ($Argument) { $arguments += $Argument }
+		& (Find-Bash) @arguments; exit $LASTEXITCODE
+	}
 	'gate' {
 		# validations, then the fixture scripts
 		. (Join-Path $PSScriptRoot 'find-bash.ps1')
@@ -172,6 +181,7 @@ switch ($Command) {
 		Invoke-Step 'std-sync-fixtures' { & $bash 'tools/run-std-sync-fixtures.sh' }
 		Invoke-Step 'structure-fixtures' { & $bash 'tools/run-structure-fixtures.sh' }
 		Invoke-Step 'portability-fixtures' { & $bash 'tools/run-portability-fixtures.sh' }
+		Invoke-Step 'cross-compile' { & $bash 'tools/cross-compile-check.sh' }
 		# unit tests of every module that has some, then the goldens and the scenarios
 		$units = @(Get-ChildItem -Directory (Join-Path $repoRoot $modules)) +
 			@(Get-ChildItem -Directory (Join-Path $repoRoot 'projects/wstn-waystone/modules')) +

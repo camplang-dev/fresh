@@ -9,12 +9,12 @@
 #   tools/run-tests.sh module camp-semantics  one module's unit tests
 #   tools/run-tests.sh changed                unit tests of the modules changed since HEAD (never the golden suite)
 #   tools/run-tests.sh c-clients              the C clients of the Camp and Waystone public headers, strict C99
-#   tools/run-tests.sh bootstrap 12-1-26      the bootstrap-first check of a golden (tools/bootstrap-golden.sh)
+#   tools/run-tests.sh cross [CAMPC]          Bootstrap still builds Fresh (tools/cross-compile-check.sh)
 #   tools/run-tests.sh gate                   everything this host runs; only when steering asks
 #
 # The golden suite, camp-scenarios, language-server, standard-library and test-support tests use the installed Fresh
 # compiler.
-# Bootstrap suites use the Release bootstrap from CAMP_BOOTSTRAP_TOOL, the first line of
+# Other unit tests use the pinned compiler (TESTING.md section 7) from CAMP_BOOTSTRAP_TOOL, the first line of
 # local/bootstrap-tool, or campc on the path. The log of a run is
 # tmp/run-tests/LAST.log; `gate` keeps its own log, so a first full run is never repeated for more detail.
 set -uo pipefail
@@ -31,7 +31,8 @@ failed_groups=0
 passed_lines=()
 
 usage() { sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
-need_tool() { [ -x "$tool" ] || { echo "run-tests: no bootstrap compiler (set CAMP_BOOTSTRAP_TOOL, or write its path in local/bootstrap-tool)" >&2; exit 2; }; }
+source "$repo_root/tools/native-target.sh"
+need_tool() { [ -x "$tool" ] || { echo "run-tests: no pinned compiler (set CAMP_BOOTSTRAP_TOOL, or write its path in local/bootstrap-tool; TESTING.md section 7)" >&2; exit 2; }; }
 
 # ensure_target_fixtures DIR: the target-catalog tests load shared libraries built from wstn-target's fixture source, which
 # no build step makes. Builds them for the host architecture when they are missing or older than their source, so a
@@ -59,6 +60,7 @@ campc_test() {
 	ensure_target_fixtures "$dir"
 	# The library's `std-beta.campbuild` uses the beta's own options, and only the beta compiler ever builds the test
 	# support module (through camp-scenarios and camp-lsp), so the installed beta campc runs both suites.
+	local pinned="$tool"
 	local tool="$tool"
 	case "$build" in
 		std-lib.campbuild|camp-test-support.campbuild) [ -x "$repo_root/bin/campc" ] && tool="$repo_root/bin/campc" ;;
@@ -81,6 +83,8 @@ campc_test() {
 		fi
 	else
 		need_tool
+		# The pinned compiler builds WIR by default; unit tests run as native programs.
+		[ "$tool" != "$pinned" ] || set -- $(native_target_options "$tool") "$@"
 	fi
 	local out="$logdir/run.$$.txt"
 	if [ -n "$scenario_compiler" ]; then
@@ -187,9 +191,9 @@ case "$command" in
 			passed_lines+=("c-clients: FAILED"); failed_groups=$((failed_groups + 1)); echo "  full output: $log"
 		fi
 		summary ;;
-	bootstrap)
-		[ $# -eq 1 ] || usage
-		exec "$repo_root/tools/bootstrap-golden.sh" "$1" ;;
+	cross)
+		[ $# -le 1 ] || usage
+		exec "$repo_root/tools/cross-compile-check.sh" "$@" ;;
 	gate)
 		need_tool
 		log="$logdir/gate-$(date +%Y%m%d-%H%M%S).log"
@@ -205,6 +209,7 @@ case "$command" in
 		step std-sync-fixtures "$repo_root/tools/run-std-sync-fixtures.sh"
 		step structure-fixtures "$repo_root/tools/run-structure-fixtures.sh"
 		step portability-fixtures "$repo_root/tools/run-portability-fixtures.sh"
+		step cross-compile "$repo_root/tools/cross-compile-check.sh"
 		# unit tests of every module that has some, then the goldens and the scenarios
 		for dir in "$repo_root"/$modules/*/ "$repo_root"/projects/wstn-waystone/modules/*/ "$repo_root"/projects/ext-*/ "$repo_root"/projects/std-lib/; do
 			name="$(basename "$dir")"; rel="${dir#"$repo_root"/}"; rel="${rel%/}"

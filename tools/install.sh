@@ -51,7 +51,7 @@ fi
 # --- check its version --------------------------------------------------------------------------------------
 found="$("$bootstrap" --version 2> /dev/null | head -n 1 || true)"
 case "$found" in
-	v[0-9]*) ;;
+	v[0-9]* | [0-9]*) ;;
 	*)
 		echo "install: $bootstrap did not report a version for --version (got: ${found:-nothing}). It is not a bootstrap campc." >&2
 		describe_searched

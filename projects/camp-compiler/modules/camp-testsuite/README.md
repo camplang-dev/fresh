@@ -31,7 +31,7 @@ expected file is read: the projected text analyzes in place of the module's sour
 to itself (idempotence), and `api compare` of the original with the re-analyzed module finds no difference
 in a printed declaration (conformance). The leading file-level `requires (...);` line (the module requirement) is left out of the
 source that is re-analyzed and of the idempotence comparison: it comes from the written `--requires` and from the bodies, and the
-projection has neither bodies nor, read back, a way to tell it from a file requirement. `api` goldens have no bootstrap oracle.
+projection has neither bodies nor, read back, a way to tell it from a file requirement.
 
 Every `api` golden also has a `// Covers:` line. `tools/validate-projection-coverage.sh` (part of
 `tools/validate.sh`) joins those lines and fails when an entry of
@@ -50,7 +50,7 @@ The module links the distributed Camp and Waystone libraries. Its harness under
 build-model inspection. No production module references this suite.
 
 `TESTING.md` is the testing policy: which kind of test to write, the golden
-files, headers and modes, the bootstrap oracle, how to run one group or one
+files, headers and modes, how to run one group or one
 golden, and how to accept a result. This README keeps only what is about the
 harness's internals.
 

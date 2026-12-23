@@ -17,10 +17,10 @@ module's written requirement (`SymbolIndexInput.moduleRequirement`); it joins ev
 the file began with `requires (...);`, so a consumer sees the requirement a provider's declarations were built under. The availability a declaration records is canonical
 (`ConditionalAvailabilityTable.canonicalize()`), so the requirement text of the Camp API view is the simplified one.
 
-Run focused tests with the pinned bootstrap compiler:
+Run focused tests with the pinned compiler (`TESTING.md` section 7):
 
 ```sh
-"$CAMP_BOOTSTRAP_TOOL" test camp-symbols.campbuild
+"$CAMP_BOOTSTRAP_TOOL" test camp-symbols.campbuild --target host
 ```
 
 The 10,000-declaration indexing fixture is intentionally optional so routine
@@ -28,5 +28,5 @@ module tests remain quick. Run it in the same module project for index
 scalability or performance work:
 
 ```sh
-"$CAMP_BOOTSTRAP_TOOL" test camp-symbols.campbuild --configure SYMBOL_INDEX_STRESS
+"$CAMP_BOOTSTRAP_TOOL" test camp-symbols.campbuild --target host --configure SYMBOL_INDEX_STRESS
 ```

@@ -48,7 +48,7 @@ $ErrorActionPreference = 'Continue'
 $found = ''
 try { $found = (& $tool --version 2>$null | Select-Object -First 1) } catch { $found = '' }
 $ErrorActionPreference = 'Stop'
-if (-not $found -or $found -notmatch '^v\d') { Stop-Install "install: $tool did not report a version for --version (got: $found). It is not a bootstrap campc." $true }
+if (-not $found -or $found -notmatch '^v?\d') { Stop-Install "install: $tool did not report a version for --version (got: $found). It is not a bootstrap campc." $true }
 $foundBase = ($found -split '\+')[0].TrimStart('v')
 $minimumBase = ($minimum -split '\+')[0].TrimStart('v')
 if ($found -ne $minimum) {

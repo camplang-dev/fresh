@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds the Debug profile of beta's modules with the bootstrap compiler: the everyday build loop.
+# Builds the Debug profile of beta's modules with the pinned compiler: the everyday build loop.
 #
 #   tools/build-debug.sh                build every module, then the Debug compiler's standard library
 #   tools/build-debug.sh camp-core campc build only the named modules, in dependency order
@@ -10,7 +10,7 @@
 # Debug compiler finds its library with no CAMP_HOME. Nothing is written outside projects/*/bin. Test builds stay with
 # tools/run-tests.sh. tools/build-release.sh is the promotion to bin/ and lib/.
 #
-# The bootstrap compiler is the first of: CAMP_BOOTSTRAP_TOOL, the first line of local/bootstrap-tool, campc on the path.
+# The pinned compiler (TESTING.md section 7) is the first of: CAMP_BOOTSTRAP_TOOL, the first line of local/bootstrap-tool, campc on the path.
 set -euo pipefail
 repo_root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 plan=(camp-core camp-syntax camp-build camp-target camp-workspace campc camp-lsp camp-lsp-main camp-dap camp-dap-main wstn-core std-lib)
@@ -34,9 +34,11 @@ wanted() {
 tool="${CAMP_BOOTSTRAP_TOOL:-}"
 [ -n "$tool" ] || { [ -f "$repo_root/local/bootstrap-tool" ] && tool="$(head -n 1 "$repo_root/local/bootstrap-tool")"; }
 [ -n "$tool" ] || tool="$(command -v campc 2> /dev/null || true)"
-[ -x "$tool" ] || { echo "build-debug: no bootstrap compiler (set CAMP_BOOTSTRAP_TOOL, or write its path in local/bootstrap-tool)" >&2; exit 2; }
+[ -x "$tool" ] || { echo "build-debug: no pinned compiler (set CAMP_BOOTSTRAP_TOOL, or write its path in local/bootstrap-tool; TESTING.md section 7)" >&2; exit 2; }
 
 modules="$repo_root/projects/camp-compiler/modules"
+source "$repo_root/tools/native-target.sh"
+target="$(native_target_options "$tool")"
 for name in "${plan[@]}"; do
 	wanted "$name" || continue
 	case "$name" in
@@ -45,7 +47,7 @@ for name in "${plan[@]}"; do
 		*) directory="$modules/$name" ;;
 	esac
 	echo "build-debug: $name"
-	(cd "$directory" && "$tool" build "$name.campbuild")
+	(cd "$directory" && "$tool" build "$name.campbuild" $target)
 done
 
 compiler_bin="$repo_root/projects/camp-compiler/bin"

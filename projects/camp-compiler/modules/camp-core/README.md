@@ -12,10 +12,10 @@ pointer-width-dependent fields. The generated external view emits
 ownership, source storage, and syntax data live in `camp-lib`,
 `camp-workspace` and `camp-syntax`.
 
-Run the focused module tests with the pinned bootstrap tool:
+Run the focused module tests with the pinned compiler (`TESTING.md` section 7):
 
 ```sh
-"$CAMP_BOOTSTRAP_TOOL" test camp-core.campbuild
+"$CAMP_BOOTSTRAP_TOOL" test camp-core.campbuild --target host
 ```
 
 The module deliberately does not freeze a native ABI during bootstrap. Its

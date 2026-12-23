@@ -19,14 +19,16 @@ $tool = $env:CAMP_BOOTSTRAP_TOOL
 $localTool = Join-Path $repoRoot 'local/bootstrap-tool'
 if (-not $tool -and (Test-Path $localTool)) { $tool = (Get-Content $localTool -TotalCount 1) }
 if (-not $tool) { $found = Get-Command campc -ErrorAction SilentlyContinue; if ($found) { $tool = $found.Source } }
-if (-not $tool -or -not (Test-Path -LiteralPath $tool -PathType Leaf)) { throw 'build-debug: no bootstrap compiler (set CAMP_BOOTSTRAP_TOOL, or write its path in local/bootstrap-tool)' }
+if (-not $tool -or -not (Test-Path -LiteralPath $tool -PathType Leaf)) { throw 'build-debug: no pinned compiler (set CAMP_BOOTSTRAP_TOOL, or write its path in local/bootstrap-tool; TESTING.md section 7)' }
+. (Join-Path $PSScriptRoot 'native-target.ps1')
+$target = @(Get-NativeTargetOptions $tool)
 $modulesRoot = Join-Path $repoRoot 'projects/camp-compiler/modules'
 foreach ($name in $planned) {
 	if ($selected -notcontains $name -or $name -eq 'std-lib') { continue }
 	$directory = if ($name -eq 'wstn-core') { Join-Path $repoRoot 'projects/wstn-waystone/modules/wstn-core' } else { Join-Path $modulesRoot $name }
 	Write-Output "build-debug: $name"
 	Push-Location $directory
-	try { & $tool build "$name.campbuild"; if ($LASTEXITCODE -ne 0) { throw "build-debug: $name failed (exit $LASTEXITCODE)" } } finally { Pop-Location }
+	try { & $tool build "$name.campbuild" @target; if ($LASTEXITCODE -ne 0) { throw "build-debug: $name failed (exit $LASTEXITCODE)" } } finally { Pop-Location }
 }
 $compilerBin = Join-Path $repoRoot 'projects/camp-compiler/bin'
 function Write-Ini([string] $Compiler, [string] $Image) {

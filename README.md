@@ -63,9 +63,8 @@ when the directory holds no loose `.camp` files (here `hello.camp` is loose, so 
 
 ## Repository commands
 
-Set `CAMP_BOOTSTRAP_TOOL` to a bootstrap Release `campc` at or after the
-minimum version recorded in `tools/README.md`, then run these commands from
-this directory:
+Build the pinned compiler once (`TESTING.md` section 7, "The pinned compiler"),
+then run these commands from this directory:
 
 ```sh
 ./tools/build-debug.sh

@@ -39,13 +39,3 @@ the harness with the other build outputs.
 `cover --coverage-subject self` measures the project's production code. A
 cover run can use a compatible compiled test harness. Coverage reports can
 be written as `json`, `lcov`, or both with `--coverage-format json,lcov`.
-
-## Test command parity
-
-`tools/run-test-parity.sh` compares Fresh and Bootstrap using the fixtures in
-`tools/test-parity-fixtures/`. It checks stdout, stderr, exit status, and parsed
-manifest and result files. It ignores timing, harness artifact paths and other
-compiler-specific fields documented by the runner. The fixtures cover test
-outcomes, factory discovery and filtering, duplicate and long names, and
-rejection of factory `out` parameters. The maintained CLI scenarios exercise
-the installed compiler's command output and generated files.

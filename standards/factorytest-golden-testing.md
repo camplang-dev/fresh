@@ -263,7 +263,7 @@ fixture with its own message, never as expected output:
    difference for the printed declarations (the `@awaitwith` and `@noawait`
    rows, which the projection omits by design, are ignored).
 
-An `api` fixture has no bootstrap oracle; its header says so. It tests the
+An `api` fixture tests the
 metadata, not expansion or lowering: a generated symbol is covered by an
 `output` fixture that uses it, never by an `api` fixture. Do not bless an
 expected file that omits a fact the metadata should carry.
