@@ -538,8 +538,17 @@ and camp-lowering. They move to the kinds above, incrementally.
 
 ## 11. Windows CPU profiles
 
-Use an optimized compiler built by the Release bootstrap with `--profile
-RELEASE --debug-info`. Keep its executable and matching PDB together. Record
+Use an optimized compiler built by Fresh with debug information. After
+`tools\build-release.ps1`, from the repository root:
+
+```powershell
+bin\campc.exe build projects\camp-compiler\modules\campc\campc.campbuild --target host --profile RELEASE --debug-info
+$env:CAMP_HOME = (Get-Location).Path
+```
+
+It is written to `projects\camp-compiler\bin\msvc-windows-x64_RELEASE`, with a
+`.pdb` beside `campc.exe`, `camp.dll` and `waystone.dll`. Most of the compiler
+is in `camp.dll`, so keep every binary with its PDB. Record
 both source commits, the command, cold or warm state, elapsed time and peak
 process memory on the owning issue. A profile is a measurement, not an
 additional test run. Take both host locks on a machine shared with WSL.
