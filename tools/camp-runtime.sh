@@ -77,3 +77,9 @@ relocate_camp_runtime() {
 		fi
 	done
 }
+
+# Bootstrap copies the runtime libraries beside the executables it builds; a Fresh compiler leaves them under bin/lib.
+# A copy left by an earlier Bootstrap build would be taken for this build's, so remove those before building.
+remove_copied_camp_runtime() { # COMPILER_BIN DEBUG|RELEASE
+	rm -f "$1"/*_"$2"/camp.dll "$1"/*_"$2"/waystone.dll "$1"/*_"$2"/libcamp.so "$1"/*_"$2"/libwaystone.so
+}

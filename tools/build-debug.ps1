@@ -23,6 +23,8 @@ if (-not $tool -or -not (Test-Path -LiteralPath $tool -PathType Leaf)) { throw '
 . (Join-Path $PSScriptRoot 'native-target.ps1')
 $target = @(Get-NativeTargetOptions $tool)
 $modulesRoot = Join-Path $repoRoot 'projects/camp-compiler/modules'
+. (Join-Path $PSScriptRoot 'camp-runtime.ps1')
+if ($selected -contains 'campc') { Remove-CopiedCampRuntime (Join-Path $repoRoot 'projects/camp-compiler/bin') 'DEBUG' }
 foreach ($name in $planned) {
 	if ($selected -notcontains $name -or $name -eq 'std-lib') { continue }
 	$directory = if ($name -eq 'wstn-core') { Join-Path $repoRoot 'projects/wstn-waystone/modules/wstn-core' } else { Join-Path $modulesRoot $name }
@@ -42,7 +44,6 @@ if (($selected -contains 'campc') -or ($selected -contains 'std-lib')) {
 	if ($null -eq $artifact) { throw "build-debug: no Debug campc under $compilerBin; build the campc module first" }
 	$copy = Join-Path $compilerBin $artifact.Name
 	if ($selected -contains 'campc') {
-		. (Join-Path $PSScriptRoot 'camp-runtime.ps1')
 		Copy-CampRuntime $repoRoot $artifact $compilerBin
 		Copy-Item -LiteralPath $artifact.FullName -Destination $copy -Force
 		& (Join-Path $PSScriptRoot 'stamp-compiler.ps1') -Compiler $copy

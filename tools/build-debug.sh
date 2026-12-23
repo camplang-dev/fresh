@@ -39,6 +39,8 @@ tool="${CAMP_BOOTSTRAP_TOOL:-}"
 modules="$repo_root/projects/camp-compiler/modules"
 source "$repo_root/tools/native-target.sh"
 target="$(native_target_options "$tool")"
+source "$repo_root/tools/camp-runtime.sh"
+! wanted campc || remove_copied_camp_runtime "$repo_root/projects/camp-compiler/bin" DEBUG
 for name in "${plan[@]}"; do
 	wanted "$name" || continue
 	case "$name" in
@@ -69,7 +71,6 @@ if wanted campc || wanted std-lib; then
 	[ -n "$artifact" ] || { echo "build-debug: no Debug campc under $compiler_bin; build the campc module first" >&2; exit 1; }
 	case "$artifact" in *.exe) name='campc.exe' ;; *) name='campc' ;; esac
 	if wanted campc; then
-		source "$repo_root/tools/camp-runtime.sh"
 		copy_camp_runtime "$repo_root" "$artifact" "$compiler_bin"
 		cp "$artifact" "$compiler_bin/$name"
 		relocate_camp_runtime "$artifact" "$compiler_bin/$name"

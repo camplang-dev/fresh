@@ -11,6 +11,7 @@ set -euo pipefail
 repo_root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 source "$repo_root/tools/native-target.sh"
 tool="${1:-${CAMP_CROSS_TOOL:-$HOME/.camp/bin/campc}}"
+tool="${tool//\\//}" # a Windows path
 [ -x "$tool" ] || [ ! -x "$tool.exe" ] || tool="$tool.exe"
 [ -x "$tool" ] && [ ! -d "$tool" ] || { echo "cross-compile-check: no Bootstrap compiler at $tool (pass its path, or set CAMP_CROSS_TOOL)" >&2; exit 2; }
 [ -z "$(native_target_options "$tool")" ] || { echo "cross-compile-check: $tool is a Fresh compiler, not Bootstrap" >&2; exit 2; }

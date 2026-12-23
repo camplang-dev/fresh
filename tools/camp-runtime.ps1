@@ -30,3 +30,14 @@ function Copy-CampRuntime([string] $Root, [System.IO.FileInfo] $Artifact, [strin
 	}
 	Copy-Item -LiteralPath $camp, $waystone -Destination $Destination -Force
 }
+
+# Bootstrap copies the runtime libraries beside the executables it builds; a Fresh compiler leaves them under bin/lib.
+# A copy left by an earlier Bootstrap build would be taken for this build's, so remove those before building.
+function Remove-CopiedCampRuntime([string] $CompilerBin, [string] $Configuration) {
+	foreach ($directory in @(Get-ChildItem -LiteralPath $CompilerBin -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -like "*_$Configuration" })) {
+		foreach ($name in 'camp.dll', 'waystone.dll', 'libcamp.so', 'libwaystone.so') {
+			$copy = Join-Path $directory.FullName $name
+			if (Test-Path -LiteralPath $copy) { Remove-Item -Force -LiteralPath $copy }
+		}
+	}
+}

@@ -27,6 +27,8 @@ $modules = Join-Path $repoRoot 'projects/camp-compiler/modules'
 $compilerBin = Join-Path $repoRoot 'projects/camp-compiler/bin'
 $savedHome = $env:CAMP_HOME
 $env:CAMP_HOME = $null
+. (Join-Path $PSScriptRoot 'camp-runtime.ps1')
+Remove-CopiedCampRuntime $compilerBin 'RELEASE'
 
 function Invoke-In([string] $Directory, [scriptblock] $Block, [string] $What) {
 	Push-Location $Directory
@@ -62,7 +64,6 @@ try {
 	$staging = Join-Path $repoRoot 'tmp/build-release/staging'
 	if (Test-Path -LiteralPath $staging) { Remove-Item -Recurse -Force -LiteralPath $staging }
 	New-Item -ItemType Directory -Force -Path (Join-Path $staging 'bin'), (Join-Path $staging 'lib/std') | Out-Null
-	. (Join-Path $PSScriptRoot 'camp-runtime.ps1')
 	Copy-CampRuntime $repoRoot $artifact (Join-Path $staging 'bin')
 	Copy-Item -LiteralPath $artifact.FullName -Destination (Join-Path $staging "bin/$name")
 	Copy-Item -LiteralPath (Join-Path $artifact.DirectoryName 'campc.stamp') -Destination (Join-Path $staging 'bin/campc.stamp')

@@ -37,6 +37,8 @@ modules="$repo_root/projects/camp-compiler/modules"
 compiler_bin="$repo_root/projects/camp-compiler/bin"
 source "$repo_root/tools/native-target.sh"
 target="$(native_target_options "$tool")"
+source "$repo_root/tools/camp-runtime.sh"
+remove_copied_camp_runtime "$compiler_bin" RELEASE
 
 # --- build the Release campc ------------------------------------------------------------------------------------
 echo "build-release: Release campc"
@@ -69,7 +71,6 @@ case "$dap_artifact" in *.exe) dap_name='camp-dap.exe' ;; *) dap_name='camp-dap'
 staging="$repo_root/tmp/build-release/staging"
 rm -rf "$staging"
 mkdir -p "$staging/bin" "$staging/lib/std"
-source "$repo_root/tools/camp-runtime.sh"
 copy_camp_runtime "$repo_root" "$artifact" "$staging/bin"
 cp "$artifact" "$staging/bin/$name"
 cp "$lsp_artifact" "$staging/bin/$lsp_name"
