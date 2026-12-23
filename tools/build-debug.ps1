@@ -30,7 +30,11 @@ foreach ($name in $planned) {
 	$directory = if ($name -eq 'wstn-core') { Join-Path $repoRoot 'projects/wstn-waystone/modules/wstn-core' } else { Join-Path $modulesRoot $name }
 	Write-Output "build-debug: $name"
 	Push-Location $directory
-	try { & $tool build "$name.campbuild" @target; if ($LASTEXITCODE -ne 0) { throw "build-debug: $name failed (exit $LASTEXITCODE)" } } finally { Pop-Location }
+	# Only the executables are built for the host: a Fresh compiler cannot build a library's build file natively on its
+	# own, so a library named here is checked to WIR, and its native code is built with the programs that use it.
+	$options = @()
+	if (Select-String -LiteralPath (Join-Path $directory "$name.campbuild") -Pattern '^--artifact exec' -Quiet) { $options = $target }
+	try { & $tool build "$name.campbuild" @options; if ($LASTEXITCODE -ne 0) { throw "build-debug: $name failed (exit $LASTEXITCODE)" } } finally { Pop-Location }
 }
 $compilerBin = Join-Path $repoRoot 'projects/camp-compiler/bin'
 function Write-Ini([string] $Compiler, [string] $Image) {

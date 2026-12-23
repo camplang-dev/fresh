@@ -49,7 +49,11 @@ for name in "${plan[@]}"; do
 		*) directory="$modules/$name" ;;
 	esac
 	echo "build-debug: $name"
-	(cd "$directory" && "$tool" build "$name.campbuild" $target)
+	# Only the executables are built for the host: a Fresh compiler cannot build a library's build file natively on its
+	# own, so a library named here is checked to WIR, and its native code is built with the programs that use it.
+	options=''
+	! grep -q '^--artifact exec' "$directory/$name.campbuild" || options="$target"
+	(cd "$directory" && "$tool" build "$name.campbuild" $options)
 done
 
 compiler_bin="$repo_root/projects/camp-compiler/bin"
