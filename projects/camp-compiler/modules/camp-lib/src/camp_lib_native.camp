@@ -313,7 +313,7 @@ OperationStatus publishCapturedProject(const Project* project, const BuildOption
 	if (status != OK)
 		return status;
 	ProjectNativeBuild build = { .consumer = &consumer, .target = context, .catalog = project.core.borrowWaystoneCatalog(),
-		.platform = platformName, .directory = project.projectDirectory(), .profile = profile,
+		.platform = platformName, .directory = project.projectDirectory(), .project = project, .profile = profile,
 		.debugInfo = options != null && options.debugInfo,
 		.rebuild = options != null && options.rebuild, .identity = project.core.buildIdentity(), .observer = observer,
 		.cancellation = cancellation, .toolchain = toolchain,
@@ -327,7 +327,8 @@ OperationStatus publishCapturedProject(const Project* project, const BuildOption
 	status = publishProjectSharedPackages(&build, providers, result);
 	if (status != OK)
 		return status;
-	status = publishProjectNativeImage(&build, root.name, image, metadata, providers, entry, result);
+	const char[] buildPath = project.graph.getModule(project.rootModule).buildPath;
+	status = publishProjectNativeImage(&build, root.name, buildPath, image, metadata, providers, entry, result);
 	if (build.probeOnly && status == INCOMPLETE)
 	{
 		build.probeOnly = false;
@@ -360,7 +361,7 @@ OperationStatus publishCapturedProject(const Project* project, const BuildOption
 				return status;
 			providers = result.cachedProviders;
 		}
-		status = publishProjectNativeImage(&build, root.name, image, metadata, providers, entry, result);
+		status = publishProjectNativeImage(&build, root.name, buildPath, image, metadata, providers, entry, result);
 	}
 	if (status == OK && cache.keyed && result.cachedNativeImage == null
 		&& (result.errors == null || result.errors.count() == 0))
@@ -399,6 +400,8 @@ internal struct ProjectNativeBuild
 	Wstn::WaystoneTargetCatalog* catalog;
 	const char[] platform;
 	const char[] directory;
+	// Resolves the folders of the images' build files.
+	const Project* project;
 	BuildProfile profile;
 	bool debugInfo;
 	bool rebuild;
@@ -416,8 +419,9 @@ internal struct ProjectNativeBuild
 	const ProjectConsumerNatives* consumer;
 }
 
+// [buildPath] is the build file that [image] was compiled from, and empty when this machine has no sources for it.
 internal OperationStatus publishProjectNativeImage(const ProjectNativeBuild* build, const char[] name,
-	const Wstn::WirModuleImage* image, const Wstn::WirModuleImage* metadata, ProjectProviderSet* providers,
+	const char[] buildPath, const Wstn::WirModuleImage* image, const Wstn::WirModuleImage* metadata, ProjectProviderSet* providers,
 	uint entry, BuildResult* result, within Allocator* allocator)
 {
 	if (projectRequestCancelled(build.cancellation))
@@ -425,7 +429,21 @@ internal OperationStatus publishProjectNativeImage(const ProjectNativeBuild* bui
 	Wstn::AotDeliveryRequest* delivery = Wstn::AotDeliveryRequest.begin() finally delete;
 	if (delivery == null)
 		return RESOURCE_LIMIT;
-	OperationStatus status = addProjectNativeImage(delivery, name, image);
+	// Each image records its source paths relative to its own build file's folder, and the C compiler runs elsewhere.
+	// The delivery borrows these folders.
+	bool sourceLines = campBuildHasDebugInfo(build.profile, build.debugInfo);
+	string[] directories = new string[1 + (providers == null ? 0 : providers.visibleCount())];
+	if (directories.elements == null)
+		return RESOURCE_LIMIT;
+	finally
+	{
+		for (nuint index = 0; index < directories.length; index++)
+			delete directories[index];
+		delete directories;
+	}
+	if (sourceLines && buildPath.length != 0)
+		directories[0] = projectImageSourceDirectory(build.project, buildPath);
+	OperationStatus status = addProjectNativeImage(delivery, name, image, directories[0]);
 	if (status != OK)
 		return status;
 	fixed ProjectNativeProvider[64] native = default;
@@ -469,7 +487,9 @@ internal OperationStatus publishProjectNativeImage(const ProjectNativeBuild* bui
 		}
 		else
 		{
-			status = addProjectNativeImage(delivery, provider.name, provider.image);
+			if (sourceLines && provider.buildPath != null)
+				directories[1 + index] = projectImageSourceDirectory(build.project, provider.buildPath);
+			status = addProjectNativeImage(delivery, provider.name, provider.image, directories[1 + index]);
 			if (status != OK)
 				return status;
 		}
@@ -501,7 +521,7 @@ internal OperationStatus publishProjectNativeImage(const ProjectNativeBuild* bui
 			: result.artifact == BuildArtifact.SHARED_LIBRARY ? Wstn::TargetAotArtifactKind.SHARED_LIBRARY
 				: Wstn::TargetAotArtifactKind.STATIC_LIBRARY,
 		.name = campNativeDeliveryText(name), .runtimeSearchDirectories = runtimePaths[..runtimeCount],
-		.sourceLines = campBuildHasDebugInfo(build.profile, build.debugInfo) };
+		.sourceLines = sourceLines };
 	if (result.artifact != BuildArtifact.EXECUTABLE)
 		deliveryOptions.publicHeaderModules = headerModules[..nativeCount];
 	delivery.setOptions(&deliveryOptions);
@@ -516,15 +536,16 @@ internal OperationStatus publishProjectNativeImage(const ProjectNativeBuild* bui
 	ProjectNativeLinkCheck validation = { native[..nativeCount], build.target, name, result, allocator, OK };
 	fixed char[64] fingerprint;
 	observeProjectBuild(build.observer, name, ProjectBuildPhase.FINGERPRINT, true);
-	bool cacheTree = fingerprintNativeCTree(build, image, providers, delivery, name, entry, result.artifact, fingerprint[..]);
+	bool cacheTree = fingerprintNativeCTree(build, image, providers, delivery, directories, name, entry, result.artifact,
+		fingerprint[..]);
 	observeProjectBuild(build.observer, name, ProjectBuildPhase.FINGERPRINT, false);
 	return publishCampNativeProduct(delivery, build, result, metadata, links[..linkCount], &validation, name,
 		cacheTree ? fingerprint[..] : default);
 }
 
 bool fingerprintNativeCTree(const ProjectNativeBuild* build, const Wstn::WirModuleImage* image, ProjectProviderSet* providers,
-	const Wstn::AotDeliveryRequest* delivery, const char[] name, uint entry, BuildArtifact artifact, char[] destination,
-	within allocator)
+	const Wstn::AotDeliveryRequest* delivery, const string[] directories, const char[] name, uint entry,
+	BuildArtifact artifact, char[] destination, within allocator)
 {
 	if (build.identity.length == 0)
 		return false;
@@ -555,6 +576,10 @@ bool fingerprintNativeCTree(const ProjectNativeBuild* build, const Wstn::WirModu
 	if (build.consumer != null)
 		for (uint index = 0; index < build.consumer.runtimeDirectoryCount; index++)
 			appendProjectBuildText(digest, build.consumer.runtimeDirectories[index].of(build.consumer.text[..]));
+	// The tree's `#line` directives name these folders.
+	for (nuint index = 0; index < directories.length; index++)
+		if (directories[index] != null)
+			appendProjectBuildText(digest, directories[index]);
 	for (nuint index = 0; index < delivery.sharedDataCount(); index++)
 	{
 		Wstn::AotDeliveryText symbol = delivery.sharedDataAt(index);
@@ -584,13 +609,22 @@ void appendNativeCTreeImage(Wstn::Sha256* digest, const Wstn::WirModuleImage* im
 	digest.append(bytes, length);
 }
 
-internal OperationStatus addProjectNativeImage(Wstn::AotDeliveryRequest* delivery, const char[] name, const Wstn::WirModuleImage* image)
+// The folder that the relative source paths of the image compiled from [buildPath] are in.
+internal escaped string projectImageSourceDirectory(const Project* project, const char[] buildPath, within allocator)
+{
+	string path = project.physicalPath(buildPath) finally delete;
+	return path == null ? null : buildFileParentPath(path);
+}
+
+internal OperationStatus addProjectNativeImage(Wstn::AotDeliveryRequest* delivery, const char[] name, const Wstn::WirModuleImage* image,
+	const char[] sourceDirectory = default)
 {
 	nuint length;
 	const byte* bytes = image.getBytes(out length);
 	if (length > uint.MAX)
 		return RESOURCE_LIMIT;
-	Wstn::AotImageInput input = { campNativeDeliveryText(name), bytes, (uint)length, true };
+	Wstn::AotImageInput input = { campNativeDeliveryText(name), bytes, (uint)length, true,
+		campNativeDeliveryText(sourceDirectory) };
 	return campNativeDeliveryStatus(delivery.addImage(&input));
 }
 
