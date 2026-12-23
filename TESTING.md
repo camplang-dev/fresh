@@ -401,7 +401,8 @@ tools/run-tests.sh gate                   # everything this host runs; only when
 - `gate` includes the fixture scripts (`run-std-sync-fixtures.sh`,
   `run-structure-fixtures.sh`, `run-portability-fixtures.sh`) and the
   validations, so the list of what a gate runs lives in one place, in the
-  repository.
+  repository. `c-clients` needs a Unix host, so on Windows `gate` says that it
+  skips it.
 - `changed` never expands to the golden suite. Add the groups your change
   concerns yourself.
 - Results are one line per group, plus a summary to paste into a commit or

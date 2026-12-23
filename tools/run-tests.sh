@@ -12,7 +12,8 @@
 #   tools/run-tests.sh bootstrap 12-1-26      the bootstrap-first check of a golden (tools/bootstrap-golden.sh)
 #   tools/run-tests.sh gate                   everything this host runs; only when steering asks
 #
-# The golden suite, camp-scenarios and language-server tests use the installed Fresh compiler.
+# The golden suite, camp-scenarios, language-server, standard-library and test-support tests use the installed Fresh
+# compiler.
 # Bootstrap suites use the Release bootstrap from CAMP_BOOTSTRAP_TOOL, the first line of
 # local/bootstrap-tool, or campc on the path. The log of a run is
 # tmp/run-tests/LAST.log; `gate` keeps its own log, so a first full run is never repeated for more detail.
@@ -56,9 +57,12 @@ campc_test() {
 	local dir="$1" build="$2"
 	shift 2
 	ensure_target_fixtures "$dir"
-	# The library's `std-beta.campbuild` uses the beta's own options, so the installed beta campc runs its suite.
+	# The library's `std-beta.campbuild` uses the beta's own options, and only the beta compiler ever builds the test
+	# support module (through camp-scenarios and camp-lsp), so the installed beta campc runs both suites.
 	local tool="$tool"
-	if [ "$build" = std-lib.campbuild ] && [ -x "$repo_root/bin/campc" ]; then tool="$repo_root/bin/campc"; fi
+	case "$build" in
+		std-lib.campbuild|camp-test-support.campbuild) [ -x "$repo_root/bin/campc" ] && tool="$repo_root/bin/campc" ;;
+	esac
 	local scenario_compiler=""
 	if [ "$dir/$build" = "$modules/camp-testsuite/camp-testsuite.campbuild" ] ||
 		[ "$dir/$build" = "$modules/camp-scenarios/camp-scenarios.campbuild" ] ||
@@ -173,7 +177,8 @@ case "$command" in
 		if [ "$clients_ok" -eq 1 ]; then
 			camp_dist="$(ls -d "$repo_root"/projects/camp-compiler/bin/lib/*_shared_RELEASE | head -n 1)"
 			waystone_dist="$(ls -d "$repo_root"/projects/wstn-waystone/bin/lib/*_shared_RELEASE | head -n 1)"
-			python3 "$repo_root/$modules/camp-lib/clients/test_clients.py" \
+			# No bytecode cache beside the clients: build-release.sh refuses a tree with untracked files.
+			PYTHONDONTWRITEBYTECODE=1 python3 "$repo_root/$modules/camp-lib/clients/test_clients.py" \
 				"$fresh" "$camp_dist" "$waystone_dist" --stdlib "$std_image" >> "$log" 2>&1 || clients_ok=0
 		fi
 		if [ "$clients_ok" -eq 1 ]; then

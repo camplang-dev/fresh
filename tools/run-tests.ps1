@@ -37,14 +37,35 @@ function Initialize-TargetFixtures([string]$Dir) {
 	}
 }
 
+# Runs a native command with its error stream captured. Under 'Stop', Windows PowerShell 5.1 makes a redirected error
+# line a terminating error, which would end the whole gate at the first module that writes one; the exit code decides.
+function Invoke-Captured([scriptblock]$Body) {
+	$ErrorActionPreference = 'Continue'
+	& $Body 2>&1 | ForEach-Object { "$_" }
+}
+
+# One gate step that is not a module's tests: a validator or a fixture script.
+function Invoke-Step([string]$Name, [scriptblock]$Body) {
+	Write-Output "+ $Name"
+	Add-Content -Path $log -Value "+ $Name"
+	$global:LASTEXITCODE = 0
+	$out = Invoke-Captured $Body
+	$status = $LASTEXITCODE
+	if ($out) { Add-Content -Path $log -Value $out }
+	if ($status -eq 0) { $result = "${Name}: passed" } else { $result = "${Name}: FAILED"; $script:failed++ }
+	Write-Output $result
+	$script:lines += $result
+}
+
 function Invoke-CampcTest([string]$Dir, [string]$Build, [string[]]$Options = @()) {
 	Initialize-TargetFixtures $Dir
 	$compiler = $tool
 	$usesScenarioCompiler = "$Dir/$Build" -in @("$modules/camp-scenarios/camp-scenarios.campbuild",
 		"$modules/camp-lsp/camp-lsp.campbuild")
+	$installed = if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) { 'bin/campc.exe' } else { 'bin/campc' }
+	$installed = Join-Path $repoRoot $installed
 	if ("$Dir/$Build" -eq "$modules/camp-testsuite/camp-testsuite.campbuild" -or $usesScenarioCompiler) {
-		$installed = if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) { 'bin/campc.exe' } else { 'bin/campc' }
-		$compiler = Join-Path $repoRoot $installed
+		$compiler = $installed
 		if (-not (Test-Path -LiteralPath $compiler -PathType Leaf)) {
 			$message = "run-tests: no installed Fresh compiler at $compiler (run tools/build-release.ps1)"
 			Add-Content -Path $log -Value $message
@@ -54,6 +75,10 @@ function Invoke-CampcTest([string]$Dir, [string]$Build, [string[]]$Options = @()
 			return
 		}
 		$Options = @('--target', 'host', '--profile', 'RELEASE') + $Options
+	} elseif ($Build -in @('std-lib.campbuild', 'camp-test-support.campbuild') -and (Test-Path -LiteralPath $installed -PathType Leaf)) {
+		# The library's `std-beta.campbuild` uses the beta's own options, and only the beta compiler ever builds the test
+		# support module (through camp-scenarios and camp-lsp), so the installed beta campc runs both suites.
+		$compiler = $installed
 	} elseif (-not $compiler -or -not (Test-Path -LiteralPath $compiler -PathType Leaf)) {
 		Write-Error "run-tests: no bootstrap compiler at $compiler (set CAMP_BOOTSTRAP_TOOL)"
 		exit 2
@@ -66,7 +91,7 @@ function Invoke-CampcTest([string]$Dir, [string]$Build, [string[]]$Options = @()
 	try {
 		Remove-Item Env:CAMP_HOME -ErrorAction SilentlyContinue
 		if ($usesScenarioCompiler) { $env:CAMP_SCENARIO_COMPILER = $compiler }
-		$out = & $compiler test $Build @Options 2>&1 | ForEach-Object { "$_" }
+		$out = Invoke-Captured { & $compiler test $Build @Options }
 		$status = $LASTEXITCODE
 	} finally {
 		if ($hadHome) { $env:CAMP_HOME = $savedHome } else { Remove-Item Env:CAMP_HOME -ErrorAction SilentlyContinue }
@@ -139,14 +164,31 @@ switch ($Command) {
 	}
 	'bootstrap' { & bash (Join-Path $repoRoot 'tools/bootstrap-golden.sh') $Argument; exit $LASTEXITCODE }
 	'gate' {
-		& (Join-Path $repoRoot 'tools/validate.ps1'); if ($LASTEXITCODE -ne 0) { $script:failed++ }
-		foreach ($dir in (Get-ChildItem -Directory (Join-Path $repoRoot $modules)) + (Get-ChildItem -Directory (Join-Path $repoRoot 'projects/wstn-waystone/modules'))) {
+		# validations, then the fixture scripts
+		. (Join-Path $PSScriptRoot 'find-bash.ps1')
+		$bash = Find-Bash
+		Set-Location -LiteralPath $repoRoot
+		Invoke-Step 'validate' { & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $repoRoot 'tools/validate.ps1') }
+		Invoke-Step 'std-sync-fixtures' { & $bash 'tools/run-std-sync-fixtures.sh' }
+		Invoke-Step 'structure-fixtures' { & $bash 'tools/run-structure-fixtures.sh' }
+		Invoke-Step 'portability-fixtures' { & $bash 'tools/run-portability-fixtures.sh' }
+		# unit tests of every module that has some, then the goldens and the scenarios
+		$units = @(Get-ChildItem -Directory (Join-Path $repoRoot $modules)) +
+			@(Get-ChildItem -Directory (Join-Path $repoRoot 'projects/wstn-waystone/modules')) +
+			@(Get-ChildItem -Directory (Join-Path $repoRoot 'projects') -Filter 'ext-*') +
+			@(Get-Item (Join-Path $repoRoot 'projects/std-lib'))
+		foreach ($dir in $units) {
 			if ($dir.Name -in @('camp-testsuite', 'camp-scenarios')) { continue }
 			if (-not (Test-Path (Join-Path $dir.FullName 'tests')) -or -not (Test-Path (Join-Path $dir.FullName "$($dir.Name).campbuild"))) { continue }
 			Invoke-CampcTest ($dir.FullName.Substring($repoRoot.Length + 1) -replace '\\', '/') "$($dir.Name).campbuild"
 		}
 		Invoke-CampcTest $suite 'camp-testsuite.campbuild'
 		Invoke-CampcTest $scenarios 'camp-scenarios.campbuild'
+		if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
+			$script:lines += 'c-clients: skipped on Windows (test_clients.py needs a Unix host)'
+		} else {
+			Invoke-Step 'c-clients' { & bash (Join-Path $repoRoot 'tools/run-tests.sh') c-clients }
+		}
 		Write-Summary
 	}
 	default { Get-Content $PSCommandPath | Select-Object -Skip 1 -First 10 | ForEach-Object { $_ -replace '^# ?', '' }; exit 2 }
