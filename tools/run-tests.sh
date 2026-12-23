@@ -162,13 +162,13 @@ case "$command" in
 		echo "(the golden suite is never part of 'changed'; add the groups your change concerns)"
 		summary ;;
 	c-clients)
-		# Builds the Camp and Waystone shared libraries with the Fresh compiler, then compiles and runs the maintained C clients of
-		# their public headers with -std=c99 -pedantic-errors -Wall -Wextra -Werror and both headers (test_clients.py). Unix hosts only.
+		# Builds the Camp and Waystone shared libraries with the installed Fresh compiler, the one the other Fresh suites use,
+		# then compiles and runs the maintained C clients of their public headers with -std=c99 -pedantic-errors -Wall -Wextra -Werror and both headers (test_clients.py). Unix hosts only.
 		case "$(uname -s)" in Darwin|Linux) ;; *) echo "run-tests: c-clients is skipped on $(uname -s)"; exit 0 ;; esac
-		fresh="$repo_root/projects/camp-compiler/bin/campc"
-		[ -x "$fresh" ] || { echo "run-tests: no Fresh compiler at $fresh (run tools/build-debug.sh)" >&2; exit 2; }
-		std_image="$repo_root/projects/std-lib/bin/std.wir"
-		[ -f "$std_image" ] || { echo "run-tests: no Fresh standard-library image at $std_image (run tools/build-debug.sh)" >&2; exit 2; }
+		fresh="$repo_root/bin/campc"
+		[ -x "$fresh" ] || { echo "run-tests: no installed Fresh compiler at $fresh (run tools/build-release.sh)" >&2; exit 2; }
+		std_image="$repo_root/lib/std/std.wir"
+		[ -f "$std_image" ] || { echo "run-tests: no installed standard-library image at $std_image (run tools/build-release.sh)" >&2; exit 2; }
 		echo "+ build camp-lib and wstn-lib (shared, RELEASE), then test_clients.py $fresh" | tee -a "$log"
 		clients_ok=1
 		for build in "$modules/camp-lib/camp-lib.campbuild" "projects/wstn-waystone/modules/wstn-lib/wstn-lib.campbuild"; do
