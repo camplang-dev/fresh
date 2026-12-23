@@ -397,6 +397,8 @@ PointerType {
 
 The address space describes **what storage domain the pointer designates**. The pointer flavour describes **how that pointer is represented and operated upon**. They are separate because a source spelling such as `far` may mean a wider representation within one storage domain, while a spelling such as `rom` may identify a distinct read-only program-memory space.
 
+A data pointer's type record may also carry a spelling for the C writer: that the pointee is written `char`, and that the pointee is `const`. `const` is recorded at every pointer level. Where the pointee is itself a pointer, it qualifies that pointer value and is written after its `*`, as in `char * const *`. A pointee that is a function type carries no `const`. The spelling does not change the runtime representation.
+
 Data pointers and function pointers need not have the same representation. A pointer to a function type can name a code address space and a code-pointer flavour.
 
 The target binding supplies, for each bound pointer type or pointer class:
