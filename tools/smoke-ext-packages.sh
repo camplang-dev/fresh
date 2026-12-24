@@ -9,6 +9,8 @@
 # written (a package.ini without an identity is refused here, never edited). Scratch folder: tmp/smoke-ext-packages.
 set -euo pipefail
 repo_root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+# The path is written into the generated campbuild files, so Git Bash on Windows needs its `C:/...` form.
+if command -v cygpath > /dev/null; then repo_root="$(cygpath -m "$repo_root")"; fi
 campc="${1:-$repo_root/bin/campc}"
 [ -x "$campc" ] || { echo "smoke-ext-packages: no executable at $campc (run tools/build-release.sh, or pass the path of a build)" >&2; exit 2; }
 campc="$(CDPATH= cd -- "$(dirname -- "$campc")" && pwd)/$(basename -- "$campc")"
