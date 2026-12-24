@@ -31,7 +31,7 @@ validate_edges() {
 
 # Rejects cross-module Camp source inclusions in the listed build files except the one
 # approved guarded factorytest golden shared-support exception
-# (beta/AGENTS.md): "../camp-test-support/src/*.camp". This does not check
+# (AGENTS.md): "../camp-test-support/src/*.camp". This does not check
 # that the referenced files exist or are guarded; see the unguarded-shared-
 # test-support check in the main body for that.
 check_cross_module_source_inclusion() {

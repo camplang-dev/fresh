@@ -1,167 +1,52 @@
-# Beta Agent Instructions
+# Instructions for coding agents
 
-These instructions apply to all work under `beta/`.
+These instructions apply to the whole repository. A project's own `AGENTS.md` adds to them.
 
-## Authority and scope
+## Where things are
 
-- The canonical architecture lives in `camp/hq` under `plans/` in
-  `1-self-hosting-program-plan.md`, `2-waystone-product-plan.md` and
-  `3-camp-compiler-architecture-plan.md`.
-- Follow the `B0-*.md` index and the `B1-*.md` through `B11-*.md`
-  implementation plans in that repository in order.
-- Keep implementation changes inside `beta/`. Do not modify the alpha compiler,
-  alpha standard library/packages, or playground as part of beta work.
-- Alpha may be invoked only as a pinned external bootstrap tool or behavior
-  oracle where the active stage permits it.
+- `projects/` holds the compiler, Waystone, the standard library and the Ext packages. Each project's `README.md` lists
+  its modules.
+- `docs/semantics/` is the language reference. Check it before you decide how the language behaves; if it does not
+  settle a question, ask instead of guessing.
+- `docs/contributing/` holds the coding rules, and `TESTING.md` the testing rules. Read them before you write code or
+  tests. Where this file disagrees with one of them, that one is right.
+- `BUILDING.md` says how to build, and `tools/README.md` what each script does.
+- Each `docs/` folder is for published documentation. Keep notes, plans and logs out of it.
 
-## Issue tracking
+## Building and testing
 
-- Work is tracked in Gitea: issues in `camp/hq`, conversation in `camp/chat`.
-  Follow `camp/hq`'s `AGENTS.md` for taking, updating and submitting work, and
-  for who files and closes issues.
-- Report a defect or a question you meet along the way as a finding or a
-  question in `camp/chat`, as `camp/hq`'s `AGENTS.md` describes. Do not record
-  anything in the Bootstrap repository's `tests/OutstandingBugs.md`.
-- Canonical plans remain authoritative for architecture and numbered stages.
-  The issues in `camp/hq` track actionable work.
-- `TESTING.md` is the testing policy: which kind of test to write, where it
-  goes, how to run, accept and move tests. Read it before writing or moving a
-  test. Where this file and `TESTING.md` disagree on testing, `TESTING.md`
-  is right. Its first rule: expand an existing golden or scenario before
-  adding a new test; if unsure, ask the orchestrator.
-- Language-feature tickets reference the golden IDs or scenario IDs that
-  cover them and record the results in the completion note. Which test to
-  write, where it goes and when a new ID needs approval are `TESTING.md`'s;
-  follow the full language-ticket policy in the beta onboarding document.
+- Use `tools/build-debug.sh` for everyday work, and `tools/build-release.sh` to install the tools in `bin/`. On Windows
+  use the `.ps1` scripts.
+- While you work, run only the tests that the change affects. Do not repeat a suite whose inputs did not change.
+- Expand an existing golden or scenario before you add a new test (`TESTING.md` section 2).
+- Test platform-specific code in the standard library, Waystone and the scripts on Windows, Linux and macOS, or say
+  which of them you could not test.
+- Report results as they are. Do not call work complete when a test it needs has failed or was not run.
 
-## Local and sensitive information
+## Code
 
-- Store host names, connection commands, credentials, private paths, and other
-  machine-local notes only in `beta/local/`.
-- `beta/local/` is ignored and must never be committed.
-- Do not put machine-identifying or sensitive information in tracked source,
-  READMEs, tests, logs, fixtures, manifests, or comments.
-- Keep remote work inside the agent-owned test location identified by the local
-  runbook. Never alter a user working copy or its remotes.
+- Treat file-private visibility (no modifier) as the default. `internal` is a deliberate API within a module: use it
+  only when another source file, which may be a test, needs the declaration. `public` and `export` are choices about
+  consumers and the ABI, never conveniences.
+- Treat every `.campbuild` as a module boundary. Use another module through `--project-reference PATH:static`; do not
+  add its source files to your build. Shared references are for the Camp and Waystone libraries.
+- The one exception is `camp-test-support`: a test module may include its `src/*.camp`, and never its tests.
+  `tools/validate-structure.sh` checks this.
+- Production modules never reference `camp-testsuite` or `camp-scenarios`.
+- Begin every `tests/*.camp` source that a `.campbuild` includes with `requires (TEST_MODULE);`. Files under
+  `tests/assets/` are test inputs and do not need it.
+- Write `within (allocator) call(...)`. `within` is not an argument modifier.
+- In code that takes an allocator, use it for everything the call allocates, returned or temporary, and for the matching
+  cleanup. Do not use `within (default)` to get around it.
+- An object that owns allocations made with the caller's allocator captures that allocator and uses it when destroyed. A
+  method's `within` parameter is already the active context, so do not wrap ordinary calls, `new` or `delete` in it.
+- Keep IDs at 32 bits or fewer.
+- Give every public API a short doc comment. Comment non-trivial code where it helps, and do not narrate obvious code.
 
-## Repository documentation
+## Repository
 
-- Every `docs/` directory is reserved for organized, user-facing documentation
-  that is suitable for publication with its owning product.
-- Contributor rules for code are in `docs/contributing/`, and for tests in `TESTING.md`. Follow the approval process in `camp/hq`
-  before adding a document there.
-- Use Gitea issues, milestones, and packet boards in `camp/hq` for work lists,
-  stage outcomes, findings, and agent context. Keep disposable work in ignored
-  scratch directories as directed by `camp/hq`'s `AGENTS.md`.
-
-## Work protocol
-
-- Work on one numbered stage at a time. Read its full completion criteria before
-  editing.
-- At stage start, develop a working checklist from the completion criteria that
-  identifies the initial test matrix and every required artifact or measurement.
-- Treat token and execution efficiency as an ongoing project constraint. Prefer
-  bounded stage requests, batch related edits before testing, preserve valid
-  cumulative evidence, and avoid exploratory work outside the active stage.
-- What to run, and on which host, is `TESTING.md` section 7: directly affected
-  tests while iterating, platform-independent tests on macOS only, Windows and
-  WSL for builds and the `host/` checks a stage names. Do not repeat
-  unaffected upstream suites or clean builds unless the stage explicitly
-  requires them or their inputs changed.
-- Builds: `tools/build-debug.sh` is for everyday loops; `tools/build-release.sh` is a promotion after an accepted stage
-  commit or at the owner's request, only when the focused tests pass (`tools/README.md`, "Which build to run").
-- Keep progress reporting concise and outcome-oriented. Report a real blocker
-  promptly; otherwise report at the requested milestone or stage completion
-  rather than interrupting active builds for routine status checks.
-- Keep remote agent-owned environments warm and incremental; use clean builds
-  only when the active criterion requires them. Test output is transient unless
-  a still-relevant platform or resource result is summarized on its issue.
-- Use `rg`/`rg --files` first for searches and `apply_patch` for manual edits.
-- Preserve unrelated user changes and avoid destructive repository commands.
-- Run targeted tests while iterating, then every test required by the stage.
-- Maintained behavioral tests are Camp `@test` declarations; a test outside
-  the runner needs the written exception `TESTING.md` section 2 (rule 6)
-  describes. Do not add a platform-specific test script where a portable test
-  path is available. In discovery-driven golden fixtures, each `@factorytest`
-  child is a maintained Camp test, and its `tests/assets/` files are fixture
-  inputs, not test-module sources, and do not begin with
-  `requires (TEST_MODULE);`.
-- Treat a required full-suite result as cumulative across the gated change. A
-  downstream-only correction invalidates and reruns that module and its affected
-  downstream tests, not already-passing upstream modules whose inputs did not
-  change. Rerun an upstream suite only when its own inputs or behavior changed.
-- Platform-specific stdlib and Waystone target work requires Windows, Linux,
-  and macOS evidence. Generic code may use the implementation platform normally,
-  with the scheduled cross-platform insurance required by the plans.
-- Finish each stage with at least one commit carrying the exact trailer
-  `Beta-Stage: Bn.s`. Do not combine unfinished stages in that commit.
-- Canonical plan updates belong in `camp/hq`. Follow its `AGENTS.md` for plan
-  and ledger changes.
-- Check a stage criterion only after verification. Check the stage in B0 only
-  after every criterion in the segment file is checked.
-- At every segment gate, run the required debt/refactoring review and implement
-  accepted gate-scoped refactorings before closure.
-
-## Code and documentation
-
-- Read and follow `docs/contributing/coding-style.md` before writing Camp
-  source. All new beta Camp code and tests must conform to it. Imported
-  historical source is not subject to a wholesale style rewrite unless an
-  active stage approves one.
-- Begin every maintained `tests/*.camp` source included by a `.campbuild` with
-  the file-level requirement `requires (TEST_MODULE);`.
-- Treat file-private visibility (no modifier) as the default. `internal` is a
-  deliberate same-module API: use it only after identifying a consumer in
-  another source file, including a maintained test. Keep helpers with their
-  callers whenever that preserves file-private visibility. Treat `public` and
-  `export` as consumer and ABI design choices, never convenience modifiers.
-- Use the canonical flat namespaces and project/module/source naming rules.
-- Treat every `.campbuild` as a module boundary. Reference another beta module
-  through its `.campbuild` with `--project-reference <path>:static`; do not add
-  that module's source files to the consuming build. Sharing source files
-  between modules is exceptional and requires a documented architectural
-  justification plus an explicit validation-policy exception.
-- Structure validation permits shared references to the Camp and Waystone
-  library roots. The independent clients in `camp-lib/clients/` exercise the
-  published APIs and native artifacts.
-- `camp-testsuite` is an independent test-only module with shared Camp and
-  Waystone references. It owns `src/camp_testsuite_*.camp` and the numbered
-  `goldens/` fixtures. Production modules do not reference it.
-- The one approved exception for a module wanting discovery-based golden
-  fixtures of its own is golden-test support: it may add a guarded,
-  representation-neutral `camp-test-support` project's `src/*.camp` (every
-  file beginning `requires (TEST_MODULE);`) directly into its own
-  `.campbuild`, never its `tests/*.camp`, with structure validation
-  allowlisting only that exact inclusion pattern so direct inclusion never
-  becomes transitive. No module currently exercises this exception (both
-  former consumers are retired, so the `camp-test-support` project itself was
-  removed); retrieve the project from Git history to reinstate it if
-  a module needs it again.
-- Never use alpha's legacy `call(..., within allocator)` argument form; apply
-  allocation context as `within (allocator) call(...)`. The beta compiler must
-  reject `within` as an argument modifier.
-- In allocator-aware library code, propagate the supplied context through all
-  returned and temporary allocations and matching cleanup. Do not use
-  `within (default)` or another allocator as an undocumented escape from
-  explicit-within policy; tracking allocators must observe the whole call.
-- An escaped owner of caller-funded allocations captures the allocator and uses
-  it during destruction; do not require the caller to supply that allocator a
-  second time. A method's `within` parameter is already the active context, so
-  do not redundantly wrap ordinary calls, `new`, or `delete` in it.
-- Keep IDs 32-bit or narrower and maintain the legacy resource profiles.
-- Give every public API a basic caller-accessible doc comment. Use sparse,
-  helpful comments in non-trivial implementation code; do not narrate obvious
-  code or require blanket comments on private APIs.
-- Keep the repository and project READMEs synchronized with actual layout,
-  dependencies, commands, and generated inputs.
-- Keep generated output in ignored `bin/`, `pub/`, `cache/`, or `tmp/` roots.
-
-## Completion discipline
-
-- A passing test without a required platform, artifact, measurement, or
-  compatibility result does not close a criterion.
-- Do not mark deferred work complete. When an unresolved issue needs tracking
-  beyond the canonical plans, report it as a finding with its consequence and
-  next action.
-- Do not weaken a criterion to match the implementation. Update the plan only
-  through an explicit reviewed planning decision.
+- Keep the READMEs in step with the layout, the dependencies and the commands they describe.
+- Keep generated output in the ignored folders `bin/`, `pub/`, `cache/` and `tmp/`, and machine-specific settings in the
+  ignored folder `local/`.
+- Never commit credentials, host names, private paths or anything else that identifies a person's machine.
+- Keep other people's uncommitted changes, and avoid destructive Git commands.
