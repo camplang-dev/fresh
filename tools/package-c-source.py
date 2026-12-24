@@ -133,7 +133,8 @@ commit @COMMIT@ of the Camp repository. A C compiler is all you need.
 The result has the layout of a release: `bin/` holds the three tools and `lib/std/std.wir` the standard library, which
 `campc` finds beside its own `bin` folder. `BUILDING.md` in the Camp repository says how to build a clone with it.
 
-Camp is licensed under the MIT License; see `LICENSE`. Programs compiled with Camp are not considered derivative works
+Camp is licensed under the MIT License; see `LICENSE`. `TRADEMARKS.md` says how Camp's names and logo may be used.
+Programs compiled with Camp are not considered derivative works
 of Camp merely because they were compiled with Camp, linked with the Camp standard library/runtime, or contain
 compiler-generated support code.
 """
@@ -162,7 +163,8 @@ def assemble(trees, stage, version, commit):
         for build_file in ("Makefile", "build.bat"):
             repoint(os.path.join(target, build_file), shared)
     copy_tree(os.path.join(REPO, "projects", "std-lib"), os.path.join(stage, "std-lib"), ("bin", "cache", "tmp", "pub"))
-    shutil.copyfile(os.path.join(REPO, "LICENSE"), os.path.join(stage, "LICENSE"))
+    for name in ("LICENSE", "TRADEMARKS.md"):
+        shutil.copyfile(os.path.join(REPO, name), os.path.join(stage, name))
     release = version[1:]
 
     def fill(text):
