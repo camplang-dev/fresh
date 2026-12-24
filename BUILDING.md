@@ -61,11 +61,12 @@ campc build mylib.campbuild --target c99 --profile RELEASE
 ```
 
 `campc` writes the C tree to `bin/c99/<module-name>/` below the project, with its `Makefile`, `build.bat`, public header
-and a `README.md` that says how to build it. Archive that folder with your license file:
+and a `README.md` that says how to build it. Each module that the library uses, `std` included, has a C tree of its
+own, which the library's build files reach by a relative path; `README.md` lists their libraries. Archive those folders
+with yours, at the same places relative to each other. For a library whose only dependency is `std`:
 
 ```sh
-cp LICENSE bin/c99/mylib/
-tar -czf mylib-1.0-c99.tar.gz -C bin/c99 mylib
+tar -czf mylib-1.0-c99.tar.gz LICENSE bin/c99/mylib bin/cache/std-*/c99/std
 ```
 
-`zip -r` works too.
+Whoever unpacks it runs `make -C bin/c99/mylib`. `zip -r` works too.
