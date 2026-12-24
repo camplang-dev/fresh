@@ -1,6 +1,6 @@
 # Package dependencies
 
-A Camp module can consume another beta module directly:
+A Camp module can consume another module directly:
 
 ```text
 --project-reference ../text/text.campbuild:static
@@ -16,9 +16,9 @@ Project and package references select the static view by default. This view
 admits public and exported declarations under their source names. Select
 `:shared` to bind to the producer's exported declarations, evaluated using
 the producer's configuration. Its private dependencies and flags stay in its
-own scope. Fresh supports that view when building WIR and in the editor, in
-addition to native builds. Running a project with shared references still
-requires a native target.
+own scope. The compiler supports that view when building WIR and in the
+editor, in addition to native builds. Running a project with shared references
+still requires a native target.
 
 The portable `packages.ini` lock selects the exact artifact:
 
