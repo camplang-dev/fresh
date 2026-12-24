@@ -101,6 +101,11 @@ internal enum SemanticLifetimeOrigin: uint
 	/// The value is the address of the one local it is tied to, and that local holds pointers of its own.
 	/// Reading through the address gives what the local holds, which can outlive the local.
 	LOCAL_ADDRESS = 32768,
+	/// The value is escaped and leads to no storage that a pointer can be stored in, as a literal does.
+	NO_SLOTS = 65536,
+	/// The value is tied to locals or inputs, and also holds a pointer to escaped storage that a pointer can be
+	/// stored in.
+	ESCAPED_SLOTS = 131072,
 }
 
 /// Records the lifetime written on a parameter, a result or a receiver of a declaration.
@@ -356,6 +361,11 @@ internal struct SemanticLifetimeFact
 	/// Reports whether the fact carries any lifetime knowledge.
 	internal bool present() => this.kind != SemanticLifetimeKind.NONE;
 
+	/// Reports whether a store through the value can reach escaped storage.
+	internal bool leadsToEscapedSlots() => this.kind == SemanticLifetimeKind.ESCAPED
+		? (this.origin & (uint)SemanticLifetimeOrigin.NO_SLOTS) == 0
+		: (this.origin & (uint)SemanticLifetimeOrigin.ESCAPED_SLOTS) != 0;
+
 	/// Returns the anchor at [index], in the order the anchors were added.
 	internal uint anchorAt(uint index, SemanticLifetimeAnchorPool* anchorPool)
 	{
@@ -472,10 +482,12 @@ internal SemanticLifetimeFact semanticLifetimeCombineRetained(
 	bool anyScoped = false;
 	bool allEscaped = true;
 	bool allHeld = true;
+	bool escapedSlots = false;
 	SemanticLifetimeFact result = default;
 	for (uint index = 0; index < count; index++)
 	{
 		SemanticLifetimeFact fact = facts[index];
+		escapedSlots = escapedSlots || fact.leadsToEscapedSlots();
 		if (fact.kind == SemanticLifetimeKind.NONE || fact.kind == SemanticLifetimeKind.NULL_VALUE
 			|| fact.kind == SemanticLifetimeKind.DEFAULT_VALUE || fact.kind == SemanticLifetimeKind.UNKNOWN)
 			continue;
@@ -494,7 +506,8 @@ internal SemanticLifetimeFact semanticLifetimeCombineRetained(
 	if (!any)
 		return default;
 	if (allEscaped)
-		return semanticLifetimeMake(SemanticLifetimeKind.ESCAPED);
+		return semanticLifetimeMake(SemanticLifetimeKind.ESCAPED, escapedSlots ? 0 : (uint)SemanticLifetimeOrigin.NO_SLOTS);
+	if (escapedSlots) result.origin |= (uint)SemanticLifetimeOrigin.ESCAPED_SLOTS;
 	if (anyScoped)
 	{
 		if (!allHeld) result.origin &= ~(uint)SemanticLifetimeOrigin.HELD_CONTENT;
@@ -505,6 +518,7 @@ internal SemanticLifetimeFact semanticLifetimeCombineRetained(
 	// Only unscoped facts remain: keep their anchors.
 	result = default;
 	result.kind = SemanticLifetimeKind.UNSCOPED;
+	if (escapedSlots) result.origin = (uint)SemanticLifetimeOrigin.ESCAPED_SLOTS;
 	for (uint index = 0; index < count; index++)
 		if (facts[index].kind == SemanticLifetimeKind.UNSCOPED)
 			for (uint anchor = 0; anchor < facts[index].anchorCount; anchor++)
@@ -761,6 +775,64 @@ internal bool semanticLifetimePointerBearing(
 				&& semanticLifetimePointerBearing(types, field.type, depth + 1))
 				return true;
 		}
+	}
+	return false;
+}
+
+/// Reports whether a slot of type [slot] can hold a pointer-bearing value of type [stored], or any at all when
+/// [stored] is none.
+bool semanticLifetimeSlotHolds(SemanticTypeSystem* types, SemanticTypeId slot, SemanticTypeId stored)
+{
+	if (stored.isNone())
+		return semanticLifetimePointerBearing(types, slot);
+	SemanticTypeId target = semanticUnqualifiedType(types, semanticTransparentType(types, slot));
+	SemanticTypeId source = semanticUnqualifiedType(types, semanticTransparentType(types, stored));
+	if (target == source)
+		return true;
+	SemanticTypeDescriptor* held = types.typeRef(target);
+	SemanticTypeDescriptor* value = types.typeRef(source);
+	if (held.kind == SemanticTypeKind.GENERIC_PARAMETER || held.kind == SemanticTypeKind.ERASED)
+		return true;
+	if (held.kind != value.kind || held.kind != SemanticTypeKind.POINTER && held.kind != SemanticTypeKind.ARRAY)
+		return false;
+	SemanticTypeId heldElement = semanticUnqualifiedType(types, semanticTransparentType(types, held.relatedType));
+	SemanticTypeId valueElement = semanticUnqualifiedType(types, semanticTransparentType(types, value.relatedType));
+	SemanticTypeKind element = types.typeKind(heldElement);
+	return heldElement == valueElement || element == SemanticTypeKind.VOID || element == SemanticTypeKind.INTERFACE
+		|| element == SemanticTypeKind.CLASS && types.typeKind(valueElement) == SemanticTypeKind.CLASS;
+}
+
+/// Reports whether code that can write a value of type [type] can also store a [stored] value in other
+/// storage, through a pointer or view that the value holds.
+/// - stored: The type of the stored value, or none to ask about any pointer-bearing value.
+/// - beyond: The walk has already followed such a pointer, so a slot of [type] itself counts.
+internal bool semanticLifetimeStoresBeyond(SemanticTypeSystem* types, SemanticTypeId type, SemanticTypeId stored,
+	bool beyond = false, uint depth = 0)
+{
+	if (type.isNone() || depth > 8)
+		return false;
+	bool writable = types.typeKind(type) != SemanticTypeKind.QUALIFIED || !semanticTypeIsConstQualified(types, type);
+	SemanticTypeId held = semanticUnqualifiedType(types, semanticTransparentType(types, type));
+	SemanticTypeDescriptor* descriptor = types.typeRef(held);
+	SemanticTypeKind kind = descriptor.kind;
+	if (beyond && writable && semanticLifetimeSlotHolds(types, held, stored))
+		return true;
+	// The `const` of a view is on the array and makes its elements read-only.
+	if (kind == SemanticTypeKind.POINTER || kind == SemanticTypeKind.ARRAY)
+		return semanticLifetimeStoresBeyond(types, descriptor.relatedType, stored,
+			kind == SemanticTypeKind.POINTER || !semanticTypeIsConstQualified(types, held), depth + 1);
+	// A slot inside read-only storage can't be written, but what a pointer in it leads to can.
+	if (kind == SemanticTypeKind.FIXED_ARRAY || kind == SemanticTypeKind.OPTIONAL || kind == SemanticTypeKind.NEWTYPE)
+		return semanticLifetimeStoresBeyond(types, descriptor.relatedType, stored, beyond && writable, depth + 1);
+	if (kind != SemanticTypeKind.STRUCT && kind != SemanticTypeKind.CLASS && kind != SemanticTypeKind.GENERIC_INSTANCE)
+		return false;
+	SemanticTypeId definition = kind == SemanticTypeKind.GENERIC_INSTANCE ? descriptor.relatedType : held;
+	for (uint entry = types.fieldFirstOfOwner(definition); entry != 0; entry = types.fieldNextOfOwner(entry))
+	{
+		SemanticFieldDescriptor field = types.getField(entry - 1);
+		if (field.owner == definition && !field.staticMember && !field.interfaceSlot
+			&& semanticLifetimeStoresBeyond(types, field.type, stored, beyond && writable, depth + 1))
+			return true;
 	}
 	return false;
 }
