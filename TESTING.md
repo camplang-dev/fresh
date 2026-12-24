@@ -1,15 +1,7 @@
-# Testing beta
+# Testing Camp
 
-This is the complete testing policy for beta: what test to write, where it
-goes, how to run it, how to keep it, and how old tests move to the new
-kinds. It stands alone. `AGENTS.md` points here. Where one of
-them disagrees with this file, this file is right and the other is fixed.
-
-The policy was approved by the owner on 2026-11-22. Stage B9.T built the
-language-golden, cross-module-golden, scenario, target-scenario and
-editor-query-golden kinds. Parts marked *(later)* are not built yet: write
-that kind of test the old way and tag it for moving (section 9), and remove
-the mark in the commit that builds the part.
+This is the testing policy for the Camp repository: which kind of test to write, where it goes, how to run it and how to
+keep it. Sections 1 to 6 are about writing tests, and sections 7 and 8 about running and keeping them.
 
 ## 1. The goals
 
@@ -20,24 +12,23 @@ the mark in the commit that builds the part.
 - **Focused runs.** Any group, or any single test, runs on its own with one
   command.
 - **Readable tests.** Each test shows its input and its expected result as
-  plain files, so a cheaper agent can write, run and repair it without
-  reading a harness.
+  plain files, so you can write, run and repair it without reading a
+  harness.
 
 ## 2. Which kind of test
 
-Go down the table and take the first row that fits.
+Go down the table and take the first row that fits. Paths without a project are under `projects/camp-compiler/modules/`.
 
 | The behaviour is... | Kind | Lives in |
 |---|---|---|
-| Language, in one module: what a program means, prints or is rejected for | **Language golden** | `projects/camp-compiler/modules/camp-testsuite/goldens/NN-group/` |
+| Language, in one module: what a program means, prints or is rejected for | **Language golden** | `camp-testsuite/goldens/NN-group/` |
 | Language across modules: visibility, symbol collisions, imports, values and types that cross a module | **Cross-module golden** | the same group as its topic |
-| Compiler behaviour that does not depend on the target: commands, options, build files, references, reuse and rebuild, configured `-d` facts, messages, exit codes, files written | **Scenario** | `projects/camp-compiler/modules/camp-scenarios/cli/` |
+| Compiler behaviour that does not depend on the target: commands, options, build files, references, reuse and rebuild, configured `-d` facts, messages, exit codes, files written | **Scenario** | `camp-scenarios/cli/` |
 | Depends on the target, runs on any host: layouts, `nint` widths, target facts, `--target` builds, metadata per target | **Target scenario** | `camp-scenarios/targets/` |
-| Needs a particular host to run: native artifacts, FFI, linking, signals, installers | **Host scenario** *(later)* | `camp-scenarios/host/macos/`, `host/windows/`, `host/linux/` |
 | Editor queries and language-server or debugger traffic | **Editor golden** | `camp-scenarios/editor/` for queries and `camp-lsp/editor/` for LSP transcripts |
 | An internal API that no program, command or query can observe: data structures, the WIR reader and writer, the loader on hand-made modules, the line index, runtime internals, a crash that only one environment shows | **Unit test** | the owning module's `tests/` |
-| Waystone | Waystone's own tests (Waystone never depends on Camp) | `wstn-*` modules |
-| The standard library and the Ext packages | their own `@test` | the library |
+| Waystone | **Unit test** | the owning `wstn-*` module's `tests/`, under `projects/wstn-waystone/modules/` |
+| The standard library and the Ext packages | **Unit test** | the library's own `tests/` |
 
 The rules that go with the table:
 
@@ -49,11 +40,8 @@ The rules that go with the table:
      sitting; then a new ID is right.
    - Fewer, broader tests give the same coverage in less time. A suite of
      1,000 tests that needed only 600 is the failure this rule prevents.
-   - If you cannot decide between expanding and adding, ask the
-     orchestrator (a RULING queue entry), who will decide. Do not default to
-     a new ID.
-   - Handoffs and steering say, per stage, where new tests are expected and
-     where existing tests should take regression rows.
+   - If you cannot decide between expanding and adding, ask in the issue or
+     pull request. Do not default to a new ID.
 2. **A unit test may not embed Camp source longer than one short line.** If
    it needs more, the source goes in a fixture file under the module's
    `tests/assets/`, or the test belongs in a golden kind.
@@ -65,19 +53,20 @@ The rules that go with the table:
    module are for its API and internal contracts. They do not stand in for
    golden evidence.
 6. **Write maintained tests as Camp `@test` (or `@factorytest` children).**
-   A test outside the runner needs a written exception in its owning README:
+   A test outside the runner needs a written exception in its project's
+   README or in `tools/README.md`:
    - the external boundary it crosses;
    - why an `@test` cannot cover it;
    - its invocation;
    - an owner and a trigger for revisiting it.
 
-   Existing exceptions are listed in `tools/README.md`, "External test
-   exceptions".
+   `tools/README.md`, "External test commands", lists the ones that the
+   repository's tools run.
 
 ## 3. Language goldens
 
 **Files.** A golden lives in `camp-testsuite/goldens/NN-group/` and is one
-of two things:
+of three things:
 - a standalone source, `ID-name.camp`;
 - a project, a root `ID-name.campbuild` with same-stem helpers such as
   `ID-name-main.camp`;
@@ -152,11 +141,12 @@ left out when empty.
 
 **Checking a result.** Read the actual output before you accept it. If it
 surprises you, re-read the semantics documents; never guess. If they settle it,
-fix the compiler. If they do not, ask.
+fix the compiler. If they do not, ask in an issue. The language reference is in
+`docs/semantics/`.
 
 **Checklists.**
 - Every golden ID has a line in its group's checklist: state, purpose and
-  ticket notes.
+  notes.
 - The module root `CHECKLIST.md` keeps the numbering contract and a summary
   with one checklist line per **group**:
   - group and folder;
@@ -164,8 +154,8 @@ fix the compiler. If they do not, ask.
   - a link to the group's own `CHECKLIST.md`.
 - Update a group's line and the summary in the same commit as any change to
   them.
-- **New language golden IDs need the owner's approval.** Activating a
-  reserved placeholder within assigned scope does not.
+- **A new language golden ID needs a maintainer's approval.** Activating a
+  reserved placeholder does not.
 
 **Discovery.** The suite has one `@test` per numbered group. It runs each golden in the group folder as a child test
 that can be filtered by ID.
@@ -221,8 +211,7 @@ build file carries `--name`, which is the module name of its `.wir`.
 - **The reference kinds.** A header line `# //!references source wir`
   limits them; both kinds is the default.
 - **One ID covers both kinds.** Never write twin IDs per kind.
-- **Modes.** `output` and `errors`. An `api` cross-module golden is not
-  supported yet.
+- **Modes.** `output` and `errors` only.
 - **Locations** print relative to the golden folder (`lib/lib.camp(3,5)`).
 - **Expand first.** A project golden about crossing a module is converted to
   this mode rather than given a twin.
@@ -255,7 +244,9 @@ CAMPC run app/app.campbuild
 
 | Command | Meaning |
 |---|---|
-| `CAMPC ARGS` | run beta's command line in process; record stdout, stderr and the exit code |
+| `CAMPC ARGS` | run the installed `campc`; record stdout, stderr and the exit code |
+| `CAMPC_PROGRESS ARGS` | the same, for a build that reports progress; times are masked |
+| `CCLIENT FILE.c DIR NAME ...` | compile a C client against the libraries `NAME` in the folders `DIR`, and run it |
 | `COPY A B` | copy a file inside the scratch folder |
 | `REMOVE P` | remove a file inside the scratch folder |
 | `ENV NAME=VALUE` | set a variable for the following steps |
@@ -265,7 +256,6 @@ CAMPC run app/app.campbuild
 | `WIR_DEBUG_LINES FILE` | check that a built WIR image contains source line mappings |
 | `STDLIB DIR` | build the in-tree standard library into `DIR/lib/std/std.wir`, as an installation holds it, and point `CAMP_HOME` at it |
 | `LSP FILE` | feed a request file to a fresh language server in process, one message per line (`{...}` framed, `RAW TEXT` unframed), and record each message sent (`-> `) and answered (`<- `) and the server's final state. `BATCH` and `END` deliver several messages in one read, `CLOCK +N` advances the test clock N milliseconds, and `${ROOT}` stands for the scenario folder (`editor/02-protocol`) |
-| `DAP FILE` *(later)* | the same for the debugger |
 
 **How a scenario runs:**
 - The runner copies the folder to a scratch directory and runs the steps in
@@ -293,13 +283,6 @@ CAMPC run app/app.campbuild
   - `nint` and `nuint` widths;
   - layouts;
   - configured and `sizeof` values bound at startup.
-
-  These run on macOS like everything else.
-- `host/<os>/NN-area/`: anything that must execute on that host. A header
-  line `# Hosts: windows-x64 windows-x86` *(lands with the first host
-  scenario)* makes other hosts report the
-  scenario as skipped, with a reason, so a macOS run never builds or runs
-  Windows work.
 - `editor/NN-area/`: editor goldens (section 6).
 
 **Groups and IDs:**
@@ -307,12 +290,12 @@ CAMPC run app/app.campbuild
   you can filter, as with goldens.
 - IDs have the form `cli-03-07-name` or `targets-02-01-name`. They are
   permanent, never renumbered, and separate from the language golden IDs.
-- **New scenario IDs need no owner approval.** Rule 1 of section 2 applies
-  to them all the same.
+- **A new scenario ID needs no approval,** but rule 1 of section 2 applies to
+  it all the same.
 - Each group has a `CHECKLIST.md` with one line per ID. The module root has
   a summary with one line per group.
-- `tools/run-cli-parity.sh` stays as the check of the installed executable's
-  arguments, streams and exit status.
+- `tools/run-cli-parity.sh` also checks the installed executable's arguments,
+  streams and exit status, by running goldens through it.
 
 ## 6. Editor goldens
 
@@ -333,7 +316,8 @@ int main() => tw/*^symbol^definition^documentation^references*/ice(4);
   positions in the expected file refer to the unmarked text, as
   `file:line:column`.
 - The queries are `symbol`, `definition`, `documentation`, `references`,
-  `diagnostics`, `outline` and `workspace=TEXT` (a workspace symbol search).
+  `signature`, `hover`, `completion`, `diagnostics`, `outline` and
+  `workspace=TEXT` (a workspace symbol search).
   The runner answers each in order against one analysis of all the `.camp`
   files in the folder, as one module, and writes one result per query to the
   expected file. A project that does not analyze prints
@@ -342,44 +326,40 @@ int main() => tw/*^symbol^definition^documentation^references*/ice(4);
   `public`, as in any module.
 - Accept with `tools/accept.sh editor-01-01` after reading the actual file,
   as for any scenario. Add the line to the group's `CHECKLIST.md`.
-- Hover and completion goldens come with their service slices (B9.8).
 
-**Transcript goldens** (language server, debugger). The language server's are built (B9.9): a folder of `editor/02-protocol` holds a script with an `LSP` step, the request file (one JSON-RPC message per line) and the expected transcript; the debugger's come later with a `DAP` step. Request ids and paths are normalized as slices that carry them land.
+**Transcript goldens** (language server, `camp-lsp/editor/NN-area/`). A folder
+holds a script with an `LSP` step, the request file (one JSON-RPC message per
+line) and the expected transcript. The debug adapter is tested by
+`tools/smoke-dap.sh` and its module's unit tests.
 
 ## 7. Running tests
 
 **What to run:**
 - **While iterating,** run only what the change touches: the module's unit
   tests, and the golden groups or single goldens and scenarios it concerns.
-  Never the whole suite.
 - **Before a commit,** run the module tests and golden groups the change
-  touches, plus `tools/compare-outputs.sh` against the newest record. These
-  checks show nothing obvious is broken; they are not exhaustive.
-- **Run a Fresh self-build** for every change that adds or changes a
-  language rule.
-- **Full suites run only at a gate, or when steering asks.** After a fix
-  found by a full run, rerun only the affected groups, not the whole suite
-  again, and only on hosts that already had a full run.
-- **On a first full run, capture verbose output to a file.** Never rerun
-  just to get more detail.
-
-**Hosts:**
-- Platform-independent tests run on **macOS only**: language and
-  cross-module goldens, `cli`, `targets` and `editor` scenarios, and unit
-  tests.
-- Windows and WSL get builds only, plus their own `host/` scenarios when a
-  stage names them.
-- Never sweep Windows or WSL unless asked.
+  touches. `tools/compare-outputs.sh` compares what two compilers produce for
+  the whole corpus, and shows a change you did not expect.
+- **Build Camp with the changed compiler** for every change that adds or
+  changes a language rule: run `tools/build-release.sh`, then run it again with
+  `CAMP_BOOTSTRAP_TOOL` set to the `campc` in a copy of `bin/` and `lib/`.
+- **Run the full suite** (`gate`) for a release or a change that reaches
+  everywhere. It writes a log; read that instead of running it again. After a
+  fix, rerun only the groups that the fix affects.
+- **One host is enough** for goldens, scenarios and unit tests that do not
+  depend on the platform. A change to platform code (native output, the
+  standard library's system calls, scripts) is tested on each platform it
+  touches.
 
 **Builds.** `tools/build-debug.sh` is the everyday build and needs no test
-run; `tools/build-release.sh` promotes a committed tree to `bin/` and `lib/`
-(`tools/README.md`, "Builds"). The golden suite uses the installed Fresh
-compiler and runs natively against the shared Camp and Waystone libraries.
-Builds and the other unit tests use the pinned compiler (below).
+run; `tools/build-release.sh` installs a committed tree's tools in `bin/` and
+`lib/` (`tools/README.md`, "Builds"). The goldens, the scenarios, and the
+language-server and standard-library tests use those installed tools, so run
+`build-release` before them. Builds and the other unit tests use the pinned
+compiler (below).
 
-**Without the script.** Run these commands from the beta root. The module
-example uses `CAMP_BOOTSTRAP_TOOL` set to the pinned compiler, which needs
-`--target host` because Fresh builds WIR by default.
+**Without the script.** Run these commands from the repository root. The module
+example uses `CAMP_BOOTSTRAP_TOOL` set to the pinned compiler.
 
 ```sh
 # one golden group (parents are testsuite01Structure ... testsuite24Attributes)
@@ -394,10 +374,9 @@ bin/campc test projects/camp-compiler/modules/camp-testsuite/camp-testsuite.camp
 takes wildcards. `--list` prints the IDs a filter can name. Changing only
 the filter does not rebuild the test harness.
 
-**Commands.** One script, `tools/run-tests.sh`, with a
-`tools/run-tests.ps1` twin. It replaces `tools/test.sh` and the ad hoc lists
-under `tmp/`, and always prints the `campc test` command it ran so the run
-can be repeated by hand:
+**Commands.** `tools/run-tests.sh`, or `tools/run-tests.ps1` on Windows, runs
+each kind and prints the `campc test` command it ran, so you can repeat it by
+hand:
 
 ```sh
 tools/run-tests.sh golden 12              # one golden group
@@ -407,30 +386,29 @@ tools/run-tests.sh scenario cli-03-07     # one scenario
 tools/run-tests.sh module camp-semantics  # one module's unit tests
 tools/run-tests.sh c-clients              # C clients of the Camp and Waystone public headers (strict C99, both headers)
 tools/run-tests.sh changed                # unit tests of the modules changed since HEAD
-tools/run-tests.sh cross                  # Bootstrap still builds Fresh and the shared Std
-tools/run-tests.sh gate                   # everything this host runs; only when steering asks
+tools/run-tests.sh cross                  # Bootstrap still builds Camp (below)
+tools/run-tests.sh gate                   # everything this host runs
 ```
 
 - `gate` includes the fixture scripts (`run-structure-fixtures.sh`,
   `run-portability-fixtures.sh`), the
-  validations and the cross-compile check, so the list of what a gate runs lives in one place, in the
-  repository. `c-clients` needs a Unix host, so on Windows `gate` says that it
+  validations and the cross-compile check. `c-clients` needs a Unix host, so on Windows `gate` says that it
   skips it.
 - `changed` never expands to the golden suite. Add the groups your change
   concerns yourself.
 - Results are one line per group, plus a summary to paste into a commit or
-  ticket.
+  pull request.
 
 ### The pinned compiler
 
-Fresh is built by a **pinned Fresh compiler**: a Release build of the Gitea
-tag `pin/2026-12-23`. It stays until Fresh has its own release on GitHub.
-The build and test scripts take it from `CAMP_BOOTSTRAP_TOOL`, else from the
-first line of the ignored `local/bootstrap-tool` (the names are kept from the
-time Bootstrap did this job).
+Camp is built by a **pinned compiler**: a Release build of the tag
+`pin/2026-12-23`. The build and test scripts take it from
+`CAMP_BOOTSTRAP_TOOL`, else from the first line of the ignored file
+`local/bootstrap-tool`, else from `campc` on your path.
 
-Build it once per machine, from your Fresh clone, in a worktree of its own.
-Bootstrap builds the tag, then the result builds the tag again:
+Build it once per machine, from your clone, in a worktree of its own.
+Bootstrap, the earlier Camp compiler written for .NET, builds the tag, then the
+result builds the tag again:
 
 ```sh
 git fetch --tags
@@ -452,15 +430,15 @@ Remove-Item Env:CAMP_BOOTSTRAP_TOOL
 The first command of each pair names a Bootstrap release, here the one its
 installer puts in `.camp`; any Bootstrap `v0.15.0-preview.1` or later does.
 
-- The pin compiles Fresh with its own standard library. Source that needs a
+- The pin compiles Camp with its own standard library. Source that needs a
   newer compiler or library waits for a new pin.
 - Never update the pin worktree in place. A new pin is a new tag, named in
   this section, and each machine builds it again.
 
 ### The cross-compile check
 
-Bootstrap `v0.15.0-preview.1` or later must still build Fresh and the shared
-standard library. Run the check at gates, and when a ticket asks:
+Bootstrap `v0.15.0-preview.1` or later must still build Camp and the standard
+library. `gate` includes the check; to run it alone:
 
 ```sh
 tools/run-tests.sh cross [BOOTSTRAP_CAMPC]
@@ -468,9 +446,8 @@ tools/run-tests.sh cross [BOOTSTRAP_CAMPC]
 
 It builds the committed tree in a scratch copy: `campc`, `camp-lsp`,
 `camp-dap` and the shared library sources. The Bootstrap compiler is the
-argument, else `CAMP_CROSS_TOOL`, else `~/.camp/bin/campc`. It replaces the
-parity runs and the bootstrap-first goldens; differences in behaviour are no
-longer compared or recorded.
+argument, else `CAMP_CROSS_TOOL`, else `~/.camp/bin/campc`. It checks only that
+the build succeeds, not that both compilers behave the same.
 
 **Keeping rebuilds down:**
 - `camp-testsuite` and `camp-scenarios` link the distributed Camp and
@@ -478,12 +455,8 @@ longer compared or recorded.
   find fixtures on disk at run time.
 - `campc` handles command-line dispatch and calls the distributed Camp API.
   `camp-scenarios` launches the installed `campc` for command-line steps.
-- Two loop times are recorded in the B9.T outcome and must not get worse
-  without a stated reason:
-  - "edit one camp-semantics file, then run one golden";
-  - "edit one camp-semantics file, then run one scenario".
-- Cheap kinds run first: language goldens run in memory, scenarios touch
-  disk, and host scenarios run only on their host.
+- Run the cheap kinds first: language goldens run in memory, scenarios touch
+  disk.
 
 ## 8. Keeping tests
 
@@ -498,71 +471,13 @@ longer compared or recorded.
   changes, update its header and its checklist line together.
   `tools/validate-structure.sh` checks them.
 - **Determinism.** Expected text never holds times, sizes, absolute paths or
-  hashes; the runner normalizes them. A flaky test is a bug, with a ticket.
-- **Tickets name their tests:** golden IDs, scenario IDs or unit test
-  names, with the result, in the completion note.
-- **After a full-suite failure is fixed,** rerun the targeted groups only.
+  hashes; the runner normalizes them. A flaky test is a bug: report it.
+- **Name the tests** in the commit or pull request that they cover: golden IDs,
+  scenario IDs or unit test names, with the result.
 
-## 9. Moving existing tests
+## 9. Windows CPU profiles
 
-Many existing unit tests put Camp source in string literals and assert an
-exit code or a diagnostic. About 330 of some 550 compiler-module tests do,
-mostly in camp-service, camp-cli, camp-semantics, camp-wir, camp-metadata
-and camp-lowering. They move to the kinds above, incrementally.
-
-1. **The inventory.** `test-migration.md` in `camp/hq` (see `camp/hq#700`) tags every
-   compiler-module `@test` with one of:
-   - **K**: keep as a unit test;
-   - **G**: becomes a language golden row;
-   - **X**: becomes a cross-module golden;
-   - **S**: becomes a scenario;
-   - **D**: duplicates existing coverage; remove it.
-2. **Order:**
-   1. camp-cli's references and standard-library tests, as scenarios
-      (done in B9.T);
-   2. the rest of camp-cli and camp-service's compilation tests;
-   3. camp-semantics diagnostic tests, as `errors` rows in existing goldens.
-      Tests that inspect the model stay, with fixture files where the source
-      is long.
-   4. camp-lowering and camp-wir: an `output` golden where one shows the
-      same fact. Unit tests stay for register and layout internals.
-3. **Consolidate while moving.** Moving is the chance to cut duplicate
-   coverage. Related tests go into one golden or scenario while it stays
-   readable, not one new test per old one.
-4. **How one test moves:**
-   - write the golden row or scenario, or add it to an existing one;
-   - prove it can fail, by breaking its expected file once;
-   - remove the old test in the same commit;
-   - name the old test, and where each of its facts went, in the commit
-     message.
-
-   Every fact the old test asserted is asserted by the new test, kept, or
-   already covered by another golden. For that last case a cursory check is
-   enough: name the golden. No exhaustive search is expected.
-5. **Pace:**
-   - every new test follows this file from now on;
-   - a unit test tagged G, X or S that you touch for another reason moves
-     in the same commit;
-   - steering sets a share of each later stage for dedicated moves, until
-     the inventory has no G, X, S or D rows left;
-   - this should finish before the command line and API freeze in B10F.
-
-## 10. Tests the later segments add
-
-| Segment | Tests it adds | Kind |
-|---|---|---|
-| B9.8, B9.9 editor queries, language server | queries, transcripts | editor goldens |
-| B9.10 gate | cross-host byte comparison, one run of macOS-built `.wir` on Windows and WSL | `host/` scenarios |
-| B10N native artifacts | inspect, link and run per OS and architecture; FFI, callbacks, unwind, duplicate symbols | host scenarios |
-| B10D debugging and coverage | debug sessions across `.wir` modules, coverage runs, protocol transcripts | transcript goldens, cross-module goldens |
-| B10P packages | restore, lock, integrity, offline use, source-or-package equivalence | scenarios with a local repository folder |
-| B10P packages: network sources | the credential rule, retries, a cut or oversized body, a changed body, no transport | unit tests of `camp-packages` over a fake transport (the standard library has no network API; queue Q-12) |
-| B10F clients and hardening | API and ABI snapshots, command-line parity, malformed input | `api` goldens, scenarios |
-| B10F profiles, B11 reproducibility | time, memory, byte comparisons across hosts | measurement scripts, not goldens; results go in plan outcomes |
-
-## 11. Windows CPU profiles
-
-Use an optimized compiler built by Fresh with debug information. After
+Profile an optimized compiler that has debug information. After
 `tools\build-release.ps1`, from the repository root:
 
 ```powershell
@@ -572,23 +487,18 @@ $env:CAMP_HOME = (Get-Location).Path
 
 It is written to `projects\camp-compiler\bin\msvc-windows-x64_RELEASE`, with a
 `.pdb` beside `campc.exe`, `camp.dll` and `waystone.dll`. Most of the compiler
-is in `camp.dll`, so keep every binary with its PDB. Record
-both source commits, the command, cold or warm state, elapsed time and peak
-process memory on the owning issue. A profile is a measurement, not an
-additional test run. Take both host locks on a machine shared with WSL.
+is in `camp.dll`, so keep every binary with its PDB. Record the source commits
+of the compiler and of the project it builds, the command, whether the build was
+cold or warm, elapsed time and peak memory. A profile is a measurement, not a
+test run; do not run anything else on the machine meanwhile.
 
-For a cold build, use a pinned source snapshot with project outputs absent;
-state whether OS and tool caches were retained. Record the measured source
-commit separately from the compiler executable's commit and hash. Prepare
-the driver, standard library and native toolchain environment before starting
-the build timer, and report that exclusion. A failed build leaves partial
-outputs: use a new output-free snapshot for a subsequent cold measurement.
+For a cold build, use a fresh copy of the sources with no build outputs, and say
+whether the system's file cache was warm. A failed build leaves partial outputs,
+so start the next cold measurement from another copy.
 
 Windows Performance Toolkit supplies `wpr.exe` and `xperf.exe`. Recording
-requires profiling rights; use the host's approved capture mechanism, or ask
-for one. Do not install software or change privileges as part of a run. Set
-`$symbols` to the compiler/PDB directory and `$scratch` to the issue's scratch
-directory before these PowerShell commands:
+needs an elevated prompt or profiling rights. Set `$symbols` to the folder with
+the compiler and its PDBs, and `$scratch` to an empty folder, then run:
 
 ```powershell
 $wpt = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\Windows Performance Toolkit'
@@ -602,24 +512,14 @@ $env:_NT_SYMCACHE_PATH = Join-Path $scratch 'symcache'
 & "$wpt\xperf.exe" -i "$scratch\run.etl" -o "$scratch\trace-stats.txt" -a tracestats
 ```
 
-This CPU sampling recipe records process/thread and image-load events with sampled
-stacks. On a host with managed capture tasks, use those approved tasks
-for Start and Stop, with their configured output paths and options; do not edit them.
-Move their completed output and intermediate trace to the issue's scratch after Stop.
-Sequential file capture keeps the complete run instead of a circular buffer's recent tail.
-Check free disk space during long captures and leave room for Stop's merge.
-Check each command's exit status. If capture uses scheduled tasks, wait for
-the task to finish and check its result; successful task submission is not
-successful capture. Stop includes trace merging and can take several minutes.
-On a failed workload, cancel the recording through the approved mechanism
-before releasing the locks. Never overwrite an existing, unowned trace.
+This records process, thread and image-load events with sampled stacks, for the
+whole run. Long captures need free disk space, and stopping one merges the trace,
+which can take several minutes. Check each command's exit status.
 
 Read `tracestats` before quoting sample percentages. Both lost-event and lost-buffer
-counts must be zero. Keep the counts with the report; a trace with losses can still
-accompany phase timings, but its percentages do not qualify a performance claim.
-Report losses and seek an approved recipe change rather than retrying the same capture.
-If the workload fails, label its profile and timing as a partial failed run: it cannot
-stand in for a completed cold-build result.
+counts must be zero; with losses, keep the elapsed time but not the percentages.
+If the build failed, its profile is of a partial run and cannot stand in for a
+complete one.
 
 The exclusive report contains all processes: select the measured `campc.exe`
 PID or PIDs and rank their function weights. Its usage percentages are for
@@ -632,6 +532,5 @@ inclusive report's `-process` filter to select one invocation.
 Check callers and source before treating a tiny accessor's displayed name as an
 independent hotspot in an optimized build.
 
-Keep the command, top functions and useful small exports on the issue. The
-owner can open the same ETL in WPA. Delete the raw trace after inspection and
-export, then clean the issue's scratch when its work is delivered.
+Keep the command, the top functions and the small exports with your results. The
+same ETL file opens in Windows Performance Analyzer.
