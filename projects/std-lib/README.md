@@ -6,8 +6,7 @@ and paths, the console, the environment, time and atomics, in the `Std` namespac
 ## Using it
 
 A program uses the library with no setting: `campc` loads it from `lib/std/std.wir` beside its own `bin` folder. Pass
-`--nostdlib` to build without it. A release already contains it, and needs no C compiler to run Camp programs in the
-interpreter.
+`--nostdlib` to build without it.
 
 ```camp
 export int main()
@@ -31,8 +30,7 @@ campc build std-lib.campbuild -o std.wir     # build the image by itself
 
 ## Layout
 
-- `src/` is the library source, one file per area.
-- `tests/` is its test suite.
+- `src/` is the source and `tests/` its tests.
 - `std-lib.campbuild` is the build file.
 - `std-beta.campbuild` turns on the file and timer support for each platform and names the native libraries they come
   from: the C library, and `kernel32` on Windows.

@@ -48,8 +48,10 @@ Then run it:
 campc run hello.camp
 ```
 
-Building native programs also needs a C compiler: Visual Studio's C++ tools on Windows, GCC on Linux, or Apple's
-command line tools on macOS. `BUILDING.md` in the Camp repository says how to build Camp itself from a clone.
+Running a program this way needs no C compiler. Building a native program, with `campc build` and `--target host`, needs
+one: Visual Studio's C++ tools on Windows, GCC on Linux, or Apple's command line tools on macOS.
+
+`campc help` lists the commands. `BUILDING.md` in the Camp repository says how to build Camp itself from a clone.
 
 ## License
 

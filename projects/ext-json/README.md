@@ -1,31 +1,36 @@
 # Ext JSON
 
-Compact JSON parsing and writing for Camp programs, in the `Ext` namespace.
+JSON reading and writing for Camp programs, in the `Ext` namespace.
 
-`JsonWriter` writes JSON with up to 260 nested containers, escaping quotation marks, backslashes and control characters.
-Create one across a module boundary with `initJsonWriter(out writer, output, format)`: a fixed struct cannot be returned
-or copied by value.
+- `JsonView` reads JSON text in place: values, array elements and object properties.
+- `JsonWriter` writes compact or indented JSON, with up to 260 nested containers. Create one with `initJsonWriter`.
 
 ## Using it
 
-Reference the source from your project, or use the package:
+To use the source, add this line to your `.campbuild` file:
 
-```sh
-campc build app.campbuild --project-reference path/to/ext-json/ext-json.campbuild:static
+```text
+--project-reference path/to/ext-json/ext-json.campbuild:static
 ```
 
-With packages, run `campc restore` and name it with `--use ext-json@0.16`.
+To use the package, add `--use ext-json@0.16` instead, and restore it from the package source that has it:
+
+```sh
+campc restore app.campbuild --use-source local path/to/packages
+```
 
 ## Building and testing
 
 With a `campc`, from this folder:
 
 ```sh
-campc test ext-json.campbuild
-campc package package.campbuild     # build the package
+campc test ext-json.campbuild                             # run the tests
+campc package package.campbuild                           # build the package
+campc package publish PACKAGE.zip --to path/to/packages   # add it to a package source
 ```
 
 ## Layout
 
-`src/` is the source, `tests/` its tests. `ext-json.campbuild` builds the library; `package.campbuild` and `package.ini`
-describe the package.
+- `src/` is the source and `tests/` its tests.
+- `ext-json.campbuild` is the build file.
+- `package.campbuild` and `package.ini` describe the package.

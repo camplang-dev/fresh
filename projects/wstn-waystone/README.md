@@ -9,46 +9,49 @@ It builds these programs and a library:
 - `waystone`: assemble, verify, disassemble, run, inspect and package WIR images;
 - `waystone-aot`: turn a WIR image into C or assembly;
 - `waystone-c99`: compile a subset of C99 to WIR;
-- the `waystone` shared library, the public API of all of the above.
+- the `waystone` shared library, the public API for everything here except the C99 compiler.
 
 ## Using it
 
-Build a Camp compiler first ([`BUILDING.md`](../../BUILDING.md)); building native programs also needs a C compiler.
-Then, from the repository root:
+You need a `campc`, from a release or built as [`BUILDING.md`](../../BUILDING.md) describes, and a C compiler. From the
+repository root:
 
 ```sh
-bin/campc build projects/wstn-waystone/modules/wstn-tool/wstn-tool.campbuild --target host
+campc build projects/wstn-waystone/modules/wstn-tool/wstn-tool.campbuild --target host
 ```
 
-This writes `waystone` to `projects/wstn-waystone/bin/`.
+This writes `waystone` below `projects/wstn-waystone/bin/`, in a folder named for the target and the profile.
+[`docs/wirs/examples/`](docs/wirs/examples/) has programs to try, such as `hello-world.wirs`:
 
 ```sh
-waystone assemble -o sample.wir sample.wirs
-waystone verify sample.wir
-waystone run sample.wir
-waystone disassemble -o sample.wirs sample.wir
+waystone assemble -o hello.wir hello-world.wirs
+waystone verify hello.wir
+waystone run hello.wir
+waystone disassemble -o hello-again.wirs hello.wir
 waystone targets
 ```
 
-The [command reference](docs/commands/cli.md) lists every command, its exit codes and its output behavior.
+The [command reference](docs/commands/cli.md) lists every command and its exit codes. No command overwrites an existing
+file.
 
 ## Building and testing
 
 From the repository root, with `CAMP_BOOTSTRAP_TOOL` set as [`BUILDING.md`](../../BUILDING.md) describes:
 
 ```sh
-tools/run-tests.sh module wstn-runtime    # one module's tests
+tools/run-tests.sh module wstn-runtime    # one module's unit tests
 tools/build-debug.sh wstn-lib             # build one module
 ```
 
-On Windows use the `.ps1` scripts of the same names. [`TESTING.md`](../../TESTING.md) says more.
+On Windows use the `.ps1` scripts of the same names. [`TESTING.md`](../../TESTING.md) says which kind
+of test to write and how to run it.
 
 ## Layout
 
 - `modules/` holds one folder per module, each with its own `.campbuild` file. Module names are build boundaries; the
   code is in the `Wstn` namespace.
 - [`docs/`](docs/) documents the WIR and WIRS formats, the runtime, targets and the C99 subset.
-- `include/` holds the C headers.
+- `include/waystone-c99/` holds the standard C headers that `waystone-c99` uses.
 - `tools/` holds build, packaging and profiling scripts.
 
 | Module | What it does |
@@ -63,12 +66,12 @@ On Windows use the `.ps1` scripts of the same names. [`TESTING.md`](../../TESTIN
 | `wstn-target` | The catalog of target platforms |
 | `wstn-target-flat64` | The plain 64-bit target |
 | `wstn-target-avr` | The AVR target |
-| `wstn-bind` | Applies a target's facts to a portable image |
+| `wstn-bind` | Works out an image's type layouts, constraints and imports for one target |
 | `wstn-materialize` | Makes the image for one target, dropping what that target does not use |
 | `wstn-runtime` | The interpreter |
-| `wstn-aot` | Compiles WIR ahead of time, through C |
+| `wstn-aot` | Compiles WIR to C or assembly |
 | `wstn-toolchain` | Plans how an installed C toolchain builds the generated C |
-| `wstn-companion` | The description and checks of a native library before linking |
+| `wstn-companion` | Describes a native library's interface, and checks the library before linking |
 | `wstn-pack` | Packages an image as a program or a shared library |
 | `wstn-c99` | The C99 subset compiler |
 | `wstn-intrinsic-shim` | The logging functions for native programs that cannot use WIR's `LOG` |

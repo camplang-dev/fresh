@@ -9,13 +9,13 @@ The Camp compiler, written in Camp. This project builds three programs and the l
 - the `camp` library, the public API for compiling, analyzing, running and debugging Camp programs, which all three
   programs use.
 
-## Using the tools
+## Using it
 
 Install a release, or build from source as below. `campc help` lists the commands.
 
 ```sh
 campc run hello.camp                      # compile and run one file
-campc build app.campbuild                 # build a project
+campc build app.campbuild --target host   # build a native program
 campc test app.campbuild                  # run a project's tests
 ```
 
@@ -27,12 +27,13 @@ with `CAMP_BOOTSTRAP_TOOL` set to it:
 ```sh
 tools/build-debug.sh                      # Debug builds, for everyday work
 tools/build-release.sh                    # install the release tools into bin/
-tools/run-tests.sh module camp-semantics  # one module's tests
+tools/run-tests.sh module camp-semantics  # one module's unit tests
 tools/run-tests.sh golden 12              # one group of language tests
 tools/run-tests.sh scenario cli           # command-line scenarios
 ```
 
-Each script has a PowerShell twin with the same name ending in `.ps1`. [`TESTING.md`](../../TESTING.md) says which kind
+The language tests and scenarios use the tools in `bin/`, so run `build-release` before them. On Windows use the `.ps1`
+scripts of the same names. [`TESTING.md`](../../TESTING.md) says which kind
 of test to write and how to run it.
 
 ## Layout
@@ -46,7 +47,7 @@ The compiler pipeline, roughly from source to program:
 | --- | --- |
 | `camp-core` | IDs, source locations, shared statuses and limits |
 | `camp-build` | Reads `.campbuild` files into a module graph |
-| `camp-syntax` | Lexer and full-fidelity syntax trees |
+| `camp-syntax` | The lexer, and syntax trees that keep the whole source text |
 | `camp-symbols` | The index of declarations |
 | `camp-target` | The compiler's read-only view of target platforms |
 | `camp-target-waystone` | The boundary to Waystone's target catalog |
