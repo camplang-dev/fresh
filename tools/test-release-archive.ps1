@@ -44,17 +44,15 @@ try {
 	try {
 		foreach ($target in 'wir', 'host') {
 			$options = if ($target -eq 'wir') { @() } else { @('--target', $target) }
-			$printed = (& $campc run hello.campbuild @options 2>&1 | Out-String)
+			$printed = (& $campc run hello.campbuild @options 2>&1 | ForEach-Object { "$_" } | Out-String)
 			if ($LASTEXITCODE -ne 0 -or $printed -notmatch 'HELLO WORLD') { Write-Failure "campc run ($target) exited $LASTEXITCODE and printed: $printed" }
 		}
 	} finally { Pop-Location }
 	foreach ($smoke in @(@{ Script = 'smoke-lsp.ps1'; Parameter = @{ Server = Join-Path $root 'bin\camp-lsp.exe' } },
 			@{ Script = 'smoke-dap.ps1'; Parameter = @{ Adapter = Join-Path $root 'bin\camp-dap.exe' } })) {
 		$arguments = $smoke.Parameter
-		try {
-			& (Join-Path $PSScriptRoot $smoke.Script) @arguments
-			if ($LASTEXITCODE -ne 0) { Write-Failure "$($smoke.Script) failed (exit $LASTEXITCODE)" }
-		} catch { Write-Failure "$($smoke.Script) failed: $_" }
+		# A smoke script throws when it fails; it sets no exit code.
+		try { & (Join-Path $PSScriptRoot $smoke.Script) @arguments } catch { Write-Failure "$($smoke.Script) failed: $_" }
 	}
 } finally {
 	Remove-Item -Recurse -Force -LiteralPath $work -ErrorAction SilentlyContinue
