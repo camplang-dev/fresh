@@ -7,6 +7,15 @@ struct SymbolAliasGuard
 	uint formula;
 }
 
+/// One namespace, or one name of a namespace, that a `using` declaration of a file imports.
+struct SymbolNamespaceImport
+{
+	/// The path of the namespace from the root, with `::` between its names.
+	escaped string path;
+	/// The one name a selected import takes, or null for every name.
+	escaped string name;
+}
+
 /// Owns compact, declaration-only shards for one module snapshot.
 /// @remarks The index copies declaration text and spans, but never retains or
 /// queries method-body semantic state from its input syntax trees.
@@ -35,6 +44,8 @@ public escaped class SymbolIndex
 	escaped uint[] documentSlots;
 	Table<SymbolDiagnostic> diagnostics;
 	Table<SymbolAliasGuard> aliasGuards;
+	// The imports of each file, which its shard gives the range of.
+	Table<SymbolNamespaceImport> namespaceImports;
 	escaped ConditionalAvailabilityTable* availability;
 	ConditionalProjection* activeAvailabilityProjection;
 	const char[] activeAvailabilitySource;
@@ -70,6 +81,12 @@ public escaped class SymbolIndex
 				delete this.files.at(fileIndex).logicalPath;
 			this.diagnostics.release();
 			this.aliasGuards.release();
+			for (uint importIndex = 0; importIndex < this.namespaceImports.count; importIndex++)
+			{
+				delete this.namespaceImports.at(importIndex).path;
+				delete this.namespaceImports.at(importIndex).name;
+			}
+			this.namespaceImports.release();
 			this.files.release();
 			delete this.documentSlots;
 			delete this.ownerMemberLinks;
@@ -430,23 +447,40 @@ public escaped class SymbolIndex
 	public uint conjoinAvailability(uint left, uint right) => this.availability == null
 		? uint.MAX : this.availability.canonicalize(this.availability.conjoin(left, right));
 
-	/// Reports whether [owner] directly holds an import spelled [name].
-	/// @remarks Every kind of declaration and every availability counts, so this answers what a scan of all
-	/// symbols for an import of that owner and name would, from one hash bucket instead.
-	public bool hasImport(SymbolId owner, const char[] name)
+	/// Reports whether a `using` declaration in [document] imports [name] from the namespace [imported].
+	/// @remarks A selected import takes only the names it lists, and an import with an alias takes none.
+	public bool importsNamespace(DocumentId document, SymbolId imported, const char[] name)
 	{
-		if (this.slotCount == 0)
+		uint file = this.findDocumentFile(document);
+		if (file == 0)
 			return false;
-		uint next = this.bucketHeads[symbolTextHash(owner, name) % this.slotCount];
-		while (next != 0)
+		SymbolFileShard shard = (*this.files.view(file - 1));
+		for (uint index = shard.importStart; index < shard.importStart + shard.importCount; index++)
 		{
-			SymbolRecord* record = this.records.at(next - 1);
-			next = record.bucketNext;
-			if (record.descriptor.kind == SymbolKind.IMPORT && record.descriptor.owner == owner
-				&& symbolTextEquals(record.descriptor.name, name))
+			SymbolNamespaceImport* entry = this.namespaceImports.at(index);
+			if ((entry.name == null || symbolTextEquals(entry.name, name)) && this.namespaceHasPath(imported, entry.path))
 				return true;
 		}
 		return false;
+	}
+
+	/// Reports whether [path] is the full path of the namespace [symbol], counted from the root.
+	bool namespaceHasPath(SymbolId symbol, const char[] path)
+	{
+		nuint end = path.length;
+		while (true)
+		{
+			SymbolRecord* record = this.records.at((uint)symbol - 1);
+			const char[] name = record.descriptor.name;
+			if (record.descriptor.kind != NAMESPACE || name.length > end
+				|| path[end - name.length..end].compareTo(name) != 0)
+				return false;
+			end -= name.length;
+			symbol = record.descriptor.owner;
+			if ((uint)symbol == 0 || end < 2)
+				return (uint)symbol == 0 && end == 0;
+			end -= 2;
+		}
 	}
 
 	/// Finds the next declaration with global native spelling [name], after [after] in declaration order.
@@ -754,7 +788,16 @@ public escaped class SymbolIndex
 			result.files.at(shardIndex).module = this.files.at(shardIndex).module;
 			result.files.at(shardIndex).declarationOnly = this.files.at(shardIndex).declarationOnly;
 			result.files.at(shardIndex).sharedView = this.files.at(shardIndex).sharedView;
+			result.files.at(shardIndex).importStart = this.files.at(shardIndex).importStart;
+			result.files.at(shardIndex).importCount = this.files.at(shardIndex).importCount;
 		}
+		for (uint importIndex = 0; importIndex < this.namespaceImports.count; importIndex++)
+			if (!result.appendNamespaceImport(this.namespaceImports.at(importIndex).path,
+				this.namespaceImports.at(importIndex).name))
+			{
+				delete result;
+				return { RESOURCE_LIMIT, null, makeSymbolResourceDiagnostic() };
+			}
 		for (uint recordIndex = 0; recordIndex < this.records.count; recordIndex++)
 		{
 			SymbolRecord source = (*this.records.at(recordIndex));
@@ -1069,8 +1112,75 @@ public escaped class SymbolIndex
 		SyntaxToken name = default;
 		if (!findLastIndexedName(tree, node, "using", out name))
 			return true;
+		if (!this.indexNamespaceImport(tree, node))
+			return false;
 		return (uint)this.appendTokenSymbol(tree, name, owner, document, IMPORT,
 			FILE_PRIVATE, node.span, null) != 0;
+	}
+
+	/// Records what the `using` declaration [node] of the last file imports.
+	bool indexNamespaceImport(SyntaxTree* tree, SyntaxNodeDescriptor node)
+	{
+		fixed char[SYMBOL_NAMESPACE_PATH_CAPACITY] path = default;
+		uint length = 0;
+		bool selected = false;
+		LexedDocument* lexical = tree.getLexedDocument();
+		for (uint index = findSymbolToken(tree, node.span) + 1; index < lexical.getTokenCount(); index++)
+		{
+			SyntaxToken token = default;
+			lexical.getToken(index, out token);
+			// A namespace alias imports no name.
+			if (!symbolSpanContains(node.span, token.span) || symbolTokenEquals(tree, token, "as"))
+				break;
+			if (symbolTokenEquals(tree, token, "{"))
+				selected = true;
+			else if (symbolTokenEquals(tree, token, ";") || symbolTokenEquals(tree, token, "}"))
+				return selected || this.addNamespaceImport(path[..length], default);
+			else if (token.kind == IDENTIFIER && selected)
+			{
+				string name = within (this.ownerAllocator) copySymbolText(tree, token.span);
+				bool added = name != null && this.addNamespaceImport(path[..length], name);
+				within (this.ownerAllocator) delete name;
+				if (!added)
+					return false;
+			}
+			else if (token.kind == IDENTIFIER && (length != 0 || !symbolTokenEquals(tree, token, "global")))
+			{
+				uint copied = 0;
+				// No declared namespace has a path this long, so a longer one imports nothing.
+				if (length + 2 + token.span.length > path.length)
+					break;
+				if (length != 0)
+				{
+					path[length++] = ':';
+					path[length++] = ':';
+				}
+				if (tree.copySource(token.span, path[length..], out copied) != OK)
+					return false;
+				length += copied;
+			}
+		}
+		return true;
+	}
+
+	/// Adds an import to the file that is being indexed.
+	bool addNamespaceImport(const char[] path, const char[] name)
+	{
+		if (!this.appendNamespaceImport(path, name))
+			return false;
+		this.files.at(this.files.count - 1).importCount++;
+		return true;
+	}
+
+	bool appendNamespaceImport(const char[] path, const char[] name)
+	{
+		if (!(within (this.ownerAllocator) this.namespaceImports.reserve(1)))
+			return false;
+		SymbolNamespaceImport entry = default;
+		entry.path = within (this.ownerAllocator) copySymbolPath(path);
+		entry.name = name.elements == null ? null : within (this.ownerAllocator) copySymbolPath(name);
+		within (this.ownerAllocator) this.namespaceImports.append(entry);
+		return entry.path != null && (name.elements == null || entry.name != null);
 	}
 
 	bool indexAlias(SyntaxTree* tree, SyntaxNodeDescriptor node, SymbolId owner, DocumentId document)
@@ -1357,6 +1467,7 @@ public escaped class SymbolIndex
 		if (copy == null)
 			return false;
 		SymbolFileShard shard = { document, copy, 0, 0 };
+		shard.importStart = this.namespaceImports.count;
 		within (this.ownerAllocator) this.files.append(shard);
 		uint slot = this.findDocumentSlot(document);
 		if (this.documentSlots[slot] == 0)
