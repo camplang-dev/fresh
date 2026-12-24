@@ -23,6 +23,9 @@ public escaped class WirAotPortablePredicates
 	// The image's target conditions in fact order; the names are slices of the image.
 	escaped WirAotPortableFact[] facts;
 	Allocator* factAllocator;
+	// For each fact that is a flag a build sets, the condition its image defines it by: the value in the build that
+	// wrote the image.
+	escaped WirAotCond[] definitions;
 	// The pointer size in bytes of each target, by mask bit index.
 	fixed uint[TOOLCHAIN_TARGET_CAPACITY] pointerSizes;
 	// The decision diagrams of the conditions, and what allocated them.
@@ -44,6 +47,7 @@ public escaped class WirAotPortablePredicates
 		within (this.factAllocator)
 		{
 			delete this.facts;
+			delete this.definitions;
 			delete this.pool;
 		}
 	}
@@ -139,24 +143,69 @@ public escaped class WirAotPortablePredicates
 		return result;
 	}
 
-	/// The eligible targets on which [value] holds, as a mask by catalog order.
-	internal ulong targetsWhere(WirAotCond value)
+	/// The eligible targets on which [value] holds for some setting of the build's flags, as a mask by catalog order.
+	internal ulong targetsWhere(WirAotCond value) => this.targetsHolding(value, false);
+
+	/// Finds the flag called [name] among the facts that are variables, and the condition that defines it.
+	internal bool findFlag(TargetAotText name, out uint fact, out WirAotCond definition)
+	{
+		fact = 0;
+		definition = default;
+		for (uint index = 0; index < this.factCount(); index++)
+		{
+			if (this.facts[index].kind != WIR_AOT_FACT_FLAG || this.facts[index].name.length != (nuint)name.length)
+				continue;
+			bool same = true;
+			for (uint character = 0; character < name.length && same; character++)
+				same = this.facts[index].name[character] == name.bytes[character];
+			if (!same)
+				continue;
+			fact = index;
+			definition = this.definitions[index];
+			return true;
+		}
+		return false;
+	}
+
+	/// The eligible targets on which [value] holds with each flag at the value the image was built with, for a text
+	/// that cannot test the flag's macro.
+	internal ulong settledTargetsWhere(WirAotCond value) => this.targetsHolding(value, true);
+
+	ulong targetsHolding(WirAotCond value, bool settled)
 	{
 		ulong where = 0;
 		for (uint target = 0; target < this.count; target++)
 		{
 			ulong bit = (ulong)1 << (int)target;
-			uint node = value.id;
-			while (node >= 2)
-			{
-				uint fact = this.pool.variableOf(node);
-				bool holds = fact < this.facts.length && (this.facts[fact].trueOn & bit) != 0;
-				node = holds ? this.pool.highOf(node) : this.pool.lowOf(node);
-			}
-			if (node == 1)
+			if (this.holdsOn(value.id, bit, settled, 0))
 				where |= bit;
 		}
 		return where;
+	}
+
+	bool holdsOn(uint node, ulong bit, bool settled, uint depth)
+	{
+		while (node >= 2)
+		{
+			uint fact = this.pool.variableOf(node);
+			if (fact < this.facts.length && this.facts[fact].kind == WIR_AOT_FACT_FLAG)
+			{
+				if (settled)
+				{
+					bool set = depth < 64 && this.holdsOn(this.definitions[fact].id, bit, true, depth + 1);
+					node = set ? this.pool.highOf(node) : this.pool.lowOf(node);
+					continue;
+				}
+				// Either setting may be the build's.
+				if (depth < 64 && this.holdsOn(this.pool.lowOf(node), bit, false, depth + 1))
+					return true;
+				node = this.pool.highOf(node);
+				continue;
+			}
+			bool holds = fact < this.facts.length && (this.facts[fact].trueOn & bit) != 0;
+			node = holds ? this.pool.highOf(node) : this.pool.lowOf(node);
+		}
+		return node == 1;
 	}
 
 	/// Reads a target macro by mask bit index, in catalog order.
@@ -249,8 +298,14 @@ public escaped class WirAotPortablePredicates
 	}
 
 	// Reads every predicate of [pool] as a condition over the image's facts.
-	internal bool buildConditions(WirPredicatePoolView view)
+	internal bool buildConditions(WirPredicatePoolView view, const ToolchainFlag[] flags)
 	{
+		if (flags.length != 0 && this.facts.length != 0)
+		{
+			this.definitions = within (this.factAllocator) new WirAotCond[this.facts.length] { ? };
+			if (this.definitions.elements == null)
+				return false;
+		}
 		for (nuint index = 0; index < this.facts.length; index++)
 			if (this.facts[index].kind == WIR_AOT_FACT_UNRESOLVED)
 				this.anyUnresolved = true;
@@ -274,9 +329,17 @@ public escaped class WirAotPortablePredicates
 			{
 				if (first == 0 || first > this.facts.length)
 					return false;
-				// A fact the image defines is its definition; the build's facts do not fix it.
+				// A fact the image defines is its definition, and the build's facts do not fix it. A flag that a build
+				// sets is a variable of its own instead, so that the tree tests its macro.
 				if (view.second(predicate) != 0)
 				{
+					if (isWirAotOpenFlag(flags, this.facts[first - 1].name))
+					{
+						this.facts[first - 1].kind = WIR_AOT_FACT_FLAG;
+						this.definitions[first - 1] = this.conds[view.second(predicate)];
+						this.conds[index] = this.pool.fact(first - 1);
+						continue;
+					}
 					this.conds[index] = this.conds[view.second(predicate)];
 					continue;
 				}
@@ -295,6 +358,25 @@ public escaped class WirAotPortablePredicates
 		}
 		return !this.pool.hasFailed();
 	}
+}
+
+bool isWirAotSettableFlag(ToolchainFlag flag)
+	=> flag.kind != ToolchainFlagKind.FIXED && flag.kind != ToolchainFlagKind.FOLDED;
+
+// Whether a build sets the flag called [name].
+bool isWirAotOpenFlag(const ToolchainFlag[] flags, const char[] name)
+{
+	for (uint index = 0; index < flags.length; index++)
+	{
+		if (!isWirAotSettableFlag(flags[index]) || (nuint)flags[index].name.length != name.length)
+			continue;
+		bool same = true;
+		for (uint character = 0; character < flags[index].name.length && same; character++)
+			same = flags[index].name.bytes[character] == name[character];
+		if (same)
+			return true;
+	}
+	return false;
 }
 
 bool isWirAotCatalogFact(TargetContext* context, const char[] atom)
@@ -318,9 +400,11 @@ public struct WirAotPortablePredicateResult
 }
 
 /// Builds predicate masks for a verified image using the eligible rows of [targets].
-/// @remarks [targets] must come from [catalog]. [buildFacts] contains fixed non-target facts for this image.
+/// @remarks [targets] must come from [catalog]. [buildFacts] contains fixed non-target facts for this image. A flag
+/// of [flags] that a build sets stays a variable of the conditions.
 public WirAotPortablePredicateResult prepareWirAotPortablePredicates(WirImageView image, TargetCatalog* catalog,
-	ToolchainTargetSet* targets, const WirFactAssignment[] buildFacts, within allocator)
+	ToolchainTargetSet* targets, const WirFactAssignment[] buildFacts, const ToolchainFlag[] flags = default,
+	within allocator)
 {
 	if (catalog == null || targets == null || targets.outcome() != ToolchainTargetSetStatus.OK || targets.selectedCount() == 0)
 		return { TARGET_BINDING_FAILURE, null };
@@ -351,7 +435,7 @@ public WirAotPortablePredicateResult prepareWirAotPortablePredicates(WirImageVie
 			return { code, null };
 		}
 	}
-	if (!predicates.buildConditions(pool))
+	if (!predicates.buildConditions(pool, flags))
 	{
 		WirDiagnosticCode code = predicates.resourcesRanOut() ? EMITTER_CAPACITY_EXCEEDED : PREDICATE_MALFORMED;
 		delete predicates;
