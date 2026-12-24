@@ -1,0 +1,138 @@
+name: release-publish
+run-name: ${{ inputs.version }} release publish
+
+# Tags the commit of a green release-build run and releases the files that run made, so that what is published is what
+# was tested.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Release version, such as v0.1.0
+        required: true
+      rehearsal:
+        description: Run ID of the green release-build run for this version
+        required: true
+      publish:
+        description: I understand this will create the tag and publish release assets
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  actions: read
+
+env:
+  VERSION: ${{ inputs.version }}
+  REHEARSAL: ${{ inputs.rehearsal }}
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    outputs:
+      commit: ${{ steps.validate.outputs.commit }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Validate the request
+        id: validate
+        shell: bash
+        env:
+          PUBLISH: ${{ inputs.publish }}
+        run: |
+          set -euo pipefail
+          fail() { echo "$*" >&2; exit 1; }
+          [ "$PUBLISH" = true ] || fail "The publish checkbox must be enabled to publish a release."
+          [[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || fail "Release version must look like v0.1.0 or v0.1.0-preview.1."
+          [[ "$REHEARSAL" =~ ^[0-9]+$ ]] || fail "The rehearsal is named by its run ID."
+
+          notes="docs/releases/$VERSION.md"
+          [ -f "$notes" ] || fail "Release notes file is missing: $notes"
+          [[ "$(sed -n '1p' "$notes")" != \#* ]] || fail "Release notes must not start with a heading; GitHub shows the title."
+
+          run="$(gh run view "$REHEARSAL" --json workflowName,conclusion,headSha --jq '[.workflowName,.conclusion,.headSha]|@tsv')"
+          IFS=$'\t' read -r workflow conclusion commit <<< "$run"
+          [ "$workflow" = release-build ] || fail "Run $REHEARSAL is a $workflow run, not release-build."
+          [ "$conclusion" = success ] || fail "Run $REHEARSAL is not green: ${conclusion:-still running}."
+          git merge-base --is-ancestor "$commit" HEAD || fail "The rehearsal's commit $commit is not on this branch."
+          git fetch --tags origin
+          if git rev-parse -q --verify "refs/tags/$VERSION" > /dev/null; then
+            [ "$(git rev-list -n 1 "$VERSION")" = "$commit" ] || fail "Tag $VERSION already exists at another commit."
+          fi
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: release-assets
+          run-id: ${{ inputs.rehearsal }}
+          github-token: ${{ github.token }}
+
+      - name: Verify the release files
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-assets
+          for archive in win-x64.zip win-x86.zip linux-x64.tar.gz linux-x86.tar.gz osx-x64.tar.gz c99.tar.gz; do
+            file="camp-$VERSION-$archive"
+            [ -f "$file" ] && [ -f "$file.sha256" ] || { echo "The rehearsal made no $file." >&2; exit 1; }
+            sha256sum -c "$file.sha256"
+          done
+          [ -f campc.wir ] || { echo "The rehearsal made no campc.wir." >&2; exit 1; }
+          rm -f checksums.txt
+          "$GITHUB_WORKSPACE/tools/package-release.sh" --checksums "$PWD"
+
+      - name: Create the tag and the GitHub release
+        shell: bash
+        env:
+          COMMIT: ${{ steps.validate.outputs.commit }}
+        run: |
+          set -euo pipefail
+          gh release create "$VERSION" release-assets/* --target "$COMMIT" --title "Camp $VERSION" \
+            --notes-file "docs/releases/$VERSION.md" --latest
+
+  verify-install:
+    needs: publish
+    name: verify install (${{ matrix.rid }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - rid: linux-x64
+            runner: ubuntu-latest
+          - rid: osx-x64
+            runner: macos-15-intel
+          - rid: win-x64
+            runner: windows-latest
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.publish.outputs.commit }}
+
+      # The installers read the downloaded files, which also works while the repository is private.
+      - name: Download the published archive
+        shell: bash
+        run: gh release download "$VERSION" --pattern "camp-$VERSION-${{ matrix.rid }}.*" --dir published
+
+      - name: Install on Unix
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sh install.sh --version "$VERSION" --download-base "$PWD/published" --install-dir "$RUNNER_TEMP/camp" --no-path
+          "$RUNNER_TEMP/camp/bin/campc" --version
+
+      - name: Install on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          .\install.ps1 -Version $env:VERSION -DownloadBase (Join-Path $PWD 'published') -InstallDir (Join-Path $env:RUNNER_TEMP 'camp') -NoPath
+          & (Join-Path $env:RUNNER_TEMP 'camp\bin\campc.exe') --version
+          if ($LASTEXITCODE) { throw 'the installed campc does not run' }

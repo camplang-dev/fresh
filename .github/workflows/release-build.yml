@@ -1,0 +1,205 @@
+name: release-build
+run-name: ${{ inputs.version }} release rehearsal
+
+# Builds, tests and packages every release target, and publishes nothing. release-publish releases the files of a green
+# run. A runner has no Camp compiler, so the package jobs first build one from the C source package of an earlier
+# release, the seed.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Release version, such as v0.1.0
+        required: true
+      seed:
+        description: Release whose C source package builds the first compiler
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  VERSION: ${{ inputs.version }}
+  SEED: ${{ inputs.seed }}
+
+jobs:
+  package:
+    name: package (${{ matrix.host }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - host: windows
+            runner: windows-latest
+          - host: linux
+            runner: ubuntu-latest
+          - host: macos
+            runner: macos-15-intel
+
+    steps:
+      # The sources are checked out as they are committed.
+      - name: Keep line endings
+        if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install the 32-bit toolchain
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y build-essential gcc-multilib
+
+      - name: Find the Visual Studio developer prompts
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
+          "VCVARS=$vs\VC\Auxiliary\Build" >> $env:GITHUB_ENV
+
+      - name: Build the seed compiler
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          seed="$RUNNER_TEMP/seed"
+          gh release download "$SEED" --pattern "camp-$SEED-c99.tar.gz*" --dir "$seed"
+          cd "$seed"
+          if command -v sha256sum > /dev/null; then sha256sum -c "camp-$SEED-c99.tar.gz.sha256"
+          else shasum -a 256 -c "camp-$SEED-c99.tar.gz.sha256"; fi
+          tar -xzf "camp-$SEED-c99.tar.gz"
+          make -C "camp-$SEED-c99/src" -j4
+          echo "CAMP_BOOTSTRAP_TOOL=$seed/camp-$SEED-c99/bin/campc" >> "$GITHUB_ENV"
+
+      - name: Build the seed compiler
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $seed = Join-Path $env:RUNNER_TEMP 'seed'
+          gh release download $env:SEED --pattern "camp-$env:SEED-c99.tar.gz*" --dir $seed
+          if ($LASTEXITCODE) { throw "no C source package in release $env:SEED" }
+          $archive = Join-Path $seed "camp-$env:SEED-c99.tar.gz"
+          $wanted = (Get-Content "$archive.sha256" -TotalCount 1).Substring(0, 64)
+          if ((Get-FileHash -Algorithm SHA256 $archive).Hash -ne $wanted) { throw 'the seed does not match its .sha256 file' }
+          tar -xzf $archive -C $seed
+          $root = Join-Path $seed "camp-$env:SEED-c99"
+          cmd /c "call `"$env:VCVARS\vcvars64.bat`" && call `"$root\src\build.bat`""
+          if ($LASTEXITCODE) { throw 'the seed compiler did not build' }
+          "CAMP_BOOTSTRAP_TOOL=$root\bin\campc.exe" >> $env:GITHUB_ENV
+
+      - name: Build and package
+        if: runner.os != 'Windows'
+        shell: bash
+        run: tools/package-release.sh --version "$VERSION" --output-dir artifacts
+
+      - name: Build and package
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: .\tools\package-release.ps1 -Version $env:VERSION -OutputDir artifacts
+
+      - name: Check the release archives
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          for archive in artifacts/camp-"$VERSION"-{linux,osx}-*.tar.gz; do
+            [ ! -f "$archive" ] || tools/test-release-archive.sh "$archive"
+          done
+
+      - name: Check the release archives
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          foreach ($archive in Get-ChildItem artifacts\camp-$env:VERSION-win-*.zip) {
+            pwsh -NoProfile -File tools\test-release-archive.ps1 $archive.FullName
+            if ($LASTEXITCODE) { throw "$($archive.Name) failed its check" }
+          }
+
+      - name: Test the command line with the built compiler
+        if: runner.os != 'Windows'
+        shell: bash
+        run: CAMP_BOOTSTRAP_TOOL="$PWD/bin/campc" tools/run-tests.sh scenario cli
+
+      - name: Test the command line with the built compiler
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: |
+          call "%VCVARS%\vcvars64.bat" || exit /b 1
+          set "CAMP_BOOTSTRAP_TOOL=%CD%\bin\campc.exe"
+          pwsh -NoProfile -File tools\run-tests.ps1 scenario cli
+
+      # The portable campc.wir is the same from every host, so one host's is released.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.host }}
+          path: |
+            artifacts/camp-*
+            ${{ matrix.host == 'linux' && 'artifacts/campc.wir' || '' }}
+          if-no-files-found: error
+
+  c-source:
+    needs: package
+    name: C source (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-x64
+            runner: ubuntu-latest
+          - target: linux-x86
+            runner: ubuntu-latest
+            make: CC=gcc -m32
+          # macOS's own make is 3.81, the oldest that the package supports.
+          - target: osx-x64
+            runner: macos-15-intel
+          - target: win-x64
+            runner: windows-latest
+            vcvars: vcvars64.bat
+          - target: win-x86
+            runner: windows-latest
+            vcvars: vcvarsamd64_x86.bat
+
+    steps:
+      - name: Keep line endings
+        if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install the 32-bit toolchain
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y build-essential gcc-multilib
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-linux
+          path: artifacts
+
+      - name: Build from the C source package
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          MAKE_VARIABLE: ${{ matrix.make }}
+        run: |
+          set -euo pipefail
+          tools/test-c-source.sh "artifacts/camp-$VERSION-c99.tar.gz" ${MAKE_VARIABLE:+"$MAKE_VARIABLE"}
+
+      - name: Build from the C source package
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          VCVARS_SCRIPT: ${{ matrix.vcvars }}
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
+          cmd /c "call `"$vs\VC\Auxiliary\Build\$env:VCVARS_SCRIPT`" && pwsh -NoProfile -File tools\test-c-source.ps1 artifacts\camp-$env:VERSION-c99.tar.gz"
+          if ($LASTEXITCODE) { throw 'the C source package failed its check' }
