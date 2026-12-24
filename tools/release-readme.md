@@ -51,6 +51,10 @@ campc run hello.camp
 Running a program this way needs no C compiler. Building a native program, with `campc build` and `--target host`, needs
 one: Visual Studio's C++ tools on Windows, GCC on Linux, or Apple's command line tools on macOS.
 
+On Windows, Visual Studio 2022 is the better choice, and Camp takes it when it is installed. Visual Studio 2026's
+compiler miscompiles code built with stack protection, so with 2026 alone, programs are built without that protection
+and Camp says so.
+
 `campc help` lists the commands. `BUILDING.md` in the Camp repository says how to build Camp itself from a clone.
 
 ## License
