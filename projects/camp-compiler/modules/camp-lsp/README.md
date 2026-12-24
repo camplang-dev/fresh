@@ -99,7 +99,7 @@ chosen per `.campbuild`; a document no build file lists gets no diagnostics.
 ### VS Code
 
 Use the Camp extension in `dev/extras/vscode-camp` (`npm install` and `npm run package` there, then `code --install-extension
-vscode-camp-0.0.1.vsix --force`) and set `camp.server.path` to `/path/to/camplang/beta/bin/camp-lsp`. The extension runs
+vscode-camp-0.16.0.vsix --force`) and set `camp.server.path` to `/path/to/camplang/beta/bin/camp-lsp`. The extension runs
 `campc` from beside the server, so its Build, Run and Test commands use the same release. Its Debug and Cover commands start `camp-dap` (found beside the server) and `campc cover` (the B10D.5 client change in
 `dev/extras/vscode-camp`). The extension serves the read-only `camp-metadata:` documents that a definition into the standard
 library or a `.wir` reference opens (it sends `camp/virtualDocument`), and lists `Camp: Import Test Results` in the palette:

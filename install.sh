@@ -14,7 +14,7 @@ usage() {
 Usage: install.sh [options]
 
 Options:
-  --version <tag>          Release to install, such as v0.1.0. Defaults to the latest.
+  --version <tag>          Release to install, such as v0.16.0. Defaults to the latest.
   --install-dir <path>     Install folder. Defaults to ~/.camp.
   --no-path                Don't add the bin folder to your shell profile.
   --repo <owner/name>      GitHub repository. Defaults to camplang-dev/fresh.

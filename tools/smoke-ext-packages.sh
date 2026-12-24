@@ -34,7 +34,7 @@ for name in ext-ansiterm ext-argparser ext-json; do
 	env -u CAMP_HOME "$campc" package verify "$package" < /dev/null
 	env -u CAMP_HOME "$campc" package publish "$package" --to "$work/feed" < /dev/null
 	mkdir -p "$work/package-$name" "$work/source-$name"
-	printf -- '--artifact exec\n--name app\n--use %s@0.1\napp.camp\n' "$name" > "$work/package-$name/app.campbuild"
+	printf -- '--artifact exec\n--name app\n--use %s@0.16\napp.camp\n' "$name" > "$work/package-$name/app.campbuild"
 	printf -- '--artifact exec\n--name app\n--project-reference %s/package.campbuild\napp.camp\n' "$project" > "$work/source-$name/app.campbuild"
 	program "$name" > "$work/package-$name/app.camp"
 	program "$name" > "$work/source-$name/app.camp"
@@ -49,7 +49,7 @@ done
 # compile and run, so two libraries exporting the same symbol is caught here.
 echo "smoke-ext-packages: all three together"
 mkdir -p "$work/package-all" "$work/source-all"
-printf -- '--artifact exec\n--name app\n--use ext-ansiterm@0.1\n--use ext-argparser@0.1\n--use ext-json@0.1\napp.camp\n' > "$work/package-all/app.campbuild"
+printf -- '--artifact exec\n--name app\n--use ext-ansiterm@0.16\n--use ext-argparser@0.16\n--use ext-json@0.16\napp.camp\n' > "$work/package-all/app.campbuild"
 {
 	printf -- '--artifact exec\n--name app\n'
 	for name in ext-ansiterm ext-argparser ext-json; do printf -- '--project-reference %s/projects/%s/package.campbuild\n' "$repo_root" "$name"; done

@@ -1,6 +1,6 @@
 # Installs a release of Camp on Windows; install.sh is the Linux and macOS installer.
 #
-#   -Version <tag>         Release to install, such as v0.1.0. Defaults to the latest.
+#   -Version <tag>         Release to install, such as v0.16.0. Defaults to the latest.
 #   -InstallDir <path>     Install folder. Defaults to %LOCALAPPDATA%\Camp.
 #   -NoPath                Don't add the bin folder to your user path.
 #   -Repo <owner/name>     GitHub repository. Defaults to camplang-dev/fresh.

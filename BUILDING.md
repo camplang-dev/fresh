@@ -23,17 +23,17 @@ Download `camp-TAG-c99.tar.gz` and its `.sha256` file from the release, check it
 On Linux and macOS:
 
 ```sh
-sha256sum -c camp-v0.1.0-c99.tar.gz.sha256     # macOS: shasum -a 256 -c
-tar -xzf camp-v0.1.0-c99.tar.gz
-make -C camp-v0.1.0-c99/src -j8
+sha256sum -c camp-v0.16.0-c99.tar.gz.sha256     # macOS: shasum -a 256 -c
+tar -xzf camp-v0.16.0-c99.tar.gz
+make -C camp-v0.16.0-c99/src -j8
 ```
 
 On Windows, from a Visual Studio developer prompt:
 
 ```bat
-certutil -hashfile camp-v0.1.0-c99.tar.gz SHA256
-tar -xzf camp-v0.1.0-c99.tar.gz
-camp-v0.1.0-c99\src\build.bat
+certutil -hashfile camp-v0.16.0-c99.tar.gz SHA256
+tar -xzf camp-v0.16.0-c99.tar.gz
+camp-v0.16.0-c99\src\build.bat
 ```
 
 Compare `certutil`'s line with the `.sha256` file.
@@ -52,7 +52,7 @@ In a clone of the Camp repository, check out the commit that the release's `VERS
 build with the `campc` you just built:
 
 ```sh
-camp="$PWD/camp-v0.1.0-c99/bin/campc"
+camp="$PWD/camp-v0.16.0-c99/bin/campc"
 cd fresh/projects/camp-compiler/modules/campc
 "$camp" build campc.campbuild --target host --profile RELEASE
 ```
@@ -86,3 +86,13 @@ The tree has each flag's declared default, whatever `-c` the Camp build that wro
 set this way, and the C compile stops with a message if you try: one that its module sets itself, and one that chose a
 type or an array length when the tree was written. Set the second with `-c` in the Camp build and write the tree
 again.
+
+## Versions
+
+A version is `0.<minor>.<patch>`, with no stage marker such as `-beta`, and the major is 0 for now. A release's tag is
+its version after a `v`, such as `v0.16.0`.
+
+A significant or breaking change in behaviour bumps `<minor>`, and a smaller or non-breaking change bumps `<patch>`.
+Which of the two a change is, is a judgement call.
+
+0.16.0 is this compiler's first version. Bootstrap, the .NET compiler that came before it, ends at 0.15.

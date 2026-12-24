@@ -4,7 +4,7 @@
 # each, its SHA-256 file, the portable campc.wir and checksums.txt into the output folder. On Linux it also writes the
 # C source package (package-c-source.py).
 #
-#   tools/package-release.sh --version v0.1.0 [--arch x64|x86|all] [--output-dir DIR] [--skip-build]
+#   tools/package-release.sh --version v0.16.0 [--arch x64|x86|all] [--output-dir DIR] [--skip-build]
 #   tools/package-release.sh --checksums DIR
 #
 # --skip-build packages the tools that build-release.sh has installed from this commit. --checksums only rewrites
@@ -45,7 +45,7 @@ while [ "$#" -gt 0 ]; do
 		*) fail "unknown option $1" ;;
 	esac
 done
-[[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || fail "--version must be the release's tag, such as v0.1.0"
+[[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || fail "--version must be the release's tag, such as v0.16.0"
 
 case "$(uname -s)" in
 	Linux) os=linux; host_arches=(x64 x86) ;;

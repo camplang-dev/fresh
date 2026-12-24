@@ -2,7 +2,7 @@
 # tools with them, and writes one .zip for each, its SHA-256 file, the portable campc.wir and checksums.txt into the
 # output folder.
 #
-#   tools\package-release.ps1 -Version v0.1.0 [-Arch x64|x86|all] [-OutputDir DIR] [-SkipBuild]
+#   tools\package-release.ps1 -Version v0.16.0 [-Arch x64|x86|all] [-OutputDir DIR] [-SkipBuild]
 #   tools\package-release.ps1 -Checksums DIR
 #
 # -SkipBuild packages the tools that build-release.ps1 has installed from this commit. -Checksums only rewrites
@@ -31,7 +31,7 @@ function Write-Checksums([string] $Folder) {
 }
 
 if ($Checksums) { Write-Checksums (Resolve-Path -LiteralPath $Checksums).Path; exit 0 }
-if ($Version -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$') { throw "package-release: -Version must be the release's tag, such as v0.1.0" }
+if ($Version -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$') { throw "package-release: -Version must be the release's tag, such as v0.16.0" }
 
 $commit = (& git -C $repoRoot rev-parse HEAD | Out-String).Trim()
 if ($LASTEXITCODE -ne 0) { throw "package-release: $repoRoot is not a git checkout, so a release could not name its commit" }

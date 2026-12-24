@@ -47,7 +47,7 @@ else
     camp_lsp=""
 fi
 if [ ! -f "$vsix" ]; then
-    source_vsix="$script_dir/../../vscode-camp/vscode-camp-0.0.1.vsix"
+    source_vsix="$script_dir/../../vscode-camp/vscode-camp-0.16.0.vsix"
     if [ -f "$source_vsix" ]; then
         vsix="$source_vsix"
     fi

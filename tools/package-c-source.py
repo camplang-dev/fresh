@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Assembles camp-TAG-c99.tar.gz, the C source package of the toolchain, and its SHA-256 file.
 
-    tools/package-c-source.py --campc bin/campc --version v0.1.0 --output-dir DIR [--std-wir lib/std/std.wir]
+    tools/package-c-source.py --campc bin/campc --version v0.16.0 --output-dir DIR [--std-wir lib/std/std.wir]
 
 The package is a release like the platform archives, with `src/` in place of `bin/`: the C trees that
 `campc build --target c99` writes for campc, camp-lsp and camp-dap, with each provider that they share stored once, and a
@@ -205,13 +205,13 @@ def write_archive(work, package, archive, time):
 def main():
     parser = argparse.ArgumentParser(description="Assemble the C source package of the toolchain.")
     parser.add_argument("--campc", required=True, help="the compiler that writes the C trees, built from this commit")
-    parser.add_argument("--version", required=True, help="the release's tag, such as v0.1.0")
+    parser.add_argument("--version", required=True, help="the release's tag, such as v0.16.0")
     parser.add_argument("--output-dir", required=True)
     parser.add_argument("--std-wir", default=os.path.join(REPO, "lib", "std", "std.wir"),
                         help="the release's standard library image (default: the one build-release installs)")
     options = parser.parse_args()
     if not re.match(r"^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$", options.version):
-        fail("--version must be the release's tag, such as v0.1.0")
+        fail("--version must be the release's tag, such as v0.16.0")
     campc = os.path.abspath(options.campc)
     if not os.path.isfile(campc):
         fail("no compiler at " + campc)
