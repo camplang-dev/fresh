@@ -67,3 +67,16 @@ there, `tools/build-release.sh` (`tools\build-release.ps1` on Windows) builds an
 a `Makefile`, a `build.bat` and a `README.md`. Each module that it uses, `std` included, has a tree of its own, which
 the library's build files reach by a relative path, so archive those folders with it at the same places. Two libraries
 that share a dependency build it in the same folder, so don't run two such builds at once.
+
+The tree's build takes these:
+
+- `TARGET=<name>`: the target to build for, when the one the C compiler reports isn't it. Both `make` and `build.bat`
+  take it.
+- `OPT=<flag>`: the optimization flag, for `make`, as in `make OPT=-O1`.
+- `FLAGS="NAME=1 OTHER=0"`: values for the library's own build flags, for both, as in
+  `make FLAGS="NAME=1 OTHER=0"` and `build.bat FLAGS="NAME=1 OTHER=0"`. The tree's `README.md` lists the flags.
+
+The tree has each flag's declared default, whatever `-c` the Camp build that wrote it had. Two kinds of flag can't be
+set this way, and the C compile stops with a message if you try: one that its module sets itself, and one that chose a
+type or an array length when the tree was written. Set the second with `-c` in the Camp build and write the tree
+again.
