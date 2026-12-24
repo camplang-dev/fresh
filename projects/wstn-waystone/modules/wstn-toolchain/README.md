@@ -29,8 +29,11 @@ references a `camp-*` one.
   a response file, planned as a `WRITE_FILE` command that runs first.
 - `generateToolchainDelivery` writes a Makefile, `build.bat` and a README for a
   portable C tree. A delivered executable or shared library can list separate
-  static provider trees in link order. Each provider has its own build files.
-  The root build compiles those providers and links their archives.
+  static provider trees in link order. Each provider has its own build files,
+  either a copy inside the tree or its own tree beside it, named with `../`.
+  The root build compiles those providers and links their archives. A tree built
+  as a provider builds no providers of its own (`WSTN_NO_PROVIDERS`): the tree
+  that builds it builds them all, once each.
 - A request a profile cannot serve fails at planning, before any command is
   returned: an architecture the profile does not build, a missing tool or SDK,
   a framework off macOS, a shared library for WASI, an input path that holds a
