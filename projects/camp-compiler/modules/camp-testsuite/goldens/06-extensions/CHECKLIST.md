@@ -43,4 +43,4 @@ Sources: [S04] — Overload Selector Shape; [S06] — Receiver-Relative Types, S
 
 ### 06-2. Extension declaration validity
 
-- [x] **06-2-01-extensionDeclarationPlacement** (E, PASSING) — One source reports an invalid out-of-scope instance field and method and a fixed-array receiver parameter, without cascades, with distinct messages and precise owner/type spans. Addition preserving SYM002,SEM041.
+- [x] **06-2-01-extensionDeclarationPlacement** (E, PASSING) — One source reports an invalid out-of-scope instance field and method and a fixed-array receiver parameter, without cascades, with distinct messages and precise owner/type spans. Extensions marked `virtual`, `abstract`, `override` or `sealed` (instance and static) report `SEMANTIC_EXTENSION_VIRTUAL` at the name; a `this` after another parameter, in an extension or a method, reports `SEMANTIC_RECEIVER_NOT_FIRST` at that parameter; a `static` receiver function reports `SEMANTIC_STATIC_THIS_PARAMETER`. Addition preserving SYM002,SEM041.
