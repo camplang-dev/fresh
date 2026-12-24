@@ -117,7 +117,7 @@ for arch in "${arches[@]}"; do
 	find "$layout/extras" -name .DS_Store -delete
 	find "$layout/extras/editors" -name install.sh -exec chmod +x {} +
 	cp "$repo_root/tools/release-readme.md" "$layout/README.md"
-	cp "$repo_root/LICENSE" "$layout/LICENSE"
+	cp "$repo_root/LICENSE" "$repo_root/TRADEMARKS.md" "$layout/"
 	printf '%s\n%s\n%s\n' "$version" "$commit" "$os-$arch" > "$layout/VERSION"
 	rm -f "$output/$package.tar.gz" "$output/$package.tar.gz.sha256"
 	tar -czf "$output/$package.tar.gz" -C "$work" "$package"

@@ -28,7 +28,7 @@ root="$work/$package"
 [ -d "$root" ] || stop "the archive does not hold one folder named $package"
 
 case "$(uname -s)" in Darwin) libraries='libcamp.dylib libwaystone.dylib' ;; *) libraries='libcamp.so libwaystone.so' ;; esac
-for file in bin/campc bin/camp-lsp bin/camp-dap bin/campc.stamp $(printf 'bin/%s ' $libraries) lib/std/std.wir VERSION LICENSE README.md \
+for file in bin/campc bin/camp-lsp bin/camp-dap bin/campc.stamp $(printf 'bin/%s ' $libraries) lib/std/std.wir VERSION LICENSE TRADEMARKS.md README.md \
 	extras/editors/README.md extras/editors/vscode/vscode-camp.vsix; do
 	[ -f "$root/$file" ] || fail "missing $file"
 done

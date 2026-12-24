@@ -86,6 +86,6 @@ then run these commands from this directory:
 
 ## License
 
-Camp is licensed under the MIT License. See `LICENSE`.
+Camp is licensed under the MIT License. See `LICENSE`. `TRADEMARKS.md` says how Camp's names and logo may be used.
 
 Programs compiled with Camp are not considered derivative works of Camp merely because they were compiled with Camp, linked with the Camp standard library/runtime, or contain compiler-generated support code.

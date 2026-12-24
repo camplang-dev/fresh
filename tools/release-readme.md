@@ -18,6 +18,6 @@ campc --version
 Building native programs needs a C compiler: Visual Studio's C++ tools on Windows, GCC on Linux, or Apple's command
 line tools on macOS.
 
-Camp is licensed under the MIT License; see `LICENSE`.
+Camp is licensed under the MIT License; see `LICENSE`. `TRADEMARKS.md` says how Camp's names and logo may be used.
 
 Programs compiled with Camp are not considered derivative works of Camp merely because they were compiled with Camp, linked with the Camp standard library/runtime, or contain compiler-generated support code.
