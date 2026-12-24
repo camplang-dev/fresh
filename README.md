@@ -1,91 +1,130 @@
-# Camp Beta
+# Camp
 
-This repository is the isolated development line for the self-hosting Camp
-compiler, its directly integrated Waystone product, the beta standard library,
-and compiler-sponsored Ext packages.
+Camp is a systems programming language for people who like C. The syntax and the memory model are close to C's: you
+choose where values live, and you allocate and free memory yourself. Camp adds what C leaves to you:
 
-The canonical architecture is tracked in the `camp/hq` repository under `plans/`.
+- arrays that carry their length, lists, maps and string interpolation;
+- classes, interfaces, generics, lambdas, iterators and `async` functions;
+- errors as part of a function's signature, and `finally` for cleanup;
+- lifetime checks, so that the compiler refuses to return a view of a local array, for example;
+- tests and test coverage in the compiler itself.
 
-- `1-self-hosting-program-plan.md`
-- `2-waystone-product-plan.md`
-- `3-camp-compiler-architecture-plan.md`
+Camp works with C in both directions. A Camp program can call C functions, and a Camp library has a C interface and
+header. Camp can also write a program out as C99 source.
 
-The implementation index (`B0-self-hosting-implementation-index.md`) and the
-numbered `B1-*.md` through `B11-*.md` segment plans live there as well.
+```camp
+int average(const int[] values, thrown string)
+{
+	if (values.length == 0)
+		throw "there is nothing to average";
+	int sum = 0;
+	foreach (int value in values)
+		sum += value;
+	return sum / (int)values.length;
+}
 
-[`BUILDING.md`](BUILDING.md) says how to build Camp from the C source package that each release carries.
+export int main()
+{
+	List<int>* scores = new List<int>() finally delete;
+	scores.add(7);
+	scores.add(9);
+	scores.add(11);
 
-## Layout
+	int result = average(scores.take(), catch auto problem);
+	if (problem != null)
+	{
+		Console.writeLine($"error: {problem}");
+		return 1;
+	}
+	Console.writeLine($"The average is {result.toString()}.");
+	return 0;
+}
 
-- `docs/` — user-facing documentation suitable for publication.
-- `docs/contributing/` holds coding rules and `TESTING.md` testing rules. Agent context lives in Gitea in `camp/hq`.
-- `projects/` — independently buildable Camp, Waystone, standard-library, and
-  sponsored Ext projects.
-- `tools/` — repository validation, build, and test orchestration.
-- `local/` — ignored host-local instructions and credentials; never commit it.
-- `tmp/` — ignored temporary work, including migration rehearsals.
-
-Generated `bin/`, `pub/`, `cache/`, and `tmp/` directories are ignored at every
-level.
-- `extras/` — editor support: the VS Code extension (`vscode-camp`), installers
-  for other editors and the syntax files.
-
-## Editor support
-
-After `tools/build-release`, run the installer for your editor from
-`extras/editors/` (`install.sh`, or `install.ps1` on Windows). The installers
-use the `camp-lsp` in `bin/`, and the VS Code extension runs `campc` and
-`camp-dap` from beside it. See `extras/editors/README.md`.
-
-## Quick start
-
-Building from a clone needs a `campc` to start with; `BUILDING.md` says which one and how to get it. With
-`CAMP_BOOTSTRAP_TOOL` set to it, run `tools/build-release.sh` (`tools\build-release.ps1` on Windows):
-
-```sh
-tools/build-release.sh
+@test
+void averageOfNothingFails(thrown Assertion*)
+{
+	average(default, catch auto problem);
+	assert(problem != null);
+}
 ```
 
-It builds `bin/campc` and the standard library image `lib/std/std.wir` (the only file of
-`lib/std`; about four minutes the first time), checks them with Hello World and a `List<int>` program, and builds and
-tests the Ext projects with the new compiler. `bin/campc` needs no environment variable: it finds `lib/std/std.wir`
-beside its `bin` directory.
+Saved as `average.camp`, this runs with `campc run average.camp`, and `campc test average.camp` runs its test.
 
-Write and run a first program (`tmp/` is ignored by Git):
+Camp is still young. Versions start with `0.`, and a new one can change the language.
 
-```sh
-mkdir -p tmp/hello && cd tmp/hello
-printf -- '--artifact exec\n--name hello\nhello.camp\nhello_test.camp\n' > hello.campbuild
-printf 'export int main()\n{\n\tConsole.writeLine("HELLO WORLD");\n\treturn 0;\n}\n' > hello.camp
-printf 'requires (TEST_MODULE);\nnamespace Checks;\n\n@test\nvoid holds(thrown Std::Assertion*)\n{\n\tStd::assert(1 + 1 == 2);\n}\n' > hello_test.camp
-../../bin/campc run hello.campbuild
-../../bin/campc test hello.campbuild
-```
+## Install
 
-`run` prints `HELLO WORLD`; `test` reports one passed test. `../../bin/campc --version` prints one line, `v<version>+<commit>`.
-
-A build file is not required. `campc run hello.camp` builds and runs the one source file with the implicit standard
-library, and `campc test hello.camp` runs its tests; several files and patterns (`src/*.camp`) work too, and a build file combines with them (`campc run hello.campbuild extra.camp`). A command that
-names nothing works on the only `.campbuild` of the current directory (`campc run`), as the bootstrap does, but only
-when the directory holds no loose `.camp` files (here `hello.camp` is loose, so name `hello.campbuild`). `campc help` lists the commands.
-
-## Repository commands
-
-Build the pinned compiler once (`TESTING.md` section 7, "The pinned compiler"),
-then run these commands from this directory:
+On Linux and macOS:
 
 ```sh
-./tools/build-debug.sh
-./tools/validate.sh
+curl -fsSL https://raw.githubusercontent.com/camplang-dev/fresh/master/install.sh | sh
 ```
 
-`build-debug.sh` is the everyday build; `build-release.sh` promotes a committed tree to `bin/` and `lib/` (see
-`tools/README.md`). See
-`tools/README.md` for the current orchestration and validation boundaries and
-`TESTING.md` for how to run, write and keep tests.
+On Windows:
+
+```powershell
+powershell -c "irm https://raw.githubusercontent.com/camplang-dev/fresh/master/install.ps1 | iex"
+```
+
+The script installs the latest release for your user only, in `~/.camp` or `%LOCALAPPDATA%\Camp`, and adds its `bin`
+folder to your path. Run it again to update.
+
+You can also download an archive from the [releases page](https://github.com/camplang-dev/fresh/releases) and unpack it
+yourself. There are builds for Windows and Linux (x64 and x86) and for macOS (x64, which also runs on Apple silicon
+through Rosetta). The compiler is there as C source too, which needs only a C compiler to build.
+
+## Start a project
+
+In a new terminal:
+
+```sh
+campc init hello
+cd hello
+campc run
+campc test
+```
+
+This needs nothing but Camp. To build a native program you also need a C compiler: Visual Studio's C++ tools on Windows,
+GCC on Linux, or Apple's command line tools on macOS. With one installed, run:
+
+```sh
+campc build --target host
+```
+
+`campc help` lists the other commands.
+
+There is an extension for Visual Studio Code, with a debugger, and support for Sublime Text, Vim, micro and the Fresh
+editor. Their installers are in [`extras/editors/`](extras/editors/), in every release as well.
+
+## Documentation
+
+- The [language reference](docs/semantics/index.md) describes the whole language, with examples.
+- The [standard library](projects/std-lib/src/) is documented by the comments in its source.
+- The [release notes](docs/releases/) say what each release contains.
+
+## Build from source
+
+The compiler is written in Camp, so you need a `campc` to build it. [`BUILDING.md`](BUILDING.md) explains how to get one,
+starting from a release or from nothing but a C compiler, and how to build a clone of this repository.
+
+## What is in this repository
+
+| Folder | What it holds |
+| --- | --- |
+| [`projects/camp-compiler/`](projects/camp-compiler/) | The compiler, the language server and the debug adapter |
+| [`projects/std-lib/`](projects/std-lib/) | The standard library |
+| [`projects/wstn-waystone/`](projects/wstn-waystone/) | Waystone, the portable instruction format and runtime that the compiler targets |
+| [`projects/ext-*`](projects/) | Optional libraries for JSON, command-line arguments and terminals |
+| [`docs/`](docs/) | The language reference, the coding rules and the release notes |
+| [`extras/`](extras/) | Editor support |
+| [`tools/`](tools/) | Scripts that build, test and package everything |
+
+To work on Camp itself, read [`TESTING.md`](TESTING.md) and the [coding rules](docs/contributing/) as well.
 
 ## License
 
-Camp is licensed under the MIT License. See `LICENSE`. `TRADEMARKS.md` says how Camp's names and logo may be used.
+Camp is licensed under the [MIT License](LICENSE). [`TRADEMARKS.md`](TRADEMARKS.md) says how Camp's names and logo may be
+used.
 
-Programs compiled with Camp are not considered derivative works of Camp merely because they were compiled with Camp, linked with the Camp standard library/runtime, or contain compiler-generated support code.
+Programs compiled with Camp are not considered derivative works of Camp merely because they were compiled with Camp,
+linked with the Camp standard library/runtime, or contain compiler-generated support code.
