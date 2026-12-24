@@ -75,6 +75,8 @@ The tree's build takes these:
 - `OPT=<flag>`: the optimization flag, for `make`, as in `make OPT=-O1`.
 - `FLAGS="NAME=1 OTHER=0"`: values for the library's own build flags, for both, as in
   `make FLAGS="NAME=1 OTHER=0"` and `build.bat FLAGS="NAME=1 OTHER=0"`. The tree's `README.md` lists the flags.
+  Code that includes the library's header needs the same values, as `-DNAME=1`, since the header declares what the
+  flags select.
 
 The tree has each flag's declared default, whatever `-c` the Camp build that wrote it had. Two kinds of flag can't be
 set this way, and the C compile stops with a message if you try: one that its module sets itself, and one that chose a
