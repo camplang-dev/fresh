@@ -2,7 +2,7 @@
 
 This is the complete testing policy for beta: what test to write, where it
 goes, how to run it, how to keep it, and how old tests move to the new
-kinds. It stands alone. `AGENTS.md` and the module READMEs point here. Where one of
+kinds. It stands alone. `AGENTS.md` points here. Where one of
 them disagrees with this file, this file is right and the other is fixed.
 
 The policy was approved by the owner on 2026-11-22. Stage B9.T built the
@@ -264,7 +264,7 @@ CAMPC run app/app.campbuild
 | `SAME_BYTES A B` | record whether two files have identical contents |
 | `WIR_DEBUG_LINES FILE` | check that a built WIR image contains source line mappings |
 | `STDLIB DIR` | build the in-tree standard library into `DIR/lib/std/std.wir`, as an installation holds it, and point `CAMP_HOME` at it |
-| `LSP FILE` | feed a request file to a fresh language server in process, one message per line (`{...}` framed, `RAW TEXT` unframed), and record each message sent (`-> `) and answered (`<- `) and the server's final state (`editor/02-protocol`) |
+| `LSP FILE` | feed a request file to a fresh language server in process, one message per line (`{...}` framed, `RAW TEXT` unframed), and record each message sent (`-> `) and answered (`<- `) and the server's final state. `BATCH` and `END` deliver several messages in one read, `CLOCK +N` advances the test clock N milliseconds, and `${ROOT}` stands for the scenario folder (`editor/02-protocol`) |
 | `DAP FILE` *(later)* | the same for the debugger |
 
 **How a scenario runs:**

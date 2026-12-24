@@ -1,17 +1,29 @@
 # Ext AnsiTerm
 
-This sponsored Ext package provides terminal control sequences, terminal I/O,
-and ANSI event parsing. Its public ABI-visible types use `Ansi` prefixes in the
-flat `Ext` namespace, for example [AnsiColor] exports naturally as
-`ExtAnsiColor`.
+Terminal control for Camp programs, in the `Ext` namespace: colors and styles, cursor movement, terminal input and
+output, and parsing of input events. `AnsiTerminal.Stdout` and `AnsiTerminal.Stderr` are the entry points; public types
+start with `Ansi`. [`docs/api-surface.md`](docs/api-surface.md) describes the API.
 
-The project is a single module with source in `src/` and tests in `tests/`.
-It has no beta dependency outside the standard library.
+## Using it
 
-## Package
+Reference the source from your project, or use the package:
 
-`package.ini` and `package.campbuild` build the library and pack the project files: `campc package package.campbuild`. The package
-`ext-ansiterm` at version `0.16.0` is `ext-ansiterm_0.16.0.zip`, with project files and `bin/wir/ext-ansiterm.wir`. Consumers name it with `--use ext-ansiterm@0.16`
-after `campc restore`, or use the project directly with `--project-reference`; `tools/smoke-ext-packages.sh` checks that both give the
-same result.
+```sh
+campc build app.campbuild --project-reference path/to/ext-ansiterm/ext-ansiterm.campbuild:static
+```
 
+With packages, run `campc restore` and name it with `--use ext-ansiterm@0.16`.
+
+## Building and testing
+
+With a `campc`, from this folder:
+
+```sh
+campc test ext-ansiterm.campbuild
+campc package package.campbuild     # build the package
+```
+
+## Layout
+
+`src/` is the source, `tests/` its tests. `ext-ansiterm.campbuild` builds the library; `package.campbuild` and `package.ini`
+describe the package.

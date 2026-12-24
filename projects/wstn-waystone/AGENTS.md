@@ -10,6 +10,8 @@ active B-stage plan govern all work in this project.
   the repository structure validator derives the graph from those references.
 - Keep Waystone's versioning, release tooling, and public-product decisions
   independent from Camp releases.
+- `wstn-c99` is frozen at the subset `docs/c99/support.md` describes. Change it only to fix a defect that a current
+  user of it hits; don't grow it into a tree-and-second-pass compiler.
 - Keep publishable Waystone material organized by topic under `docs/`.
   Format decisions live in `docs/decisions/`. Track milestones and open work in
   `camp/hq`. Put disposable records in `tmp/`.

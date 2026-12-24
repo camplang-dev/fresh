@@ -1,104 +1,82 @@
-# Camp Compiler
+# Camp compiler
 
-`camp-compiler` is the self-hosted compiler product. It uses the single flat
-`Camp` namespace; module names organize build dependencies and never become
-namespaces.
+The Camp compiler, written in Camp. This project builds three programs and the library behind them:
+
+- `campc`, the command-line compiler: it builds, runs, tests and measures the coverage of Camp projects, prints their
+  syntax, analysis and metadata, and works with packages;
+- `camp-lsp`, the language server for editors;
+- `camp-dap`, the debug adapter;
+- the `camp` library, the public API for compiling, analyzing, running and debugging Camp programs, which all three
+  programs use.
+
+## Using the tools
+
+Install a release, or build from source as below. `campc help` lists the commands.
+
+```sh
+campc run hello.camp                      # compile and run one file
+campc build app.campbuild                 # build a project
+campc test app.campbuild                  # run a project's tests
+```
+
+## Building and testing
+
+[`BUILDING.md`](../../BUILDING.md) says what you need and how to get a first `campc`. Then, from the repository root,
+with `CAMP_BOOTSTRAP_TOOL` set to it:
+
+```sh
+tools/build-debug.sh                      # Debug builds, for everyday work
+tools/build-release.sh                    # install the release tools into bin/
+tools/run-tests.sh module camp-semantics  # one module's tests
+tools/run-tests.sh golden 12              # one group of language tests
+tools/run-tests.sh scenario cli           # command-line scenarios
+```
+
+Each script has a PowerShell twin with the same name ending in `.ps1`. [`TESTING.md`](../../TESTING.md) says which kind
+of test to write and how to run it.
 
 ## Layout
 
-- `modules/` contains real compiler modules, each with a matching `.campbuild`.
-- `tests/` holds compiler-wide tests when a test is not owned by one module.
-- `tools/` contains compiler-product orchestration when it is not repository-wide.
-- `bin/` and `tmp/` are generated/temporary roots and are ignored.
+`modules/` holds one folder per module, each with its own `.campbuild` file. A module is a build boundary, not a
+namespace: the whole compiler is in the `Camp` namespace.
 
-During beta development, modules reference other beta modules directly through
-their `.campbuild` files. The alpha compiler is an external bootstrap
-executable only; it is never a source or package dependency.
+The compiler pipeline, roughly from source to program:
 
-## Direct module graph
-
-Module manifests declare direct static and shared references. The graph below
-covers the compiler pipeline and its shared-library clients.
-
-| Module | Direct references |
+| Module | What it does |
 | --- | --- |
-| `camp-core` | — |
-| `camp-syntax` | camp-core, ext-json |
-| `camp-build` | camp-core, ext-argparser |
-| `camp-target-waystone` | camp-core, shared Waystone |
-| `camp-target` | camp-core, camp-target-waystone |
-| `camp-symbols` | camp-core, camp-syntax |
-| `camp-semantics` | camp-core, camp-syntax, camp-symbols, camp-target |
-| `camp-expansion` | camp-core, camp-syntax, camp-symbols, camp-target, camp-semantics |
-| `camp-lowering` | camp-core, camp-syntax, camp-symbols, camp-target, camp-semantics, camp-expansion |
-| `camp-wir` | camp-core, camp-syntax, camp-symbols, camp-semantics, camp-lowering, camp-target, camp-expansion, shared Waystone |
-| `camp-metadata` | camp-core, camp-build, camp-syntax, camp-symbols, camp-target, camp-semantics, camp-expansion, shared Waystone |
-| `camp-packages` | camp-core, camp-build, camp-metadata, camp-syntax, camp-symbols, camp-semantics, shared Waystone |
-| `camp-workspace` | camp-core, camp-build, camp-syntax, camp-symbols, camp-target, camp-semantics, camp-packages, camp-metadata, camp-expansion |
-| `camp-frontend` | camp-core, camp-build, camp-syntax, camp-target, camp-semantics, camp-diagnostics, camp-symbols, camp-expansion, camp-lowering, camp-wir, camp-metadata |
-| `camp-lib` | camp-core, camp-build, camp-diagnostics, camp-target, camp-frontend, camp-metadata, camp-packages, camp-wir, shared Waystone |
-| `campc` | shared Camp, ext-argparser, ext-json |
-| `camp-testsuite` and `camp-scenarios` | shared Camp and shared Waystone |
+| `camp-core` | IDs, source locations, shared statuses and limits |
+| `camp-build` | Reads `.campbuild` files into a module graph |
+| `camp-syntax` | Lexer and full-fidelity syntax trees |
+| `camp-symbols` | The index of declarations |
+| `camp-target` | The compiler's read-only view of target platforms |
+| `camp-target-waystone` | The boundary to Waystone's target catalog |
+| `camp-semantics` | Types, overloads, conversions, lifetimes and availability |
+| `camp-expansion` | The expanded ABI view of source declarations |
+| `camp-lowering` | Target-independent lowering of function bodies |
+| `camp-wir` | Writes and runs portable Waystone IR (WIR) |
+| `camp-metadata` | Writes and reads the metadata stored in a `.wir` image ([format](docs/metadata/camp-metadata-v1.md)) |
+| `camp-packages` | Packages, restore and locked dependencies ([guide](docs/packages/dependencies.md)) |
+| `camp-workspace` | Source text, edits and incremental queries |
+| `camp-diagnostics` | The diagnostic messages, generated from `diagnostics/diagnostics.def` |
+| `camp-frontend` | Drives a compilation from sources to output |
 
-The `camp-core` module provides stable IDs, source spans/locations, shared
-statuses, service profiles, and exported API conventions. `camp-build` parses
-closed beta `.campbuild` document sets into deterministic module graphs and
-resolves symbolic `-d`/`-c` configuration formulas. `camp-target-waystone`
-contains the opaque Waystone boundary, while `camp-target` exposes the
-compiler-owned read-only target catalog façade.
-`camp-workspace` provides normalized immutable source text, source providers,
-ordered edits, and streaming extraction. `camp-lib` owns the public compiler,
-project, analysis, build, execution and debugger APIs. `camp-syntax` provides compact UTF-8 lexical records, source trivia,
-lexical diagnostics, reusable re-lexing checkpoints, and target-agnostic
-conditional source regions. `camp-symbols` consumes parsed syntax to retain
-deterministic declaration-only per-file index shards; it does not perform body
-binding. `camp-semantics` binds nominal symbols and canonical structural type
-identities, validates callable contracts, overloads, generic inference,
-conversions, properties, and conditional target layouts. `camp-expansion`
-exposes distinct source and expanded-ABI declaration views, flattened ABI
-components, and source-linked generated-helper origins. `camp-lowering` owns
-immutable target-agnostic per-body lowering records, compact provenance, and
-structural verification. `camp-wir` emits verified portable WIR for executable
-lowering fragments, retains instruction provenance, materializes the selected
-host graph, and executes it through Waystone's in-memory interpreter.
-`camp-metadata` emits
-the versioned `camp.api` semantic superset and separate `camp.wir-map`
-associations as ordinary language-neutral Waystone metadata tables, and reads
-them through verified mapped views. `camp-packages` resolves direct
-source-project references and locked WIR dependencies without restore side
-effects, validates compatibility before import, and exposes public declarations
-lazily by stable key. Later WIR and front-end modules are introduced only in
-the segment where each gains a real implementation responsibility.
+The library and programs:
 
-The semantic and metadata pipeline preserves top-level receiver extensions and
-owner-qualified static extensions through source analysis, executable binding,
-lowering, WIR execution, metadata, package lookup, and incremental workspace
-queries. Receiver extensions remain member-shaped only; package reconstruction
-queries them by target type and member name rather than as free declarations.
-[`campc`](modules/campc/README.md) dispatches command-line requests and prints
-results from the shared Camp and Waystone APIs. Compilation and execution
-live in the libraries, so command-line tools and direct API callers use the
-same operations.
+| Module | What it does |
+| --- | --- |
+| `camp-lib` | The `camp` shared library and its public API |
+| `camp-identity` | The build identity that `campc` and `camp-lsp` share |
+| `campc` | The command-line compiler |
+| `camp-lsp`, `camp-lsp-main` | The language server, and the program that runs it |
+| `camp-dap`, `camp-dap-main` | The debug adapter, and the program that runs it |
 
-During bootstrap, `camp-core` does not promise a stable native ABI. Native
-compatibility coverage is deferred until a public ABI is deliberately
-versioned; module behavior is covered through Camp `@test` suites.
+Tests:
 
-`camp-testsuite` is a test-only module outside the production graph: it owns the
-numbered language goldens and links the shared Camp library. See its
-own README and [`TESTING.md`](../../TESTING.md).
+| Module | What it does |
+| --- | --- |
+| `camp-testsuite` | The numbered language tests, under `goldens/` |
+| `camp-scenarios` | Command-line, target and editor scenarios |
+| `camp-test-support` | Code the test modules share |
 
-## Canonical allocator syntax
-
-The beta compiler accepts `within` on parameter declarations and as an
-expression or statement allocation context. It must not accept `within` as an
-argument modifier. Although the alpha bootstrap compiler currently permits the
-legacy form `operation(value, within allocator)`, that behavior is neither a
-beta language feature nor a compatibility requirement. Beta source uses
-`within (allocator) operation(value)`, and beta parser/semantic fixtures must
-eventually prove that the legacy argument form is rejected.
-
-All compiler library paths follow the allocator rules in
-[`docs/contributing/coding-style.md`](../../docs/contributing/coding-style.md): a supplied
-allocation context governs returned and temporary allocations transitively,
-and `within (default)` requires a documented, exceptional justification.
+`modules/camp-lib/clients/` holds C programs that use the generated C headers of the libraries;
+`tools/run-tests.sh c-clients` compiles and runs them on macOS and Linux.

@@ -152,7 +152,7 @@ These instructions apply to all work under `beta/`.
 - Give every public API a basic caller-accessible doc comment. Use sparse,
   helpful comments in non-trivial implementation code; do not narrate obvious
   code or require blanket comments on private APIs.
-- Keep repository/project/module READMEs synchronized with actual layout,
+- Keep the repository and project READMEs synchronized with actual layout,
   dependencies, commands, and generated inputs.
 - Keep generated output in ignored `bin/`, `pub/`, `cache/`, or `tmp/` roots.
 

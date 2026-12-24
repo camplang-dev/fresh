@@ -67,8 +67,7 @@ printf 'requires (TEST_MODULE);\nnamespace Checks;\n\n@test\nvoid holds(thrown S
 A build file is not required. `campc run hello.camp` builds and runs the one source file with the implicit standard
 library, and `campc test hello.camp` runs its tests; several files and patterns (`src/*.camp`) work too, and a build file combines with them (`campc run hello.campbuild extra.camp`). A command that
 names nothing works on the only `.campbuild` of the current directory (`campc run`), as the bootstrap does, but only
-when the directory holds no loose `.camp` files (here `hello.camp` is loose, so name `hello.campbuild`). See
-`projects/camp-compiler/modules/camp-cli/README.md` for the command line.
+when the directory holds no loose `.camp` files (here `hello.camp` is loose, so name `hello.campbuild`). `campc help` lists the commands.
 
 ## Repository commands
 

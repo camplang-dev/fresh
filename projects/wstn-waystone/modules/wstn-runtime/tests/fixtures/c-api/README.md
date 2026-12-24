@@ -19,7 +19,7 @@ the version, cleanup, a one-byte limit, and failure of each allocation made by o
 Its allocator fills successful allocations with nonzero bytes.
 
 `package-consumer.c` crosses the generated shared-library ABI, which a Camp
-`@test` cannot exercise as a C caller. For B10N.10 qualification, copy the image
+`@test` cannot exercise as a C caller. To run it, copy the image
 and compile it as above. Run `waystone package-lib -o package.c image.wir`, then
 copy that WIR as `peer.wir` and generate `peer.c`. Build both shared libraries
 with the matching static runtime and keep its symbols private (see the

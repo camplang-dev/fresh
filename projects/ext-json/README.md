@@ -1,19 +1,31 @@
 # Ext JSON
 
-This sponsored Ext package provides compact JSON parsing and writing through
-the flat `Ext` namespace. It is a single module with its source in `src/` and
-tests in `tests/`. Use `initJsonWriter(out writer, output, format)` to construct a writer across a
-module boundary; a fixed struct cannot be returned or copied by value.
+Compact JSON parsing and writing for Camp programs, in the `Ext` namespace.
 
-`JsonWriter` supports up to 260 nested containers. String values and property
-names written through its escaping methods encode quotation marks, reverse
-solidi, and control characters (`0x00`-`0x1F`) as valid JSON escapes, using
-`\b`, `\t`, `\n`, `\f`, `\r`, or uppercase `\u00XX`.
+`JsonWriter` writes JSON with up to 260 nested containers, escaping quotation marks, backslashes and control characters.
+Create one across a module boundary with `initJsonWriter(out writer, output, format)`: a fixed struct cannot be returned
+or copied by value.
 
-## Package
+## Using it
 
-`package.ini` and `package.campbuild` build the library and pack the project files: `campc package package.campbuild`. The package
-`ext-json` at version `0.16.0` is `ext-json_0.16.0.zip`, with project files and `bin/wir/ext-json.wir`. Consumers name it with `--use ext-json@0.16`
-after `campc restore`, or use the project directly with `--project-reference`; `tools/smoke-ext-packages.sh` checks that both give the
-same result.
+Reference the source from your project, or use the package:
 
+```sh
+campc build app.campbuild --project-reference path/to/ext-json/ext-json.campbuild:static
+```
+
+With packages, run `campc restore` and name it with `--use ext-json@0.16`.
+
+## Building and testing
+
+With a `campc`, from this folder:
+
+```sh
+campc test ext-json.campbuild
+campc package package.campbuild     # build the package
+```
+
+## Layout
+
+`src/` is the source, `tests/` its tests. `ext-json.campbuild` builds the library; `package.campbuild` and `package.ini`
+describe the package.

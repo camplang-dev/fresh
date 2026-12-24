@@ -1,9 +1,12 @@
-# Beta Projects
+# Projects
 
-This directory contains the buildable products owned by the beta line. A
-single-module product has its `src/`, `tests/`, and `.campbuild` file directly
-under its project directory. A multi-module product contains a `modules/`
-directory with one directory per `.campbuild` module.
+| Folder | What it is |
+| --- | --- |
+| [`camp-compiler/`](camp-compiler/) | The compiler, language server and debug adapter |
+| [`wstn-waystone/`](wstn-waystone/) | Waystone, the portable instruction format and runtime that the compiler targets |
+| [`std-lib/`](std-lib/) | The Camp standard library |
+| [`ext-json/`](ext-json/) | JSON parsing and writing |
+| [`ext-argparser/`](ext-argparser/) | Command-line argument parsing |
+| [`ext-ansiterm/`](ext-ansiterm/) | Terminal colors, cursor control and input events |
 
-Projects are added only when they have an immediately useful source, test, or
-migration responsibility. Empty project/module placeholders are not retained.
+The `ext-` libraries are packages sponsored by the compiler project: optional, and used like any other package.
