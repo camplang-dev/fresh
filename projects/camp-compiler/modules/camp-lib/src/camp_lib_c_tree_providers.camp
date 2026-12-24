@@ -1,0 +1,289 @@
+namespace Camp;
+
+// Each module has one C tree. A `--target c99` build writes each provider's tree in the provider's own output folder,
+// and the trees that link it name it by a relative path instead of holding a copy.
+
+internal inline uint PROJECT_C_TREE_PATH_CAPACITY = 240;
+
+/// A provider of the program and where its own C tree is.
+internal struct ProjectCTreeProvider
+{
+	ProjectProvider* provider;
+	// The tree's full path; null when the tree that links the provider holds a copy of it instead.
+	escaped string folder;
+}
+
+// Collects the providers [providers] links, each one after the providers it links itself.
+internal OperationStatus collectProjectCTreeProviders(ProjectProviderSet* providers, ProjectCTreeProvider[] list, uint* count)
+{
+	for (uint index = 0; providers != null && index < providers.visibleCount(); index++)
+	{
+		ProjectProvider* provider = providers.visibleAt(index);
+		if (provider.apiOnly || provider.apiReference || provider.metadataOnly)
+			continue;
+		OperationStatus nested = collectProjectCTreeProviders(provider.dependencies, list, count);
+		if (nested != OK)
+			return nested;
+		if (hasProjectCTreeProvider(list[..*count], provider))
+			continue;
+		if (*count == list.length)
+			return RESOURCE_LIMIT;
+		list[*count] = { (escaped ProjectProvider*)provider, null };
+		(*count)++;
+	}
+	return OK;
+}
+
+bool hasProjectCTreeProvider(const ProjectCTreeProvider[] list, const ProjectProvider* provider)
+{
+	nuint length;
+	const byte* bytes = provider.image.getBytes(out length);
+	foreach (const ProjectCTreeProvider other in list)
+	{
+		if (other.provider.name.compareTo(provider.name) != 0)
+			continue;
+		nuint otherLength;
+		const byte* otherBytes = other.provider.image.getBytes(out otherLength);
+		if (otherLength != length)
+			continue;
+		nuint at = 0;
+		while (at < length && bytes[at] == otherBytes[at])
+			at++;
+		if (at == length)
+			return true;
+	}
+	return false;
+}
+
+// Marks in [linked] the providers of [list] that [provider] links, directly or not.
+void markProjectCTreeDependencies(const ProjectCTreeProvider[] list, const ProjectProvider* provider, bool[] linked)
+{
+	ProjectProviderSet* dependencies = provider.dependencies;
+	for (uint index = 0; dependencies != null && index < dependencies.visibleCount(); index++)
+	{
+		ProjectProvider* dependency = dependencies.visibleAt(index);
+		for (nuint at = 0; at < list.length; at++)
+		{
+			if (linked[at] || list[at].provider.name.compareTo(dependency.name) != 0)
+				continue;
+			linked[at] = true;
+			markProjectCTreeDependencies(list, list[at].provider, linked);
+		}
+	}
+}
+
+// Adds the providers that [linked] selects to [delivery], or all of them when it is empty. [from] is the folder of the
+// tree the delivery writes; a provider with a tree of its own that can be named from there is referenced.
+internal OperationStatus addProjectCTreeImages(Wstn::AotDeliveryRequest* delivery, const ProjectCTreeProvider[] list,
+	const bool[] linked, const char[] from)
+{
+	for (nuint index = 0; index < list.length; index++)
+	{
+		if (linked.length != 0 && !linked[index])
+			continue;
+		fixed char[PROJECT_C_TREE_PATH_CAPACITY] path = default;
+		uint length = 0;
+		if (list[index].folder != null && !relativeProjectCTreePath(from, list[index].folder, path[..], &length))
+			length = 0;
+		nuint size;
+		const byte* bytes = list[index].provider.image.getBytes(out size);
+		if (size > uint.MAX)
+			return RESOURCE_LIMIT;
+		Wstn::AotImageInput input = {
+			.moduleName = campNativeDeliveryText(list[index].provider.name), .bytes = bytes, .length = (uint)size,
+			.skipVerification = true, .treeDirectory = campNativeDeliveryText(path[..length]),
+		};
+		OperationStatus status = campNativeDeliveryStatus(delivery.addImage(&input));
+		if (status != OK)
+			return status;
+	}
+	return OK;
+}
+
+// Writes into [into] the path of the folder [to] seen from the folder [from], both full paths, with `/`. Returns false
+// when they share no root, or a tree's build files could not name the result.
+internal bool relativeProjectCTreePath(const char[] from, const char[] to, char[] into, uint* length)
+{
+	nuint common = 0;
+	nuint index = 0;
+	while (index < from.length && index < to.length
+		&& (from[index] == to[index] || (isBuildFilePathSeparator(from[index]) && isBuildFilePathSeparator(to[index]))))
+	{
+		if (isBuildFilePathSeparator(from[index]))
+			common = index + 1;
+		index++;
+	}
+	// A drive or the root itself is not a shared folder that a relative path can climb to.
+	if (common == 0 || index == to.length)
+		return false;
+	if (index == from.length && isBuildFilePathSeparator(to[index]))
+		common = index + 1;
+	uint used = 0;
+	bool inside = common > from.length;
+	for (nuint at = common; !inside && at <= from.length; at++)
+		if (at == from.length || isBuildFilePathSeparator(from[at]))
+		{
+			if (used + 3 > into.length)
+				return false;
+			into[used++] = '.';
+			into[used++] = '.';
+			into[used++] = '/';
+		}
+	for (nuint at = common; at < to.length; at++)
+	{
+		char value = to[at];
+		if (isBuildFilePathSeparator(value))
+		{
+			if (to[at - 1] == '.')
+				return false;
+			value = '/';
+		}
+		else if (!((value >= 'a' && value <= 'z') || (value >= 'A' && value <= 'Z') || (value >= '0' && value <= '9')
+			|| value == '_' || value == '-' || value == '.'))
+			return false;
+		if (used == into.length)
+			return false;
+		into[used++] = value;
+	}
+	*length = used;
+	return used != 0;
+}
+
+// The folder of the own C tree of [provider]: beside its `.wir` folder when that is where it was built, and otherwise,
+// or when that folder cannot be written, in a cache under the root project's outputs [root].
+escaped string projectProviderCTreeFolder(const ProjectProvider* provider, const char[] root, within allocator)
+{
+	string parent = buildFileParentPath(provider.path) finally delete;
+	if (parent == null)
+		return null;
+	const char[] leaf = buildFileName(parent);
+	if (leaf.length >= 3 && leaf[..3].compareTo("wir") == 0)
+	{
+		string above = buildFileParentPath(parent) finally delete;
+		if (above == null)
+			return null;
+		// The exported view of a shared library is the same module as far as its C tree goes.
+		const char[] flags = leaf.compareTo("wir_shared") == 0 ? default : leaf[3..];
+		string folder = new $"{above}/c99{flags}/{provider.name}";
+		if (folder != null && canWriteProjectCTree(folder))
+			return folder;
+		delete folder;
+	}
+	nuint length;
+	const byte* bytes = provider.image.getBytes(out length);
+	Wstn::Sha256* hash = Wstn::Sha256.begin() finally delete;
+	if (hash == null)
+		return null;
+	hash.append(bytes, length);
+	Wstn::Sha256Digest digest;
+	hash.finish(out digest);
+	fixed char[64] identity;
+	copyCampNativeDigestHex(&digest, identity[..]);
+	return new $"{root}/cache/{provider.name}-{identity[..16]}/c99/{provider.name}";
+}
+
+bool canWriteProjectCTree(const char[] folder, within allocator)
+{
+	string parent = buildFileParentPath(folder) finally delete;
+	if (parent == null)
+		return false;
+	IoError error = default;
+	FileSystem.createDirectory(parent, true, catch error);
+	if (error != default)
+		return false;
+	string probe = reserveBuildStagingDirectory(parent, ".camp-c99-", out error) finally delete;
+	if (probe == null)
+		return false;
+	FileSystem.deleteDirectory(probe, true, catch error);
+	return true;
+}
+
+// Writes each provider's own C tree, and keeps in [list] where it is. A tree that already holds these images is left.
+internal OperationStatus publishProjectCTreeProviders(const Project* project, ProjectCTreeProvider[] list,
+	const char[] root, const char[] rootParent, bool sourceLines, const char[] receiptHeader, BuildResult* result,
+	CancellationToken* cancellation, within allocator)
+{
+	for (nuint index = 0; index < list.length; index++)
+	{
+		if (projectRequestCancelled(cancellation))
+			return CANCELLED;
+		list[index].folder = projectProviderCTreeFolder(list[index].provider, root);
+		if (list[index].folder == null)
+			return RESOURCE_LIMIT;
+		bool[] linked = new bool[list.length] { ? } finally delete;
+		if (linked.elements == null)
+			return RESOURCE_LIMIT;
+		for (nuint at = 0; at < linked.length; at++)
+			linked[at] = false;
+		markProjectCTreeDependencies(list[..index], list[index].provider, linked[..index]);
+		OperationStatus status = publishProjectProviderCTree(project, list[..index], linked[..index], &list[index],
+			rootParent, sourceLines, receiptHeader, result, cancellation);
+		if (status != OK)
+			return status;
+	}
+	return OK;
+}
+
+OperationStatus publishProjectProviderCTree(const Project* project, const ProjectCTreeProvider[] earlier,
+	const bool[] linked, const ProjectCTreeProvider* item, const char[] rootParent, bool sourceLines,
+	const char[] receiptHeader, BuildResult* result, CancellationToken* cancellation, within allocator)
+{
+	const char[] name = item.provider.name;
+	// The tree is the same as long as its images are.
+	Wstn::Sha256* hash = Wstn::Sha256.begin() finally delete;
+	if (hash == null)
+		return RESOURCE_LIMIT;
+	nuint length;
+	const byte* bytes = item.provider.image.getBytes(out length);
+	hash.append(bytes, length);
+	for (nuint index = 0; index < earlier.length; index++)
+		if (linked[index])
+		{
+			const byte* other = earlier[index].provider.image.getBytes(out length);
+			hash.append(other, length);
+		}
+	Wstn::Sha256Digest digest;
+	hash.finish(out digest);
+	fixed char[64] fingerprint;
+	copyCampNativeDigestHex(&digest, fingerprint[..]);
+	string parent = buildFileParentPath(item.folder) finally delete;
+	if (parent == null)
+		return RESOURCE_LIMIT;
+	IoError error = default;
+	FileSystem.createDirectory(parent, true, catch error);
+	if (error != default)
+	{
+		result.fileError = error;
+		return FAILED;
+	}
+	string lockPath = new $"{parent}/.camp-c99.lock" finally delete;
+	if (lockPath == null)
+		return RESOURCE_LIMIT;
+	// Modules of one project share a folder with the tree being built, whose lock is already held.
+	FileHandle lock = (FileHandle)(nint)-1;
+	finally { lock.close(); }
+	if (parent.compareTo(rootParent, configured(OS_WINDOWS)) != 0 && !tryHoldBuildCache(lockPath, out lock))
+		return BUSY;
+	if (reuseProjectCTree(item.folder, fingerprint[..], receiptHeader))
+		return OK;
+
+	Wstn::AotDeliveryRequest* delivery = Wstn::AotDeliveryRequest.begin() finally delete;
+	if (delivery == null)
+		return RESOURCE_LIMIT;
+	OperationStatus status = addProjectNativeImage(delivery, name, item.provider.image);
+	if (status != OK)
+		return status;
+	status = addProjectCTreeImages(delivery, earlier, linked, item.folder);
+	if (status != OK)
+		return status;
+	string header = new $"{name}.h" finally delete;
+	if (header == null)
+		return RESOURCE_LIMIT;
+	Wstn::AotDeliveryOptions options = { .artifact = Wstn::TargetAotArtifactKind.STATIC_LIBRARY,
+		.name = campNativeDeliveryText(name), .publicHeaderPath = campNativeDeliveryText(header),
+		.sourceLines = sourceLines };
+	delivery.setCatalog(project.core.borrowWaystoneCatalog());
+	delivery.setOptions(&options);
+	return replaceProjectCTree(delivery, result, item.folder, parent, fingerprint[..], receiptHeader, cancellation,
+		keepIdentical: true);
+}
