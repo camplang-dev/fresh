@@ -77,6 +77,10 @@ The tree's build takes these:
   `make FLAGS="NAME=1 OTHER=0"` and `build.bat FLAGS="NAME=1 OTHER=0"`. The tree's `README.md` lists the flags.
   Code that includes the library's header needs the same values, as `-DNAME=1`, since the header declares what the
   flags select.
+- `VARIANT=ansi` or `VARIANT=unicode`: the character set of the Windows targets, for both `make` and `build.bat`. The
+  tree's default is `unicode`, or `ansi` when the library's build file or sources select it; `--variant` on the command
+  line that writes the tree doesn't change it. Code that includes the library's header needs the same choice, as
+  `-D<MODULE>_UNICODE=0` for `ansi` or `=1` for `unicode`; the tree's `README.md` names the macro.
 
 The tree has each flag's declared default, whatever `-c` the Camp build that wrote it had. Two kinds of flag can't be
 set this way, and the C compile stops with a message if you try: one that its module sets itself, and one that chose a
