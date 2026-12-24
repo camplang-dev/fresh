@@ -123,25 +123,6 @@ popd
 exit /b 1
 """
 
-README = """# Camp @VERSION@, C source
-
-A release of Camp as generated C: `src/` holds the C of `campc`, `camp-lsp`, `camp-dap` and the libraries they use.
-It was generated from commit @COMMIT@ of the Camp repository. A C compiler is all you need.
-
-- Linux and macOS: run `make -C src` (GNU make 3.81 or later, with GCC or Clang). `make -C src -j8` builds faster.
-- Windows: run `src\\build.bat` from a Visual Studio developer prompt.
-
-That writes the three tools to `bin/`. `lib/std/std.wir` is the standard library, which `campc` finds beside its own
-`bin` folder, so no environment variable is needed. Then add `bin` to your path with `extras/addpath.sh`, or on
-Windows `extras\\addpath.cmd`. `extras/editors/` installs editor support.
-
-`BUILDING.md` in the Camp repository says how to build a clone with these tools.
-
-Camp is licensed under the MIT License; see `LICENSE`. `TRADEMARKS.md` says how Camp's names and logo may be used.
-Programs compiled with Camp are not considered derivative works
-of Camp merely because they were compiled with Camp, linked with the Camp standard library/runtime, or contain
-compiler-generated support code.
-"""
 
 
 def write_text(path, text, line_end="\n"):
@@ -180,7 +161,8 @@ def assemble(trees, stage, version, commit, std_wir):
 
     write_text(os.path.join(source, "Makefile"), fill(MAKEFILE))
     write_text(os.path.join(source, "build.bat"), fill(BUILD_BAT), "\r\n")
-    write_text(os.path.join(stage, "README.md"), fill(README))
+    # Every release download carries the same README.
+    shutil.copyfile(os.path.join(REPO, "tools", "release-readme.md"), os.path.join(stage, "README.md"))
     write_text(os.path.join(stage, "VERSION"), "%s\n%s\nc99\n" % (version, commit))
     return len(places)
 
