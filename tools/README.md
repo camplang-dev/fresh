@@ -12,7 +12,6 @@ Fixture runners build copies under their own `tmp/` directory. See
 | `cross-compile-check.sh` | Compiler maintainers check at gates that Bootstrap still builds Fresh and the shared library. The test scripts call it. | Builds a scratch copy of the committed tree with a separate compiler installation. A library test cannot run another compiler's build. | At Bootstrap's end of life. |
 | `native-target.sh`, `native-target.ps1` | The build and test scripts add `--target host` for a Fresh compiler. | Asks the compiler's own help, so one script works with a Fresh pin and with Bootstrap. | At Bootstrap's end of life. |
 | `../install.sh`, `../install.ps1` | Users install a published release; the publish workflow runs them on each platform. | Downloads a release's archive, checks its SHA-256, installs it and adds it to the path. No Camp program is there to do it before the install. | When a system package manager owns installing Camp. |
-| `install.sh`, `install.ps1` | Users install from a fresh clone with a bootstrap Release compiler. | Locates and checks the bootstrap and verifies the installation through its public CLI. A library test cannot install the compiler. | When a packaged installer owns this workflow. |
 | `build-debug.sh`, `build-debug.ps1` | Compiler maintainers build modules in dependency order for local development. | Orchestrates several builds and configures the Debug compiler's library lookup. A single compiler invocation builds only its selected projects. | When a build entry point handles both the project graph and Debug installation. |
 | `build-release.sh`, `build-release.ps1` | Compiler maintainers promote a committed tree to an installation. | Builds, stages and smoke-tests the compiler, library and servers before replacing installed artifacts. The build command alone has no promotion step. | When the release orchestrator can stage and verify the complete installation. |
 | `package-release.sh`, `package-release.ps1` | The release workflows, and maintainers rehearsing a release, package a host's targets. | Runs `build-release`, builds the other architecture's tools with its compiler, stamps the release's version and writes the archives, their SHA-256 files, the portable `campc.wir` and `checksums.txt`. | When the compiler can stage and archive an installation itself. |
@@ -171,24 +170,6 @@ artifacts only (`campc`, `campc.stamp`, `std.wir`), and `lib/std` holds nothing 
 - `campc.stamp`, beside each compiler, is one line: the commit the compiler was built from, `+dirty` when that tree had
   uncommitted changes, and the compiler file's size. `campc --version` uses its commit; project `.wir` reuse uses the
   compiler executable's SHA-256 independently of that stamp.
-
-## Install
-
-`install.sh [BOOTSTRAP_CAMPC]` (`install.ps1 [-Bootstrap PATH]` on Windows) turns a fresh clone and a bootstrap Release
-`campc` into a working fresh installation, with no environment variable set by the user. It finds and checks the
-bootstrap, then runs `build-release.sh`.
-
-- It finds the bootstrap from, in order, the argument, `CAMP_BOOTSTRAP_TOOL` and `campc` on the path, and checks its
-  `--version` against the minimum version below. A missing, unusable or too-old bootstrap gets a message that names the
-  three places searched and the minimum.
-- It builds the Release `campc` with that bootstrap and installs it as `bin/campc` (`bin/campc.exe` on Windows).
-- It installs the standard library as `lib/std/std.wir`, the library built by the new `campc` to one portable image (no
-  target, so the file is the same on every host), and nothing else: no sources. A library that does not build stops the
-  install. `campc` loads that image as a compiled reference and finds `lib/std` beside its own `bin` directory, so
-  `CAMP_HOME` is not needed.
-- It runs Hello World with `bin/campc` and no `CAMP_HOME` as a last check.
-
-`bin/` and `lib/` are generated and ignored. A cold install on macOS takes about four minutes.
 
 ## Minimum bootstrap version
 

@@ -1,10 +1,23 @@
-# Adds this release's bin folder to your user path. -DryRun says what it would add.
-param([switch] $DryRun)
+<# :
+@echo off
+rem Adds this release's bin folder to your user path. --dry-run says what it would add.
+setlocal
+set "CAMP_ADDPATH_SCRIPT=%~f0"
+set "CAMP_ADDPATH_ARG=%~1"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "& ([scriptblock]::Create((Get-Content -Raw -LiteralPath $env:CAMP_ADDPATH_SCRIPT)))"
+exit /b %errorlevel%
+#>
+# Everything below is PowerShell, which the lines above run from this same file.
 $ErrorActionPreference = 'Stop'
-$root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path.TrimEnd('\')
+if ($env:CAMP_ADDPATH_ARG -and $env:CAMP_ADDPATH_ARG -notin '--dry-run', '-DryRun') {
+	[Console]::Error.WriteLine('usage: addpath.cmd [--dry-run]')
+	exit 2
+}
+$DryRun = [bool]$env:CAMP_ADDPATH_ARG
+$root = (Resolve-Path -LiteralPath (Join-Path (Split-Path -Parent $env:CAMP_ADDPATH_SCRIPT) '..')).Path.TrimEnd('\')
 $binDir = Join-Path $root 'bin'
 if (-not (Test-Path -LiteralPath (Join-Path $binDir 'campc.exe') -PathType Leaf)) {
-	[Console]::Error.WriteLine("add-to-path: there is no $binDir\campc.exe. Build Camp first (see README.md). Nothing was changed.")
+	[Console]::Error.WriteLine("addpath: there is no $binDir\campc.exe. Build Camp first (see README.md). Nothing was changed.")
 	exit 1
 }
 

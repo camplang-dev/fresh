@@ -39,15 +39,14 @@ use the `camp-lsp` in `bin/`, and the VS Code extension runs `campc` and
 
 ## Quick start
 
-You need a bootstrap Release `campc` at or after the minimum version recorded in `tools/README.md` ("Minimum bootstrap
-version"). From a fresh clone, run the install script with the bootstrap's path (it also accepts `CAMP_BOOTSTRAP_TOOL`
-or `campc` on the path; on Windows use `tools\install.ps1 -Bootstrap PATH`):
+Building from a clone needs a `campc` to start with; `BUILDING.md` says which one and how to get it. With
+`CAMP_BOOTSTRAP_TOOL` set to it, run `tools/build-release.sh` (`tools\build-release.ps1` on Windows):
 
 ```sh
-tools/install.sh /path/to/bootstrap/campc
+tools/build-release.sh
 ```
 
-It runs `tools/build-release.sh`: it builds `bin/campc` and the standard library image `lib/std/std.wir` (the only file of
+It builds `bin/campc` and the standard library image `lib/std/std.wir` (the only file of
 `lib/std`; about four minutes the first time), checks them with Hello World and a `List<int>` program, and builds and
 tests the Ext projects with the new compiler. `bin/campc` needs no environment variable: it finds `lib/std/std.wir`
 beside its `bin` directory.

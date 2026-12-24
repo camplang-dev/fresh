@@ -29,7 +29,7 @@ root="$work/$package"
 
 case "$(uname -s)" in Darwin) libraries='libcamp.dylib libwaystone.dylib' ;; *) libraries='libcamp.so libwaystone.so' ;; esac
 for file in bin/campc bin/camp-lsp bin/camp-dap bin/campc.stamp $(printf 'bin/%s ' $libraries) lib/std/std.wir VERSION LICENSE TRADEMARKS.md README.md \
-	extras/add-to-path.sh extras/editors/README.md extras/editors/vscode/vscode-camp.vsix; do
+	extras/addpath.sh extras/editors/README.md extras/editors/vscode/vscode-camp.vsix; do
 	[ -f "$root/$file" ] || fail "missing $file"
 done
 

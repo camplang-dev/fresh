@@ -43,8 +43,7 @@ carries. `campc` finds it beside its own `bin` folder, so no environment variabl
 from the C compiler, and `build.bat` from the developer prompt. `make CC="gcc -m32"` builds the 32-bit tools on 64-bit
 Linux.
 
-To put `bin` on your path, run `extras/add-to-path.sh`, or on Windows
-`powershell -ExecutionPolicy Bypass -File extras\add-to-path.ps1`.
+To put `bin` on your path, run `extras/addpath.sh`, or on Windows `extras\addpath.cmd`.
 
 ## Build a clone
 

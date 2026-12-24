@@ -9,8 +9,8 @@ the platform.
   needed. If `CAMP_HOME` is set, it wins.
 - `extras/editors/` installs editor support; see `extras/editors/README.md`.
 
-Add `bin` to your path, with `extras/add-to-path.sh` on Linux and macOS or
-`powershell -ExecutionPolicy Bypass -File extras\add-to-path.ps1` on Windows, then check the install:
+Add `bin` to your path, with `extras/addpath.sh` on Linux and macOS or
+`extras\addpath.cmd` on Windows, then check the install:
 
 ```sh
 campc --version

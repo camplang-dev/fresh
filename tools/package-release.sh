@@ -115,8 +115,8 @@ for arch in "${arches[@]}"; do
 	fi
 	"$repo_root/tools/stamp-compiler.sh" "$layout/bin/campc" "$version"
 	cp -R "$repo_root/extras/editors" "$layout/extras/editors"
-	cp "$repo_root/extras/add-to-path.sh" "$layout/extras/"
-	chmod +x "$layout/extras/add-to-path.sh"
+	cp "$repo_root/extras/addpath.sh" "$layout/extras/"
+	chmod +x "$layout/extras/addpath.sh"
 	find "$layout/extras" -name .DS_Store -delete
 	find "$layout/extras/editors" -name install.sh -exec chmod +x {} +
 	cp "$repo_root/tools/release-readme.md" "$layout/README.md"

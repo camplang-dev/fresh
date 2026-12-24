@@ -6,13 +6,13 @@ dry_run=0
 case "${1:-}" in
 	'') ;;
 	--dry-run) dry_run=1 ;;
-	*) echo "usage: add-to-path.sh [--dry-run]" >&2; exit 2 ;;
+	*) echo "usage: addpath.sh [--dry-run]" >&2; exit 2 ;;
 esac
 
 root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 bin_dir="$root/bin"
 if [ ! -f "$bin_dir/campc" ]; then
-	echo "add-to-path: there is no $bin_dir/campc. Build Camp first (see README.md). Nothing was changed." >&2
+	echo "addpath: there is no $bin_dir/campc. Build Camp first (see README.md). Nothing was changed." >&2
 	exit 1
 fi
 

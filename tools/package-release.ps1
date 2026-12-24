@@ -106,7 +106,7 @@ foreach ($current in $arches) {
 	}
 	& (Join-Path $PSScriptRoot 'stamp-compiler.ps1') -Compiler (Join-Path $layout 'bin\campc.exe') -Release $Version
 	Copy-Item -LiteralPath (Join-Path $repoRoot 'extras\editors') -Destination (Join-Path $layout 'extras\editors') -Recurse
-	Copy-Item -LiteralPath (Join-Path $repoRoot 'extras\add-to-path.ps1') -Destination (Join-Path $layout 'extras\add-to-path.ps1')
+	Copy-Item -LiteralPath (Join-Path $repoRoot 'extras\addpath.cmd') -Destination (Join-Path $layout 'extras\addpath.cmd')
 	Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'release-readme.md') -Destination (Join-Path $layout 'README.md')
 	Copy-Item -LiteralPath (Join-Path $repoRoot 'LICENSE') -Destination (Join-Path $layout 'LICENSE')
 	Copy-Item -LiteralPath (Join-Path $repoRoot 'TRADEMARKS.md') -Destination (Join-Path $layout 'TRADEMARKS.md')

@@ -132,8 +132,8 @@ It was generated from commit @COMMIT@ of the Camp repository. A C compiler is al
 - Windows: run `src\\build.bat` from a Visual Studio developer prompt.
 
 That writes the three tools to `bin/`. `lib/std/std.wir` is the standard library, which `campc` finds beside its own
-`bin` folder, so no environment variable is needed. Then add `bin` to your path with `extras/add-to-path.sh`, or on
-Windows `powershell -ExecutionPolicy Bypass -File extras\\add-to-path.ps1`. `extras/editors/` installs editor support.
+`bin` folder, so no environment variable is needed. Then add `bin` to your path with `extras/addpath.sh`, or on
+Windows `extras\\addpath.cmd`. `extras/editors/` installs editor support.
 
 `BUILDING.md` in the Camp repository says how to build a clone with these tools.
 
@@ -169,7 +169,7 @@ def assemble(trees, stage, version, commit, std_wir):
     shutil.copyfile(std_wir, os.path.join(stage, "lib", "std", "std.wir"))
     extras = os.path.join(stage, "extras")
     copy_tree(os.path.join(REPO, "extras", "editors"), os.path.join(extras, "editors"), ())
-    for name in ("add-to-path.sh", "add-to-path.ps1"):
+    for name in ("addpath.sh", "addpath.cmd"):
         shutil.copyfile(os.path.join(REPO, "extras", name), os.path.join(extras, name))
     for name in ("LICENSE", "TRADEMARKS.md"):
         shutil.copyfile(os.path.join(REPO, name), os.path.join(stage, name))
