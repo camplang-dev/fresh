@@ -80,7 +80,7 @@ try {
 	$previous = Join-Path $staging 'previous'
 	if (Test-Path -LiteralPath $InstallDir) {
 		try { [System.IO.Directory]::Move($InstallDir, $previous) }
-		catch { throw "install: could not move the earlier installation aside. Close the programs that use it (an editor's language server, for one) and run again. $_" }
+		catch { throw "install: could not move the earlier installation aside. Close the programs that use that folder and run again. $_" }
 	}
 	try { [System.IO.Directory]::Move($unpacked, $InstallDir) }
 	catch {
@@ -89,6 +89,10 @@ try {
 	}
 } finally {
 	Remove-Item -Recurse -Force -LiteralPath $staging -ErrorAction SilentlyContinue
+	# Windows moves a folder whose programs are running, but keeps their files from being deleted.
+	if (Test-Path -LiteralPath $staging) {
+		Write-Warning "a running program, such as an editor's language server, still uses the earlier installation. Close it, then delete $staging"
+	}
 }
 
 $binDir = Join-Path $InstallDir 'bin'
