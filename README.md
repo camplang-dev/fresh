@@ -13,6 +13,8 @@ The canonical architecture is tracked in the `camp/hq` repository under `plans/`
 The implementation index (`B0-self-hosting-implementation-index.md`) and the
 numbered `B1-*.md` through `B11-*.md` segment plans live there as well.
 
+[`BUILDING.md`](BUILDING.md) says how to build Camp from the C source package that each release carries.
+
 ## Layout
 
 - `docs/` — user-facing documentation suitable for publication.

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Packages a release of this host's targets on Linux or macOS; package-release.ps1 is the Windows twin. It builds the
 # host's Release tools with build-release.sh, builds the other architecture's tools with them, and writes one archive for
-# each, its SHA-256 file, the portable campc.wir and checksums.txt into the output folder.
+# each, its SHA-256 file, the portable campc.wir and checksums.txt into the output folder. On Linux it also writes the
+# C source package (package-c-source.py).
 #
 #   tools/package-release.sh --version v0.1.0 [--arch x64|x86|all] [--output-dir DIR] [--skip-build]
 #   tools/package-release.sh --checksums DIR
@@ -40,7 +41,7 @@ while [ "$#" -gt 0 ]; do
 		--output-dir) output="${2:-}"; shift 2 ;;
 		--skip-build) skip_build=1; shift ;;
 		--checksums) write_checksums "${2:?--checksums needs a folder}"; exit 0 ;;
-		-h|--help) sed -n '2,11s/^# \{0,1\}//p' "$0"; exit 0 ;;
+		-h|--help) sed -n '2,12s/^# \{0,1\}//p' "$0"; exit 0 ;;
 		*) fail "unknown option $1" ;;
 	esac
 done
@@ -124,6 +125,11 @@ for arch in "${arches[@]}"; do
 	printf '%s  %s\n' "$(hash_of "$output/$package.tar.gz")" "$package.tar.gz" > "$output/$package.tar.gz.sha256"
 	echo "package-release: $output/$package.tar.gz"
 done
+# The C source package serves every target, so one host of a release writes it.
+if [ "$os" = linux ]; then
+	python3 "$repo_root/tools/package-c-source.py" --campc "$campc" --version "$version" --output-dir "$output"
+fi
+
 # The portable image of the compiler is the same for every target.
 echo "package-release: portable campc.wir"
 # It is built apart, so that the build's own side files stay out of the release.

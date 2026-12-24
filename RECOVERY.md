@@ -43,6 +43,8 @@ replacing its compiler with the rebuilt executable.
 
 ## Build the compiler from generated C
 
+A release's C source package is built as [`BUILDING.md`](BUILDING.md) says. This section is for the `3c44da22` kit.
+
 Download `campc-c99-3c44da22.tar.gz` into the same working directory as the
 unpacked native archive. The C archive includes the compiler and the C source
 and build files for its providers, including Std and Waystone.
