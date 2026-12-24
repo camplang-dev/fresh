@@ -31,7 +31,7 @@ declaration and diagnostic projection before a consumer can query them.
 
 ## The v1 contract model (B10P.1)
 
-`design/PACKAGE_CONTRACT_DESIGN.md` fixes the package contract. This module holds the part of it that needs no file or
+This module holds the part of the package contract that needs no file or
 network: the bootstrap-compatible `versions.ini` catalog reader and version selection (highest unyanked match, yanked versions only for
 an exact locked restore), name, identity, version and hash validation, hash checks against the lock,
 the restore plan (cache, download, offline, withdrawn or changed package files), the independent Camp, API-schema and WIR-format

@@ -81,12 +81,3 @@ Camp test executable directly with its event-file argument. Runtime maintainers
 own this exception; replace it with an ordinary configurable-timeout
 `campc test --sanitize ...` invocation when the compiler exposes the required
 sanitizer and test-timeout surfaces.
-
-## Module loading contract (B9.3)
-
-The contract is [`design/MODULE_LOADING_CONTRACT.md`](../../../../design/MODULE_LOADING_CONTRACT.md).
-B9.6 adds to this module: calls through an import into the provider module, the shape and
-interface-fingerprint checks, the module name read from the image, errors that name
-consumer, provider and link name, flag formulas evaluated once for the whole link, and input-sized
-tables in place of the fixed limits (sections 5, 7 and 11). Global imports and exports
-also touch `wstn-core`, `wstn-emit` and `wstn-bind`.

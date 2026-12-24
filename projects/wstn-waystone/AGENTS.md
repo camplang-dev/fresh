@@ -11,8 +11,7 @@ active B-stage plan govern all work in this project.
 - Keep Waystone's versioning, release tooling, and public-product decisions
   independent from Camp releases.
 - Keep publishable Waystone material organized by topic under `docs/`.
-  Format decisions live in `docs/decisions/`, and shared contracts live in the
-  repository's top-level `design/` directory. Track milestones and open work in
+  Format decisions live in `docs/decisions/`. Track milestones and open work in
   `camp/hq`. Put disposable records in `tmp/`.
 - New Camp code follows `../../standards/camp-coding-style.md`;
   imported historical code need not be reformatted solely for migration.

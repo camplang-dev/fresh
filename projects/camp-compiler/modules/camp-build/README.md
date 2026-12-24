@@ -77,10 +77,3 @@ location and `SOURCE_DIRECTIVE` provenance. Options after the prelude report
 `LATE_DIRECTIVE`. Single-valued options that disagree at the pragma level report
 `CONFLICTING_PRAGMA_OPTION`. Build-file and command-line values take precedence over
 the pragmas. List options accumulate.
-
-## Module loading contract (B9.3)
-
-The contract is [`design/MODULE_LOADING_CONTRACT.md`](../../../../design/MODULE_LOADING_CONTRACT.md). This module will own, from B9.5: the graph rules for module names
-(unique names, no project-reference cycles, a flag declared once and configured at most
-once), the kind checks of `--project-reference` and `-r`, and the inputs of the build
-fingerprint (sections 3, 7 and 9). Nothing of it is implemented yet.

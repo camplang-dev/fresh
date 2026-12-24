@@ -4,8 +4,6 @@ Waystone is an independently versioned and released product hosted in the beta
 monorepo. Its implementation modules share the flat `Wstn` namespace and live
 under `modules/`; their names are build boundaries, not namespaces.
 
-The imported baseline is summarized in
-[`../../design/provenance/imports.md`](../../design/provenance/imports.md).
 Future Camp releases pin a compatible Waystone identity, but Waystone
 release/version metadata never uses a Camp release version.
 

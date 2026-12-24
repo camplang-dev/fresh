@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# PC-1, the structural portability check (plan "Portability checks"; design note PORTABLE_BUILD_OUTPUT_DESIGN.md
-# section 5). A build selects no target and a `.wir` names none, so no module that analyzes, lowers, emits or
+# PC-1, the structural portability check (portable build output).
+# A build selects no target and a `.wir` names none, so no module that analyzes, lowers, emits or
 # describes a program may refer to a selected or resolved target, a target data layout or a target fact's value.
 # The scan looks for the names below in the source of every scanned module (comments are not read) and fails on
-# any hit outside the allow-list. It also fails when `DiagnosticLayout` (design note 4.3) reaches lowering, `.wir`
+# any hit outside the allow-list. It also fails when `DiagnosticLayout` reaches lowering, `.wir`
 # emission or metadata.
 #
 # A new query of the same kind is added to NAMES in the commit that introduces it. A new allow-list entry is
@@ -24,13 +24,13 @@ scanned="camp-syntax camp-symbols camp-expansion camp-semantics camp-lowering ca
 # a "|". A name is matched as a whole word.
 #
 # `buildValues` and `requirementHoldsInBuild` are the former `configurationValues` and `requirementEnabled`
-# (design note section 3: the selected configuration's values, and a fact's value, replaced by
+# (the selected configuration's values, and a fact's value, replaced by
 # `requirementProves`). They hold the build's declared atoms and flags, where every target fact is false or
 # symbolic, never a target's value; they stay where the analysis still reads the build's flags and are forbidden
 # everywhere else. A flag is recorded as its formula and evaluated at startup against the host's target facts
 # (owner decision 4; the `camp.flags` table records the formulas for the loader). A flag whose formula names no
 # target fact is fully known at build, so the build-time analysis may read its value; a flag that names a target
-# fact is already symbolic here (design note section 3).
+# fact is already symbolic here.
 names="$(cat <<'EOF'
 ResolvedTarget||a selected or resolved target
 TargetDataLayout||a target's data layout
@@ -40,7 +40,7 @@ getPointerByteSize||a pointer size
 getPointerByteAlignment||a pointer alignment
 queryTypeSpec||a target's type specs (validity is proved from the requirement context)
 queryCallSpec||a target's call specs (the WIR carries the call-spec name)
-queryConversion||a target's conversion rules (the catalog is swept instead, design note 4.5)
+queryConversion||a target's conversion rules (the catalog is swept instead)
 configurationValues||the selected configuration's values (renamed buildValues, which holds no target fact)
 requirementEnabled||a fact's value (replaced by requirementProves)
 targetRepresentationKey||a key derived from the selected target
@@ -50,7 +50,7 @@ requirementHoldsInBuild|camp-semantics|a requirement read over the build's decla
 EOF
 )"
 
-# The allow-list: files that may name the forbidden things, with the reason (design note section 5).
+# The allow-list: files that may name the forbidden things, with the reason.
 allowed="$(cat <<'EOF'
 camp-wir/src/camp_wir_execution.camp|hands the host to the Waystone runtime; reads no fact
 EOF
@@ -103,7 +103,7 @@ for module in $layout_modules; do
 		relative="$module/src/$(basename "$file")"
 		while IFS=: read -r line name; do
 			[ -n "$name" ] || continue
-			fail "$relative:$line: \`DiagnosticLayout\` stays in diagnostics (design note 4.3)"
+			fail "$relative:$line: \`DiagnosticLayout\` stays in diagnostics"
 		done < <(hits_in 'DiagnosticLayout' "$file")
 	done
 done

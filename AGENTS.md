@@ -48,8 +48,7 @@ These instructions apply to all work under `beta/`.
 
 - Every `docs/` directory is reserved for organized, user-facing documentation
   that is suitable for publication with its owning product.
-- Keep standing contracts and provenance in `design/` and standing coding and
-  testing rules in `standards/`. Follow the approval process in `camp/hq`
+- Keep standing coding and testing rules in `standards/`. Follow the approval process in `camp/hq`
   before adding a document there.
 - Use Gitea issues, milestones, and packet boards in `camp/hq` for work lists,
   stage outcomes, findings, and agent context. Keep disposable work in ignored

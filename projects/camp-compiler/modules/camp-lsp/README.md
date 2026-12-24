@@ -10,7 +10,7 @@ JSON lines are framed as messages. `RAW TEXT` sends literal bytes with `\r`, `\n
 A `BATCH` and `END` pair delivers multiple messages in one read. `CLOCK +N` advances the test clock by N
 milliseconds and processes work due at that time. The transcript uses `${ROOT}` for the scenario directory.
 
-The design, the decisions and the order of work are in `design/LSP_DESIGN.md`. The server adapts the public Camp API
+The server adapts the public Camp API
 to the language-server protocol. Camp's `ProjectAnalysis` supplies the source queries and diagnostics.
 
 ## Shape

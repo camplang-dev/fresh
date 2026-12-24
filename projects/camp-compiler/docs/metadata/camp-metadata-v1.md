@@ -436,8 +436,7 @@ it. A reader accepts an image with no `camp.flags` set.
 
 ## `camp.package` tables
 
-`camp.package` (set tag `0x43504B47`, major 1, minor 0, preservable) makes an image a **package**
-(`design/PACKAGE_CONTRACT_DESIGN.md`): it holds the manifest a restore, a verify and a `--use` read, so a package is one
+`camp.package` (set tag `0x43504B47`, major 1, minor 0, preservable) makes an image a **package**: it holds the manifest a restore, a verify and a `--use` read, so a package is one
 `.wir` and nothing else. It is written only by `campc package`; a module built any other way has no such set, and a reader
 accepts an image without it (the image is then a module, not a package).
 

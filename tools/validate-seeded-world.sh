@@ -26,7 +26,7 @@ fi
 
 # No tracked file may name a path into a bootstrap checkout or a machine-specific home directory.
 seed_paths=(README.md)
-for directory in tools design standards projects; do
+for directory in tools standards projects; do
 	for extension in md tsv sh ps1 camp campbuild; do
 		seed_paths+=(":(glob)$directory/**/*.$extension")
 	done

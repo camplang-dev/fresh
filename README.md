@@ -18,7 +18,7 @@ numbered `B1-*.md` through `B11-*.md` segment plans live there as well.
 ## Layout
 
 - `docs/` — user-facing documentation suitable for publication.
-- `design/` holds standing contracts and provenance, and `standards/` holds coding and testing rules. Agent context lives in Gitea in `camp/hq`.
+- `standards/` holds coding and testing rules. Agent context lives in Gitea in `camp/hq`.
 - `projects/` — independently buildable Camp, Waystone, standard-library, and
   sponsored Ext projects.
 - `tools/` — repository validation, build, and test orchestration.

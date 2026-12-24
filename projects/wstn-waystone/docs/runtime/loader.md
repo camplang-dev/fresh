@@ -150,12 +150,3 @@ argument count and the same shape of result (type IDs differ per image, so shape
 value that no module owns is native code. The portable image is unchanged: a `.wir` never holds a function value
 base. `wirRuntimeUseFunctionIdValues` (internal) forces the ID form on a host that has trampolines, so tests run
 both forms.
-
-## Planned changes (B9.3)
-
-The loader will be extended, not replaced, by B9.6. The [module loading contract](../../../../design/MODULE_LOADING_CONTRACT.md)
-defines the link checks of
-its section 5.3 (the shape check and the global imports and exports are done; the module name and interface
-fingerprint checks are open), flag formulas evaluated for the whole link,
-errors that name consumer and provider, and replaces the v1 limits above with sizes taken
-from the inputs (its section 11).
