@@ -33,7 +33,7 @@ Compare `certutil`'s line with the `.sha256` file.
 
 The folder then holds the tools in `bin/` and the standard library in `lib/std/std.wir`, the layout of a release.
 `campc` finds the library beside its own `bin` folder, so no environment variable is needed. `make` chooses the target
-from the C compiler, and `build.bat` from the developer prompt. `make TARGET=linux-x86-glibc CC="gcc -m32"` builds the
+from the C compiler, and `build.bat` from the developer prompt. `make CC="gcc -m32"` builds the
 32-bit tools on 64-bit Linux.
 
 ## Build a clone

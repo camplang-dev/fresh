@@ -3,13 +3,15 @@
 # twin. It verifies the SHA-256 file beside the archive, unpacks it into an empty folder, builds it with `make` and only
 # the system's C toolchain on the path, and then builds campc from a fresh clone with the result.
 #
-#   tools/test-c-source.sh camp-TAG-c99.tar.gz
+#   tools/test-c-source.sh camp-TAG-c99.tar.gz [MAKE-VARIABLE...]
 #
+# Make variables reach the package's make, as CC="gcc -m32" does for the 32-bit tools on 64-bit Linux.
 # The clone is of the repository this script is in, at the commit that the package names.
 set -uo pipefail
 repo_root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 archive="${1:-}"
-[ -f "$archive" ] || { echo "usage: tools/test-c-source.sh camp-TAG-c99.tar.gz" >&2; exit 2; }
+[ -f "$archive" ] || { echo "usage: tools/test-c-source.sh camp-TAG-c99.tar.gz [MAKE-VARIABLE...]" >&2; exit 2; }
+shift
 archive="$(cd "$(dirname "$archive")" && pwd)/$(basename "$archive")"
 package="$(basename "$archive" .tar.gz)"
 unset CAMP_HOME
@@ -30,7 +32,7 @@ commit="$(sed -n 2p "$root/VERSION")"
 
 jobs="$(getconf _NPROCESSORS_ONLN 2> /dev/null || echo 2)"
 started=$(date +%s)
-(cd "$root" && env -i HOME="$work" PATH=/usr/bin:/bin:/usr/sbin:/sbin make -j"$jobs" > "$work/make.log" 2>&1) ||
+(cd "$root" && env -i HOME="$work" PATH=/usr/bin:/bin:/usr/sbin:/sbin make -j"$jobs" "$@" > "$work/make.log" 2>&1) ||
 	{ tail -30 "$work/make.log" >&2; stop "make failed"; }
 echo "test-c-source: built from C in $(( $(date +%s) - started ))s"
 reported="$("$root/bin/campc" --version)" || stop "the built campc does not run"
