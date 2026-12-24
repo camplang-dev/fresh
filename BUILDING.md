@@ -9,6 +9,8 @@ toolchain as generated C, `camp-TAG-c99.tar.gz`, which only a C compiler is need
 - macOS: Apple's command line tools.
 - Windows: Visual Studio with its C++ tools.
 
+Python is needed only to make the package (`tools/package-c-source.py`), not to build from it.
+
 ## Build the toolchain from C
 
 Download `camp-TAG-c99.tar.gz` and its `.sha256` file from the release, check it, and unpack it.
