@@ -65,6 +65,11 @@ campc_test() {
 	case "$build" in
 		std-lib.campbuild|camp-test-support.campbuild) [ -x "$repo_root/bin/campc" ] && tool="$repo_root/bin/campc" ;;
 	esac
+	# Some wstn-toolchain tests run the Visual Studio tools, and are skipped without them.
+	if [ "$build" = wstn-toolchain.campbuild ] && [ "${OS:-}" = Windows_NT ]; then
+		if command -v cl.exe > /dev/null 2>&1; then set -- --configure MSVC_AVAILABLE=true "$@"
+		else echo "run-tests: cl.exe is not on PATH (no Visual Studio environment); the MSVC tests are skipped" | tee -a "$log"; fi
+	fi
 	local scenario_compiler=""
 	if [ "$dir/$build" = "$modules/camp-testsuite/camp-testsuite.campbuild" ] ||
 		[ "$dir/$build" = "$modules/camp-scenarios/camp-scenarios.campbuild" ] ||

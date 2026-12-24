@@ -85,6 +85,11 @@ function Invoke-CampcTest([string]$Dir, [string]$Build, [string[]]$Options = @()
 		Write-Error "run-tests: no pinned compiler at $compiler (set CAMP_BOOTSTRAP_TOOL; TESTING.md section 7)"
 		exit 2
 	}
+	# Some wstn-toolchain tests run the Visual Studio tools, and are skipped without them.
+	if ($Build -eq 'wstn-toolchain.campbuild' -and [Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
+		if (Get-Command cl.exe -ErrorAction SilentlyContinue) { $Options = @('--configure', 'MSVC_AVAILABLE=true') + $Options }
+		else { Write-Output 'run-tests: cl.exe is not on PATH (no Visual Studio environment); the MSVC tests are skipped' }
+	}
 	# The pinned compiler builds WIR by default; unit tests run as native programs.
 	if ($compiler -eq $tool) { $Options = @(Get-NativeTargetOptions $compiler) + $Options }
 	Write-Output "+ (cd $Dir; $compiler test $Build $($Options -join ' '))"
