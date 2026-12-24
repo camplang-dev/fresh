@@ -13,7 +13,7 @@ param(
 	[string] $InstallDir = (Join-Path $env:LOCALAPPDATA 'Camp'),
 	[switch] $NoPath,
 	[string] $Repo = 'camplang-dev/fresh',
-	[ValidateSet('x64', 'x86')] [string] $Arch,
+	[string] $Arch,
 	[string] $DownloadBase = '',
 	[switch] $DryRun
 )
@@ -22,6 +22,8 @@ $ProgressPreference = 'SilentlyContinue'
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
 if (-not $Arch) { $Arch = if ([Environment]::Is64BitOperatingSystem) { 'x64' } else { 'x86' } }
+# Not a ValidateSet: the script also runs through Invoke-Expression, which rejects one on an unset parameter.
+if ($Arch -notin 'x64', 'x86') { throw "install: -Arch is x64 or x86, not $Arch" }
 if ($Version -eq 'latest') {
 	if ($DownloadBase) { throw 'install: -DownloadBase needs -Version' }
 	$releases = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases?per_page=20"
