@@ -3995,6 +3995,8 @@ Format 0.13 numbers local objects within their function. A function record store
 
 Format 0.14 lets an image define a fact: the second operand of a `FACT` predicate node, zero before, names the predicate that defines the fact, and every consumer takes that definition (see [predicates-v1.md](predicates-v1.md#defined-facts)). Both readers accept exactly 0.14; old images must be rebuilt, without a compatibility path. An image that defines no fact differs only in the version.
 
+Format 0.15 gives two more bits of the `flags` column of the Camp compiler's `camp.flags` metadata a meaning: 2 for a flag the module's code holds the value of, and 4 for a flag only its declaring module configures (see the Camp compiler's `camp-metadata-v1.md`). Both readers accept exactly 0.15; old images must be rebuilt, without a compatibility path. An image whose flags have neither differs only in the version.
+
 ## 48.2 Feature declarations
 
 Modules declare required and optional features. A consumer must reject an unknown required feature before executing or compiling the module.

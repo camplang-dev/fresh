@@ -425,8 +425,11 @@ Rows are in declaration order, and `ordinal` is the row's index. The three formu
 `false`, an atom (a flag name), `!x`, `(a && b)`, `(a || b)` and `(a ^ b)`. `default_formula` is the declared default;
 `configured_formula` is the configured value, empty when no `configure` named the flag (and then `configuring_module` is
 empty too); `active_formula` is the formula the build resolved, which is already substituted into WIR predicates. Bit 0
-of `flags` (`CAMP_FLAGS_CONFIGURED`) is set when a configuration named the flag. `declaring_module` and
-`configuring_module` are module names, which the loader uses to report a duplicate flag by the modules involved.
+of `flags` (`CAMP_FLAGS_CONFIGURED`) is set when a configuration named the flag. Bit 1 (`CAMP_FLAGS_FOLDED`) is set
+when the flag chose a type or a length as the module was compiled, so the module's code holds its value. Bit 2
+(`CAMP_FLAGS_FIXED`) is set when the declaring module configures the flag itself. A C tree written from the image refuses
+a definition of a flag with either bit. `declaring_module` and `configuring_module` are module names, which the loader
+uses to report a duplicate flag by the modules involved.
 
 The interface fingerprint includes the rows, so changing a flag's value changes the fingerprint of a module that records
 it. A reader accepts an image with no `camp.flags` set.
