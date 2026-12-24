@@ -39,7 +39,7 @@ else {
     $campLsp = $null
 }
 if (-not (Test-Path $vsix)) {
-    $sourceVsix = Join-Path $scriptDir "..\..\vscode-camp\vscode-camp-0.16.0.vsix"
+    $sourceVsix = Join-Path $scriptDir "..\..\vscode-camp\vscode-camp-0.16.1.vsix"
     if (Test-Path $sourceVsix) {
         $vsix = $sourceVsix
     }

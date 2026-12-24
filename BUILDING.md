@@ -26,17 +26,17 @@ Download `camp-TAG-c99.tar.gz` and its `.sha256` file from the release, check it
 On Linux and macOS:
 
 ```sh
-sha256sum -c camp-v0.16.0-c99.tar.gz.sha256     # macOS: shasum -a 256 -c
-tar -xzf camp-v0.16.0-c99.tar.gz
-make -C camp-v0.16.0-c99/src -j8
+sha256sum -c camp-v0.16.1-c99.tar.gz.sha256     # macOS: shasum -a 256 -c
+tar -xzf camp-v0.16.1-c99.tar.gz
+make -C camp-v0.16.1-c99/src -j8
 ```
 
 On Windows, from a Visual Studio developer prompt:
 
 ```bat
-certutil -hashfile camp-v0.16.0-c99.tar.gz SHA256
-tar -xzf camp-v0.16.0-c99.tar.gz
-camp-v0.16.0-c99\src\build.bat
+certutil -hashfile camp-v0.16.1-c99.tar.gz SHA256
+tar -xzf camp-v0.16.1-c99.tar.gz
+camp-v0.16.1-c99\src\build.bat
 ```
 
 Compare `certutil`'s line with the `.sha256` file.
@@ -54,7 +54,7 @@ In a clone of the Camp repository, check out the commit that the release's `VERS
 build with the `campc` you just built:
 
 ```sh
-camp="$PWD/camp-v0.16.0-c99/bin/campc"
+camp="$PWD/camp-v0.16.1-c99/bin/campc"
 cd fresh/projects/camp-compiler/modules/campc
 "$camp" build campc.campbuild --target host --profile RELEASE
 ```
