@@ -1,7 +1,7 @@
 # Building Camp from source
 
 Camp is written in Camp, so building it from a clone needs a `campc` to start with. **To build `master` you need the
-pinned compiler or a later one:** tag `pin/2026-12-23` (Fresh `a239ce401`), built as `TESTING.md` section 7 says. From
+pinned compiler or a later one:** tag `pin/2026-12-23` (Fresh `cb8988b0f`), built as `TESTING.md` section 7 says. From
 Camp's first release on, you need that release or a later one, or its C release built with a C compiler. This line moves
 whenever the pin does.
 
