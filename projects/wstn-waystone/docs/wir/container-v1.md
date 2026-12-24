@@ -11,7 +11,7 @@ Producer order is the canonical v1 section order. Padding is zero. The 32-byte
 content hash is SHA-256 over the complete image with bytes 60–91 treated as
 zero, together with the payload of the optional fixed-size `BUILD_RECORD` section below.
 The flags field, directory, padding, and all other section bytes remain in the
-hash domain. This producer and both reader paths use format 0.13. Other format versions are rejected;
+hash domain. This producer and both reader paths use format 0.14. Other format versions are rejected;
 there is no compatibility reader for the former inline function-signature records or build-record-free hash domain. An unknown
 required feature or required section, or a record size a section's kind does not
 allow, rejects the image; an unknown optional section is ignored by an

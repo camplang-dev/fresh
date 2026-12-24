@@ -3993,6 +3993,8 @@ Format 0.12 adds the register bank prefix (section 20.7). A function record stor
 
 Format 0.13 numbers local objects within their function. A function record stores the row of its first local object at offset 28 and its count of local objects at offset 32, a `LOCAL_OBJECTS` row stores the object's number within its function in its `LocalObjectId` field, and the operand of `ADDR.LOCAL`, `LOAD.LOCAL`, `STORE.LOCAL` and `OBJECT.ZERO` is that number, so the 65535 limit applies to each function and not to the module. Both readers accept exactly 0.13; old images must be rebuilt, without a compatibility path. A module whose functions are numbered the same either way, because only one function has local objects, differs only in the version.
 
+Format 0.14 lets an image define a fact: the second operand of a `FACT` predicate node, zero before, names the predicate that defines the fact, and every consumer takes that definition (see [predicates-v1.md](predicates-v1.md#defined-facts)). Both readers accept exactly 0.14; old images must be rebuilt, without a compatibility path. An image that defines no fact differs only in the version.
+
 ## 48.2 Feature declarations
 
 Modules declare required and optional features. A consumer must reject an unknown required feature before executing or compiling the module.

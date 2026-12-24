@@ -36,8 +36,9 @@ for entities without an explicit condition.
 | 8 | 4 | second operand |
 
 Opcodes are 1 `TRUE`, 2 `FALSE`, 3 `FACT`, 4 `NOT`, 5 `AND`, and 6 `OR`.
-Constants have zero operands. `FACT` has a nonzero fact ID and zero second
-operand. `NOT` has one nonzero predicate operand and zero second operand. Binary
+Constants have zero operands. `FACT` has a nonzero fact ID. Its second operand is
+zero for a fact that the selection supplies, or the ID of the predicate that
+defines the fact in this image (format 0.14). `NOT` has one nonzero predicate operand and zero second operand. Binary
 nodes have two nonzero predicate operands. Every predicate operand must be less
 than the current node ID, making the graph topologically ordered and acyclic.
 Binary operands appear in ascending ID order.
@@ -47,6 +48,16 @@ and applies constant identity/annihilator rules, idempotence, and double
 negation. General Boolean minimization is not part of canonicalization. A
 producer emits only its canonical builder result; padding and reserved bytes are
 zero.
+
+## Defined facts
+
+A `FACT` node with a nonzero second operand is a fact that the image defines,
+for example a source language's build option whose value follows from target
+facts. The node holds where its definition holds. A consumer takes the
+definition and ignores any assignment for the fact ID, so no consumer can read
+such a fact as false for want of a value. The definition is an earlier node, and
+a proof follows it instead of counting the fact. The node still names the fact,
+so a tool can tell which fact the producer asked about.
 
 ## Evaluation
 
