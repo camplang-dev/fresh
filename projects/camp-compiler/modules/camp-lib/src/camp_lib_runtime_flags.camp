@@ -1,0 +1,399 @@
+namespace Camp;
+
+// An image names each open flag as a fact that it defines with its build's value. Before the images of a program are
+// linked, this settles one value per flag from what every image records and what the command line gives.
+
+/// One flag of the program, as the image that declares it records it.
+struct ProjectRuntimeFlag
+{
+	const byte[] name;
+	const byte[] defaultFormula;
+	const byte[] declaringModule;
+	bool declared;
+	bool value;
+}
+
+/// One configuration of a flag: an image's record of it, or a `-c` of this run.
+struct ProjectRuntimeSetting
+{
+	uint flag;
+	/// The formula as an image records it, or the whole `NAME=EXPRESSION` of a `-c`.
+	const byte[] formula;
+	const byte[] module;
+	bool fromRun;
+}
+
+struct ProjectRuntimeFlagSet
+{
+	escaped CampMetadataAccess* accesses;
+	uint accessCount;
+	fixed ProjectRuntimeFlag[CONFIGURATION_MAX_FLAGS] flags;
+	uint flagCount;
+	fixed ProjectRuntimeSetting[CONFIGURATION_MAX_DEFINITIONS] settings;
+	uint settingCount;
+}
+
+bool projectRuntimeBytesMatch(const byte[] left, const byte[] right)
+{
+	if (left.length != right.length)
+		return false;
+	for (nuint index = 0; index < left.length; index++)
+		if (left[index] != right[index])
+			return false;
+	return true;
+}
+
+scoped(bytes) const char[] projectRuntimeText(const byte[] bytes)
+	=> { .elements = (const char*)bytes.elements, .length = bytes.length };
+
+uint findProjectRuntimeFlag(ProjectRuntimeFlagSet* set, const byte[] name)
+{
+	for (uint index = 0; index < set.flagCount; index++)
+		if (projectRuntimeBytesMatch(set.flags[index].name, name))
+			return index;
+	return uint.MAX;
+}
+
+void reportProjectFlagProblem(PortableFileProblemSink report, const char[] path, escaped string detail, within allocator)
+{
+	finally delete detail;
+	if (report != default && detail != null)
+		report(PortableFileProblem.CONFIGURATION, path, detail);
+}
+
+/// Gives every image of [inputs] the settled value of each flag it names. A program whose images all carry the values
+/// of their own build, run without `-c`, is left as it is.
+internal OperationStatus settleProjectRuntimeFlags(Table<ProjectRuntimeInput>* inputs, ResolvedTarget* target,
+	const string[] configurations, const char[] path, PortableFileProblemSink report, within allocator)
+{
+	ProjectRuntimeFlagSet* set = new ProjectRuntimeFlagSet() finally delete;
+	CampMetadataAccess* accesses = new CampMetadataAccess[inputs.count] {}.elements;
+	finally delete accesses;
+	if (set == null || accesses == null)
+		return RESOURCE_LIMIT;
+	set.accesses = accesses;
+	bool needed = configurations.length != 0;
+	for (uint index = 0; index < inputs.count; index++)
+	{
+		OperationStatus opened = openCampMetadataAccess(inputs.at(index).image, false, out accesses[index], false);
+		set.accessCount = index + 1;
+		if (opened != OK)
+			continue;
+		OperationStatus collected = collectProjectRuntimeFlags(set, &accesses[index].reader, &needed, path, report);
+		if (collected != OK)
+		{
+			releaseProjectRuntimeFlagAccesses(set);
+			return collected;
+		}
+	}
+	finally releaseProjectRuntimeFlagAccesses(set);
+	if (!needed)
+		return OK;
+	for (nuint index = 0; index < configurations.length; index++)
+	{
+		const char[] given = configurations[index];
+		nuint equals = 0;
+		while (equals < given.length && given[equals] != '=')
+			equals++;
+		const byte[] name = { .elements = (const byte*)given.elements, .length = equals };
+		uint flag = findProjectRuntimeFlag(set, name);
+		if (flag == uint.MAX)
+		{
+			reportProjectFlagProblem(report, path,
+				new $"no module of this program declares the configuration flag '{given[..equals]}'");
+			return INVALID_ARGUMENT;
+		}
+		if (set.settingCount == set.settings.length)
+			return RESOURCE_LIMIT;
+		set.settings[set.settingCount++] = { flag, { .elements = (const byte*)given.elements, .length = given.length },
+			default, true };
+	}
+	return applyProjectRuntimeFlags(set, inputs, target, path, report);
+}
+
+void releaseProjectRuntimeFlagAccesses(ProjectRuntimeFlagSet* set, within allocator)
+{
+	for (uint index = 0; index < set.accessCount; index++)
+		set.accesses[index].release();
+	set.accessCount = 0;
+}
+
+// Adds one image's flag rows. [needed] is set when some image records a value that another image may not hold: a
+// configuration from outside the declaring module, or two different values of one flag.
+OperationStatus collectProjectRuntimeFlags(ProjectRuntimeFlagSet* set, CampMetadataReader* reader, bool* needed,
+	const char[] path, PortableFileProblemSink report, within allocator)
+{
+	const byte[] identity;
+	if (!reader.getIdentity(out identity))
+		identity = default;
+	uint count = reader.getFlagCount();
+	for (uint row = 1; row <= count; row++)
+	{
+		CampMetadataFlagView view = default;
+		if (!reader.flagAt(row, out view))
+			return INCOMPATIBLE;
+		uint flag = findProjectRuntimeFlag(set, view.getName());
+		if (flag == uint.MAX)
+		{
+			if (set.flagCount == set.flags.length)
+				return RESOURCE_LIMIT;
+			flag = set.flagCount++;
+			set.flags[flag] = { view.getName(), view.getDefaultFormula(), view.getDeclaringModule(), false, false };
+		}
+		else
+		{
+			ProjectRuntimeFlag* known = &set.flags[flag];
+			if (view.getDeclaringModule().length != 0 && known.declaringModule.length != 0
+				&& !projectRuntimeBytesMatch(view.getDeclaringModule(), known.declaringModule))
+			{
+				reportProjectFlagProblem(report, path, new $"modules '{projectRuntimeText(known.declaringModule)}' and '{projectRuntimeText(view.getDeclaringModule())}' both declare the configuration flag '{projectRuntimeText(known.name)}'");
+				return INCOMPATIBLE;
+			}
+			if (!projectRuntimeBytesMatch(view.getDefaultFormula(), known.defaultFormula))
+				*needed = true;
+		}
+		// The declaring module's own row is the authority for the default.
+		if (!set.flags[flag].declared && projectRuntimeBytesMatch(identity, view.getDeclaringModule()))
+		{
+			set.flags[flag].declared = true;
+			set.flags[flag].defaultFormula = view.getDefaultFormula();
+			set.flags[flag].declaringModule = view.getDeclaringModule();
+		}
+		if (!view.isConfigured())
+			continue;
+		if (!projectRuntimeBytesMatch(view.getConfiguringModule(), view.getDeclaringModule()))
+			*needed = true;
+		bool recorded = false;
+		for (uint index = 0; index < set.settingCount; index++)
+			recorded = recorded || (set.settings[index].flag == flag
+				&& projectRuntimeBytesMatch(set.settings[index].formula, view.getConfiguredFormula())
+				&& projectRuntimeBytesMatch(set.settings[index].module, view.getConfiguringModule()));
+		if (recorded)
+			continue;
+		if (set.settingCount == set.settings.length)
+			return RESOURCE_LIMIT;
+		set.settings[set.settingCount++] = { flag, view.getConfiguredFormula(), view.getConfiguringModule(), false };
+	}
+	return OK;
+}
+
+// Resolves the program's flags with [chosen] as one setting of its flag, and every other flag with its first setting.
+ResolvedConfiguration* resolveProjectRuntimeSettings(ProjectRuntimeFlagSet* set,
+	ConfigurationImportedAtomInput[] atoms, uint chosen, within allocator)
+{
+	ConfigurationDefinitionInput[] definitions = new ConfigurationDefinitionInput[set.flagCount * 2] {} finally delete;
+	nuint capacity = 1;
+	for (uint index = 0; index < set.flagCount; index++)
+		capacity += 2 * (set.flags[index].name.length + 8) + set.flags[index].defaultFormula.length;
+	for (uint index = 0; index < set.settingCount; index++)
+		capacity += set.settings[index].formula.length;
+	char[] text = new char[capacity] finally delete;
+	if (definitions.elements == null || text.elements == null)
+		return null;
+	uint count = 0;
+	nuint cursor = 0;
+	for (uint flag = 0; flag < set.flagCount; flag++)
+	{
+		definitions[count++] = { .kind = ConfigurationDefinitionKind.DECLARE,
+			.value = appendCampMetadataConfigurationDefinition(text, &cursor, set.flags[flag].name,
+				set.flags[flag].defaultFormula),
+			.scope = (ModuleId)(flag + 1), .location = { .document = (DocumentId)(flag + 1) },
+			.provenance = ConfigurationProvenance.BUILD_DIRECTIVE };
+		uint setting = chosen < set.settingCount && set.settings[chosen].flag == flag ? chosen : uint.MAX;
+		for (uint index = 0; setting == uint.MAX && index < set.settingCount; index++)
+			if (set.settings[index].flag == flag)
+				setting = index;
+		if (setting == uint.MAX)
+			continue;
+		const char[] definition = set.settings[setting].fromRun ? projectRuntimeText(set.settings[setting].formula)
+			: appendCampMetadataConfigurationDefinition(text, &cursor, set.flags[flag].name, set.settings[setting].formula);
+		definitions[count++] = { .kind = ConfigurationDefinitionKind.CONFIGURE, .value = definition,
+			.provenance = ConfigurationProvenance.COMMAND_LINE };
+	}
+	ConfigurationResolveResult resolved = resolveConfiguration(definitions[..count], atoms);
+	return resolved.succeeded() ? resolved.configuration : null;
+}
+
+uint findProjectRuntimeFlagIndex(ResolvedConfiguration* configuration, const char[] name)
+{
+	for (uint index = 0; index < configuration.getFlagCount(); index++)
+		if (configuration.getFlagName(index).compareTo(name) == 0)
+			return index;
+	return uint.MAX;
+}
+
+// Marks the target facts that the formulas of [configuration] name.
+void markProjectRuntimeFacts(ResolvedConfiguration* configuration, ConfigurationAtomValueInput[] values, bool[] named)
+{
+	for (uint formula = 1; formula <= configuration.getFormulaCount(); formula++)
+	{
+		ConfigurationFormulaDescriptor node = configuration.getFormula(formula);
+		if (node.kind != ConfigurationFormulaKind.ATOM)
+			continue;
+		for (nuint fact = 0; fact < values.length; fact++)
+			if (values[fact].name.compareTo(node.atom[..node.atomLength]) == 0)
+				named[fact] = true;
+	}
+}
+
+// Reports whether flag [name] has the same value in both configurations under every assignment of the target facts
+// their formulas name. False also when there are more facts than this enumerates.
+bool projectRuntimeSettingsAgree(ResolvedConfiguration* left, ResolvedConfiguration* right, const char[] name,
+	ConfigurationAtomValueInput[] values)
+{
+	fixed bool[512] named = default;
+	if (values.length > named.length)
+		return false;
+	markProjectRuntimeFacts(left, values, named[..values.length]);
+	markProjectRuntimeFacts(right, values, named[..values.length]);
+	fixed uint[16] facts = default;
+	uint factCount = 0;
+	for (uint fact = 0; fact < (uint)values.length; fact++)
+	{
+		values[fact].enabled = false;
+		if (!named[fact])
+			continue;
+		if (factCount == facts.length)
+			return false;
+		facts[factCount++] = fact;
+	}
+	uint leftFlag = findProjectRuntimeFlagIndex(left, name);
+	uint rightFlag = findProjectRuntimeFlagIndex(right, name);
+	for (uint assignment = 0; assignment < (1u << factCount); assignment++)
+	{
+		for (uint index = 0; index < factCount; index++)
+			values[facts[index]].enabled = (assignment & (1u << index)) != 0;
+		bool first;
+		bool second;
+		if (!left.evaluateFlag(leftFlag, values, out first) || !right.evaluateFlag(rightFlag, values, out second)
+			|| first != second)
+			return false;
+	}
+	return true;
+}
+
+scoped(set) const char[] describeProjectRuntimeSource(ProjectRuntimeFlagSet* set, uint setting, char[] text)
+{
+	ProjectRuntimeSetting* value = &set.settings[setting];
+	if (value.fromRun)
+		return "'-c' on this run";
+	if (value.module.length == 0)
+		return "the command line that built the program";
+	const char[] lead = "module '";
+	nuint length = 0;
+	for (nuint index = 0; index < lead.length; index++)
+		text[length++] = lead[index];
+	for (nuint index = 0; index < value.module.length && length + 1 < text.length; index++)
+		text[length++] = (char)value.module[index];
+	text[length++] = '\'';
+	return text[..length];
+}
+
+// The formula of one setting as a message shows it.
+scoped(set) const char[] describeProjectRuntimeFormula(ProjectRuntimeFlagSet* set, uint setting)
+{
+	const char[] formula = projectRuntimeText(set.settings[setting].formula);
+	if (set.settings[setting].fromRun)
+	{
+		nuint equals = 0;
+		while (equals < formula.length && formula[equals] != '=')
+			equals++;
+		return equals < formula.length ? formula[equals + 1..] : "true";
+	}
+	return formula.compareTo("TRUE") == 0 ? "true" : formula.compareTo("FALSE") == 0 ? "false" : formula;
+}
+
+OperationStatus applyProjectRuntimeFlags(ProjectRuntimeFlagSet* set, Table<ProjectRuntimeInput>* inputs,
+	ResolvedTarget* target, const char[] path, PortableFileProblemSink report, within allocator)
+{
+	if (set.flagCount == 0)
+		return OK;
+	TargetCatalog* catalog = target.getCatalog();
+	uint factCount = catalog.getFactCount();
+	ConfigurationImportedAtomInput[] atoms = new ConfigurationImportedAtomInput[factCount] {} finally delete;
+	ConfigurationAtomValueInput[] values = new ConfigurationAtomValueInput[factCount] {} finally delete;
+	TargetFactDescriptor[] facts = new TargetFactDescriptor[factCount] {} finally delete;
+	if (atoms.elements == null || values.elements == null || facts.elements == null)
+		return RESOURCE_LIMIT;
+	for (uint index = 0; index < factCount; index++)
+	{
+		if (!catalog.getFact(index, out facts[index]))
+			return FAILED;
+		const char[] name = facts[index].name.characters[..facts[index].name.length];
+		atoms[index] = (escaped ConfigurationImportedAtomInput){ name };
+		values[index] = (escaped ConfigurationAtomValueInput){ name, false };
+	}
+	ResolvedConfiguration* settled = resolveProjectRuntimeSettings(set, atoms, uint.MAX);
+	finally releaseResolvedConfiguration(settled);
+	if (settled == null)
+	{
+		reportProjectFlagProblem(report, path,
+			new $"the program's flags cannot be given these values; a '-c' formula may name only flags of the program and target facts");
+		return INVALID_ARGUMENT;
+	}
+	// Two settings of one flag must be the same formula in effect, not merely equal on this machine.
+	for (uint later = 0; later < set.settingCount; later++)
+	{
+		uint first = uint.MAX;
+		for (uint index = 0; first == uint.MAX && index < later; index++)
+			if (set.settings[index].flag == set.settings[later].flag)
+				first = index;
+		if (first == uint.MAX)
+			continue;
+		ResolvedConfiguration* other = resolveProjectRuntimeSettings(set, atoms, later);
+		finally releaseResolvedConfiguration(other);
+		const char[] name = projectRuntimeText(set.flags[set.settings[later].flag].name);
+		if (other != null && projectRuntimeSettingsAgree(settled, other, name, values))
+			continue;
+		fixed char[300] firstText = default;
+		fixed char[300] laterText = default;
+		reportProjectFlagProblem(report, path, new $"the configuration flag '{name}' has two values: {describeProjectRuntimeSource(set, first, firstText[..])} sets '{describeProjectRuntimeFormula(set, first)}' and {describeProjectRuntimeSource(set, later, laterText[..])} sets '{describeProjectRuntimeFormula(set, later)}'. A program has one value for each flag");
+		return INVALID_ARGUMENT;
+	}
+	for (uint index = 0; index < factCount; index++)
+		values[index].enabled = target.isFactEnabled(values[index].name);
+	for (uint flag = 0; flag < set.flagCount; flag++)
+		if (!settled.evaluateFlag(findProjectRuntimeFlagIndex(settled, projectRuntimeText(set.flags[flag].name)),
+				values, out set.flags[flag].value))
+			return INCOMPATIBLE;
+	// An image that chose a type by a flag holds that value in its code.
+	for (uint input = 0; input < set.accessCount; input++)
+	{
+		CampMetadataReader* reader = &set.accesses[input].reader;
+		uint count = set.accesses[input].metadata == null ? 0 : reader.getFlagCount();
+		for (uint row = 1; row <= count; row++)
+		{
+			CampMetadataFlagView view = default;
+			if (!reader.flagAt(row, out view) || !view.isFolded())
+				continue;
+			uint flag = findProjectRuntimeFlag(set, view.getName());
+			const byte[] held = view.getActiveFormula();
+			const char[] formula = held.length == 4 && held[0] == 'T' ? "true"
+				: held.length == 5 && held[0] == 'F' ? "false" : projectRuntimeText(held);
+			bool value;
+			if (!settled.evaluateExpression(formula, values, out value) || value == set.flags[flag].value)
+				continue;
+			const byte[] identity;
+			if (!reader.getIdentity(out identity))
+				identity = default;
+			const char[] name = projectRuntimeText(set.flags[flag].name);
+			reportProjectFlagProblem(report, path, new $"the configuration flag '{name}' is built into module '{projectRuntimeText(identity)}' as {value ? "true" : "false"}, because it chooses a type there. Rebuild the program with -c {name}={set.flags[flag].value ? "true" : "false"}");
+			return INVALID_ARGUMENT;
+		}
+	}
+	for (uint input = 0; input < inputs.count; input++)
+	{
+		ProjectRuntimeInput* kept = inputs.at(input);
+		for (nuint index = 0; index < kept.facts.length; index++)
+		{
+			fixed char[128] name;
+			uint length;
+			if (!kept.image.copyFactName((uint)index, name[..], out length))
+				return INCOMPATIBLE;
+			uint flag = findProjectRuntimeFlag(set, { .elements = (const byte*)name.elements, .length = length });
+			if (flag != uint.MAX)
+				kept.facts[index] = { (uint)index + 1, set.flags[flag].value, true };
+		}
+	}
+	return OK;
+}
