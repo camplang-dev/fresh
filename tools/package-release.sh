@@ -124,9 +124,12 @@ for arch in "${arches[@]}"; do
 	printf '%s  %s\n' "$(hash_of "$output/$package.tar.gz")" "$package.tar.gz" > "$output/$package.tar.gz.sha256"
 	echo "package-release: $output/$package.tar.gz"
 done
-rm -rf "$work"
-
 # The portable image of the compiler is the same for every target.
 echo "package-release: portable campc.wir"
-(cd "$modules/campc" && env -u CAMP_HOME "$campc" build campc.campbuild --profile RELEASE -o "$output/campc.wir")
+# It is built apart, so that the build's own side files stay out of the release.
+rm -rf "$work"
+mkdir -p "$work"
+(cd "$modules/campc" && env -u CAMP_HOME "$campc" build campc.campbuild --profile RELEASE -o "$work/campc.wir")
+cp "$work/campc.wir" "$output/campc.wir"
+rm -rf "$work"
 write_checksums "$output"

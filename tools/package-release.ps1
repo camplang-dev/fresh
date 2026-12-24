@@ -115,9 +115,12 @@ foreach ($current in $arches) {
 	[System.IO.File]::WriteAllText("$archive.sha256", "$(Get-Sha256 $archive)  $package.zip`n", $utf8)
 	Write-Output "package-release: $archive"
 }
-if (Test-Path -LiteralPath $work) { Remove-Item -Recurse -Force -LiteralPath $work }
-
 # The portable image of the compiler is the same for every target.
 Write-Output 'package-release: portable campc.wir'
-Invoke-In (Join-Path $modules 'campc') { & $campc build campc.campbuild --profile RELEASE -o (Join-Path $OutputDir 'campc.wir') } 'the portable campc.wir build'
+# It is built apart, so that the build's own side files stay out of the release.
+if (Test-Path -LiteralPath $work) { Remove-Item -Recurse -Force -LiteralPath $work }
+New-Item -ItemType Directory -Force -Path $work | Out-Null
+Invoke-In (Join-Path $modules 'campc') { & $campc build campc.campbuild --profile RELEASE -o (Join-Path $work 'campc.wir') } 'the portable campc.wir build'
+Copy-Item -LiteralPath (Join-Path $work 'campc.wir') -Destination (Join-Path $OutputDir 'campc.wir') -Force
+Remove-Item -Recurse -Force -LiteralPath $work
 Write-Checksums $OutputDir
