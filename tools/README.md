@@ -1,4 +1,4 @@
-# Fresh tools
+# Repository tools
 
 Scripts with both a shell and a PowerShell entry point are listed together. Keep tool
 output in the repository's ignored build directories or in `tmp/<tool-name>/`.
@@ -9,8 +9,8 @@ Fixture runners build copies under their own `tmp/` directory. See
 
 | Tool | Who runs it and when | Why it needs a tool | When to revisit |
 | --- | --- | --- | --- |
-| `cross-compile-check.sh` | Compiler maintainers check at gates that Bootstrap still builds Fresh and the shared library. The test scripts call it. | Builds a scratch copy of the committed tree with a separate compiler installation. A library test cannot run another compiler's build. | At Bootstrap's end of life. |
-| `native-target.sh`, `native-target.ps1` | The build and test scripts add `--target host` for a Fresh compiler. | Asks the compiler's own help, so one script works with a Fresh pin and with Bootstrap. | At Bootstrap's end of life. |
+| `cross-compile-check.sh` | Compiler maintainers check that Bootstrap, the earlier Camp compiler for .NET, still builds Camp and the standard library. The test scripts call it. | Builds a scratch copy of the committed tree with a separate compiler installation. A library test cannot run another compiler's build. | At Bootstrap's end of life. |
+| `native-target.sh`, `native-target.ps1` | The build and test scripts add `--target host` for a compiler that needs it. | Asks the compiler's own help, so one script works with the pinned compiler and with Bootstrap. | At Bootstrap's end of life. |
 | `../install.sh`, `../install.ps1` | Users install a published release; the publish workflow runs them on each platform. | Downloads a release's archive, checks its SHA-256, installs it and adds it to the path. No Camp program is there to do it before the install. | When a system package manager owns installing Camp. |
 | `build-debug.sh`, `build-debug.ps1` | Compiler maintainers build modules in dependency order for local development. | Orchestrates several builds and configures the Debug compiler's library lookup. A single compiler invocation builds only its selected projects. | When a build entry point handles both the project graph and Debug installation. |
 | `build-release.sh`, `build-release.ps1` | Compiler maintainers promote a committed tree to an installation. | Builds, stages and smoke-tests the compiler, library and servers before replacing installed artifacts. The build command alone has no promotion step. | When the release orchestrator can stage and verify the complete installation. |
@@ -20,7 +20,9 @@ Fixture runners build copies under their own `tmp/` directory. See
 | `test-c-source.sh`, `test-c-source.ps1` | The release workflows and maintainers check that the C source package builds. | Builds the package with only the C toolchain and builds a clone with the result. A test project can't run `make` on a fresh package. | When the Camp harness can build and drive an unpacked source package. |
 | `release-readme.md` | `package-release` and `package-c-source.py` copy it into every release download as `README.md`. | The repository's own README is for developers of the compiler. | When the public documentation has a page for an installed release. |
 | `stamp-compiler.sh`, `stamp-compiler.ps1` | Debug and Release builds stamp each compiler they produce. | Gets build identity from Git and the executable on disk outside the compiler. Tests can read the stamp but cannot create the identity. | When build publication writes the identity itself. |
-| `run-tests.sh`, `run-tests.ps1` | Maintainers run targeted checks during development and orchestrate full gates when directed. | Selects project-level runs and gate checks, including scenarios that compile and run separate C clients, and records combined output. A single Camp test cannot orchestrate repository-wide selections. | When the Camp runner can select and report these repository-wide checks directly. |
+| `camp-runtime.sh`, `camp-runtime.ps1` | The build and packaging scripts source them. | Copies the Camp and Waystone libraries that a compiler loads into the folder beside it. | When a build stages its own runtime libraries. |
+| `find-bash.ps1` | `validate.ps1` and `run-tests.ps1` source it. | Finds the Bash that runs the POSIX checks on Windows: `CAMP_BASH`, then Git for Windows, then the path. | When no check on Windows needs Bash. |
+| `run-tests.sh`, `run-tests.ps1` | Maintainers run targeted checks during development, and the full `gate` for a release. | Selects project-level runs and gate checks, including scenarios that compile and run separate C clients, and records combined output. A single Camp test cannot orchestrate repository-wide selections. | When the Camp runner can select and report these repository-wide checks directly. |
 | `accept.sh` | Test authors review and accept actual output for explicitly named golden or scenario IDs. | Updating tracked expectations is a separate authoring action. The test runner writes actual output for review. | When the testsuite supports reviewing and accepting selected outputs. |
 | `validate.sh`, `validate.ps1` | Maintainers and the test gate run repository checks before merging. | Coordinates checks spanning project manifests, generated files and sources across modules. An `@test` sees one built test project. | When a repository check command covers the same checks on each host. |
 | `validate-structure.sh` | Validation checks the production module graph and source inclusion boundaries. | Reads build files across the tracked tree and rejects graph and ownership errors that can precede a successful build. | When the build model can validate the whole repository's graph and inclusion policy. |
@@ -45,7 +47,7 @@ Fixture runners build copies under their own `tmp/` directory. See
 `run-tests.sh` and its PowerShell twin select `golden`, `scenario`, `module`,
 `changed`, `cross` or `gate`. They print the selected test command and
 one line per group and keep the run log in `tmp/run-tests/`. Language goldens
-and scenarios in `camp-scenarios` use the installed Fresh compiler. Builds and
+and scenarios in `camp-scenarios` use the installed compiler. Builds and
 other unit tests use the pinned compiler
 ([TESTING.md section 7](../TESTING.md#7-running-tests)): `CAMP_BOOTSTRAP_TOOL`,
 the first line of the ignored `local/bootstrap-tool` and then `PATH`.
@@ -53,7 +55,7 @@ the first line of the ignored `local/bootstrap-tool` and then `PATH`.
 `accept.sh ID...` shows the diff and copies actual to expected for the named
 golden or scenario IDs. See [the language golden workflow](../TESTING.md#3-language-goldens).
 
-`cross-compile-check.sh [BOOTSTRAP_CAMPC]` checks that Bootstrap still builds Fresh and the shared standard
+`cross-compile-check.sh [BOOTSTRAP_CAMPC]` checks that Bootstrap still builds Camp and the standard
 library. It needs Bash (including Git Bash on Windows).
 
 `generate-diagnostics.py [--check]` uses the Python 3 standard library.
@@ -88,19 +90,18 @@ duration of a build progress line (printed when a build has several projects) be
 installed `bin/campc` unless `--campc` names another; one that finds its own library (an installation beside its `bin`, or a
 `campc.ini` beside it) runs with no `CAMP_HOME`, and only one that cannot gets the scratch root `tmp/compare-outputs/home`, whose
 `lib/std` links to the library (a record taken with an installed compiler differs from one taken through that scratch root in the `ext-*` inputs: the library image is found, so `build` and `test --list` succeed). Two records at one commit give identical manifests. Compiler and Waystone module builds are excluded from the default corpus.
-`--with-modules` adds them for experiments. A full record takes about two minutes on macOS. The
-generated C headers of the bootstrap-built modules are the bootstrap's output and are not part of this corpus.
+`--with-modules` adds them for experiments. A full record takes about two minutes on macOS.
 
-`validate-portability.sh` is PC-1, run by `validate.sh`. It fails when `camp-syntax`, `camp-symbols`,
+`validate.sh` runs `validate-portability.sh`. It fails when `camp-syntax`, `camp-symbols`,
 `camp-expansion`, `camp-semantics`, `camp-lowering`, `camp-wir`, `camp-metadata`, `camp-frontend`, `camp-build`,
 `camp-workspace` or `campc` names a selected or resolved target, a data layout or a target fact's value outside
 the Waystone execution file of `camp-wir`. The script lists the checked names and their reasons.
 `DiagnosticLayout` may not reach the frontend or the lowering, emission and metadata modules.
-Comments are not read. A new allow-list entry is reviewed by the owner. `run-portability-fixtures.sh` covers it.
+Comments are not read. A new allow-list entry needs a maintainer's review. `run-portability-fixtures.sh` covers it.
 
 `validate-structure.sh` inventories `.campbuild` files by repository-relative
 path and derives the module graph from their project references. Shared references
-are permitted to `camp-lib` and `wstn-lib`, the C1 shared-library roots. The
+are permitted to `camp-lib` and `wstn-lib`, the two shared libraries. The
 validator rejects cycles, missing references, duplicate module names, and
 direct inclusion of another module's Camp source. It also rejects direct
 Waystone project references from frontend modules; only the compiler target and
@@ -108,27 +109,21 @@ service façades may cross that boundary. It uses Git and the POSIX tools shippe
 with Git for Windows, including `grep` and `tsort`. It reports
 `STRUCT117 missing-tool <name>` when a required tool is absent.
 
-The baseline orchestrator covers the registered B1–B5 compiler modules and the
-Waystone core prerequisite. Complete product coverage remains in each module's
-Camp `@test` suite. A successful build installs the host `campc` executable
-directly in `projects/camp-compiler/bin/`; target-specific build intermediates
-remain below that directory.
-
 ## Compiler stamp
 
 `build-debug.sh`, `build-release.sh` and their PowerShell twins write `campc.stamp` beside each compiler they produce, through
 `stamp-compiler.sh` (`stamp-compiler.ps1`): the commit the compiler was built from, `+dirty` when `projects/camp-compiler`
 or `projects/wstn-waystone` had uncommitted changes, and the compiler file's size. `package-release` adds the release's
 version as a third field. `campc --version` prints that version, or the compiler's own, with the commit.
-Build fingerprints use the SHA-256 of the compiler executable instead (module loading contract, section 9), read once
+Build fingerprints use the SHA-256 of the compiler executable instead, read once
 per process. Changing or removing the stamp leaves reuse intact; changing the executable bytes invalidates it.
 An unreadable executable has unknown identity and prevents reuse. `CAMP_COMPILER_IDENTITY` still overrides the hash
 for tools that vouch for an identity (`compare-outputs.sh` does).
 
 ## Builds
 
-Debug output stays under `projects/*/bin`; `bin/` and `lib/std/std.wir` below the repository root hold the release
-artifacts only (`campc`, `campc.stamp`, `std.wir`), and `lib/std` holds nothing else.
+Debug output stays under `projects/*/bin`; `bin/` and `lib/std/std.wir` below the repository root hold only what
+`build-release` installs.
 
 - `build-debug.sh [MODULE...]` builds the Debug profile of the named modules, or all of them, in dependency order
   (`--plan` prints the order, which ends with `std-lib`). It copies the Debug compiler to
@@ -165,19 +160,11 @@ artifacts only (`campc`, `campc.stamp`, `std.wir`), and `lib/std` holds nothing 
 ### Which build to run
 
 - `build-debug` is for everyday loops: after a change, build the modules you touched and use the Debug compiler.
-- `build-release` is a promotion. Run it after an accepted stage commit, or when the owner asks for a fix, and only when
-  the focused tests pass and nothing is newly known to be broken. Record the version it installed on the board.
+- `build-release` installs the tools that the goldens and scenarios use. Commit first, and run it when the focused tests
+  pass.
 - `campc.stamp`, beside each compiler, is one line: the commit the compiler was built from, `+dirty` when that tree had
   uncommitted changes, and the compiler file's size. `campc --version` uses its commit; project `.wir` reuse uses the
   compiler executable's SHA-256 independently of that stamp.
-
-## Minimum bootstrap version
-
-Building Fresh with Bootstrap, for the first pin and for the cross-compile
-check, needs a Release `campc` of a recent enough version. The minimum version
-is `0.15.0-preview.1`, the last regular Bootstrap release. The build wrappers
-take the compiler from `CAMP_BOOTSTRAP_TOOL`. Fresh builds from a Release
-installation alone.
 
 ## External test commands
 
@@ -195,5 +182,5 @@ installation alone.
   Owner: compiler maintainers. Revisit and remove when the Camp test runner can launch an installed
   executable with captured streams. `CAMPC` overrides the executable. Without `CAMPC` the script
   refuses to run (exit 2) when the Release binary is older than the newest tracked `.camp` file under
-  `projects/camp-compiler/modules/`; `tools/build-release.sh` rebuilds it, so run that first, and state the binary's path and build time with the result. A PowerShell twin is not written
+  `projects/camp-compiler/modules/`; `tools/build-release.sh` rebuilds it, so run that first. A PowerShell twin is not written
   yet; Windows runs the script from a POSIX shell.

@@ -1,6 +1,7 @@
-# Beta documentation
+# Camp documentation
 
-This directory is reserved for user-facing Camp documentation that is suitable
-for publication. Product-specific documentation currently lives with its
-product, including the Waystone manuals and specifications under
-`projects/wstn-waystone/docs/`.
+- [`semantics/`](semantics/) is the Camp language reference.
+- [`contributing/`](contributing/) holds the rules for writing code in this repository.
+- [`releases/`](releases/) holds the notes of each release.
+
+Waystone's documentation is in [`projects/wstn-waystone/docs/`](../projects/wstn-waystone/docs/).
