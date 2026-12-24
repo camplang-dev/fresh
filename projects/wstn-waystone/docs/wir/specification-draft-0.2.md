@@ -2798,12 +2798,6 @@ feature; an existing 0.1 image without `LOG` retains its current meaning
 under 0.2 consumers. A producer derives the feature from actual retained
 `LOG` instructions rather than requiring it in every module.
 
-The shared cross-implementation conformance vectors for every kind and
-named boundary case above are frozen separately at
-`waystone-logging-conformance-vectors.md` in the workspace root,
-used identically by Waystone, the Camp compiler, and the bootstrap
-compiler.
-
 # 32. Reserved and future instructions
 
 Opcodes `F0-FE` are reserved for future standardized portable instructions. Opcode `FF` is always invalid and must cause verification failure.
