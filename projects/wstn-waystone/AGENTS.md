@@ -13,7 +13,7 @@ active B-stage plan govern all work in this project.
 - Keep publishable Waystone material organized by topic under `docs/`.
   Format decisions live in `docs/decisions/`. Track milestones and open work in
   `camp/hq`. Put disposable records in `tmp/`.
-- New Camp code follows `../../standards/camp-coding-style.md`;
+- New Camp code follows `../../docs/contributing/coding-style.md`;
   imported historical code need not be reformatted solely for migration.
 - Use project `bin/` and `tmp/` only for generated and temporary data. Do not
   introduce source dependencies on alpha or on paths outside beta.

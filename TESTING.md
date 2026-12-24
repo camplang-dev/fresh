@@ -2,8 +2,7 @@
 
 This is the complete testing policy for beta: what test to write, where it
 goes, how to run it, how to keep it, and how old tests move to the new
-kinds. It stands alone. `AGENTS.md`, module READMEs and
-`standards/factorytest-golden-testing.md` point here. Where one of
+kinds. It stands alone. `AGENTS.md` and the module READMEs point here. Where one of
 them disagrees with this file, this file is right and the other is fixed.
 
 The policy was approved by the owner on 2026-11-22. Stage B9.T built the
@@ -167,6 +166,31 @@ fix the compiler. If they do not, ask.
   them.
 - **New language golden IDs need the owner's approval.** Activating a
   reserved placeholder within assigned scope does not.
+
+**Discovery.** The suite has one `@test` per numbered group. It runs each golden in the group folder as a child test
+that can be filtered by ID.
+- A root is `ID-name.camp`, `ID-name.campbuild`, or either with `.skip` before the extension. A skipped golden is
+  reported without being opened, and needs no expected file.
+- A project's helper files have the same stem, and every helper build file must be reachable from the root through
+  project references. A project takes at most 64 helpers.
+- A malformed or duplicate ID, a golden that is both active and skipped, an expected file or helper with no root, and a
+  stem that has both a standalone and a project root are all failures.
+
+**Expected and actual files.**
+- Text is compared after CRLF and CR are converted to LF.
+- A missing expected file writes `ID-name.actual.*` and fails; inspect the file before renaming it. A mismatch writes the
+  actual file and reports the first difference. A pass deletes a stale actual file.
+- Compiler crashes, malformed fixtures, a successful compile in `errors` mode and a failed one in `output` mode are
+  failures of the run, never output that can be accepted.
+
+**What the output holds.**
+- `output`: a program records values only by calling the `__intrinsic_log_*` functions it declares, one line each, then
+  `ERRORLEVEL n`. Warnings come first, followed by a line `OUTPUT`.
+- `errors`: one line per diagnostic, with its file, range, severity, message and code, then `ERRORLEVEL 1`.
+- `api` and `api export`: the module's `export` declarations (`api export`), or its `export` and `public` declarations
+  (`api`), printed as Camp declarations without bodies. Each `api` golden also checks that the printed text analyzes on
+  its own, that printing it again gives the same text, and that `campc api compare` finds no difference from the
+  original.
 
 ## 4. Cross-module goldens
 

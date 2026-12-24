@@ -27,8 +27,7 @@ ordinary transparent structs because callers copy them freely and their layouts
 contain only 32-bit values. `fixed struct` is reserved for a genuinely
 address-sensitive non-copyable value, never used as an ownership annotation.
 
-Heap-only compiler owners use `escaped class` when their implementation stage
-introduces them. Their constructors do not throw. Normal invalid source,
+Heap-only compiler owners use `escaped class`. Their constructors do not throw. Normal invalid source,
 cancellation, stale state, unavailable capabilities, and resource limits use
 [OperationStatus], diagnostics, or result records. A caller-funded escaped
 owner retains its allocator and destroys its allocations in that same context;

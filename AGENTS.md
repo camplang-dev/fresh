@@ -48,7 +48,7 @@ These instructions apply to all work under `beta/`.
 
 - Every `docs/` directory is reserved for organized, user-facing documentation
   that is suitable for publication with its owning product.
-- Keep standing coding and testing rules in `standards/`. Follow the approval process in `camp/hq`
+- Contributor rules for code are in `docs/contributing/`, and for tests in `TESTING.md`. Follow the approval process in `camp/hq`
   before adding a document there.
 - Use Gitea issues, milestones, and packet boards in `camp/hq` for work lists,
   stage outcomes, findings, and agent context. Keep disposable work in ignored
@@ -82,8 +82,7 @@ These instructions apply to all work under `beta/`.
 - Maintained behavioral tests are Camp `@test` declarations; a test outside
   the runner needs the written exception `TESTING.md` section 2 (rule 6)
   describes. Do not add a platform-specific test script where a portable test
-  path is available. The harness internals of discovery-driven golden fixtures
-  are in `standards/factorytest-golden-testing.md`: each `@factorytest`
+  path is available. In discovery-driven golden fixtures, each `@factorytest`
   child is a maintained Camp test, and its `tests/assets/` files are fixture
   inputs, not test-module sources, and do not begin with
   `requires (TEST_MODULE);`.
@@ -105,7 +104,7 @@ These instructions apply to all work under `beta/`.
 
 ## Code and documentation
 
-- Read and follow `standards/camp-coding-style.md` before writing Camp
+- Read and follow `docs/contributing/coding-style.md` before writing Camp
   source. All new beta Camp code and tests must conform to it. Imported
   historical source is not subject to a wholesale style rewrite unless an
   active stage approves one.
@@ -136,8 +135,7 @@ These instructions apply to all work under `beta/`.
   allowlisting only that exact inclusion pattern so direct inclusion never
   becomes transitive. No module currently exercises this exception (both
   former consumers are retired, so the `camp-test-support` project itself was
-  removed); see `standards/factorytest-golden-testing.md` for the
-  full contract and retrieve the project from Git history to reinstate it if
+  removed); retrieve the project from Git history to reinstate it if
   a module needs it again.
 - Never use alpha's legacy `call(..., within allocator)` argument form; apply
   allocation context as `within (allocator) call(...)`. The beta compiler must

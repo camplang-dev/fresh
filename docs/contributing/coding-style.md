@@ -1,31 +1,22 @@
-# Beta Camp Coding Style
+# Camp coding style
 
-Status: required for new Camp source under `beta/`
+The house style for Camp code in this repository: the compiler, Waystone, the standard library, the `ext-*` packages, and
+Camp code in tools and examples.
 
-Applies to: Camp compiler, Waystone, standard library, sponsored Ext projects,
-and Camp code in beta tools and examples
+## 1. Scope and precedence
 
-## 1. Purpose and authority
+New code and tests follow this guide. Existing code doesn't have to be reformatted or reorganized only to match it: when
+you change a file, new declarations and substantial new code follow the guide, and unrelated code stays as it is unless a
+refactoring is the point of your change.
 
-This guide defines the house style for Camp code written in the beta repository.
-All new Camp source and tests must follow it from the start.
+Where sources disagree, apply them in this order:
 
-Imported or migrated source is not required to be reformatted or reorganized
-solely to match this guide. When an existing file is changed, new declarations
-and substantial new code follow this guide, but unrelated legacy code is not
-rewritten without a stage-approved refactoring reason.
+1. the Camp [semantics](../semantics/) documentation;
+2. this guide;
+3. the README of the project you're changing, and the code around your change.
 
-Apply guidance in this order:
-
-1. the current Camp language and semantics documentation;
-2. the three canonical self-hosting plans and active B-stage plan;
-3. this guide and `beta/AGENTS.md`;
-4. the owning project/module README and nearby beta source; and
-5. historical Waystone, standard-library, or package source as examples only.
-
-When historical source conflicts with the current language, architecture, or
-this guide, do not copy the historical convention. Do not invent an API or a
-language feature by analogy with C, C++, C#, Java, Rust, or another language.
+Don't copy a convention that conflicts with the current language or with this guide, and don't invent an API or a
+language feature by analogy with C, C++, C#, Java, Rust or another language.
 
 ## 2. General principles
 
@@ -59,8 +50,8 @@ create namespaces such as `Camp::Syntax` or `Camp::Compiler`. Waystone modules d
 not create module-derived namespaces. A module is a `.campbuild` dependency
 boundary, not a namespace.
 
-Keep the dependency graph explicit and acyclic. During beta development,
-references between beta projects and modules are direct `.campbuild` references.
+Keep the dependency graph explicit and acyclic. References between projects and
+modules are direct `.campbuild` references.
 Directory containment and a shared namespace do not grant access.
 
 Compile each module's source exactly once, as that module. A consuming module
@@ -78,7 +69,7 @@ add a narrowly scoped exception to repository structure validation before using
 it. Build files list direct dependencies rather than copying a dependency's
 transitive reference list.
 
-Dependency edges between beta modules use static linkage. Executable and
+Dependencies between modules use static linkage. Executable and
 shared-product modules consume those static `.campbuild` references and choose
 their own final artifact kind.
 
@@ -136,8 +127,8 @@ remain together; unrelated parsing, storage, and presentation code should not.
 
 Do not use a large existing Waystone file as precedent for a new multipurpose
 file. Generated output belongs in ignored `cache/`, `tmp/`, or `bin/`, not in a
-source directory, unless a plan explicitly designates a generated artifact as
-reviewed source truth.
+source directory, unless a generated file is deliberately reviewed and committed
+as source.
 
 ### 3.4 Declaration order
 
@@ -265,7 +256,7 @@ Do not create a separately designed C API. Do not use an export projection or
 member.
 
 When an exported signature uses a standard-library type, re-export that type
-under the approved Camp-owned name, for example:
+under a Camp-owned name, for example:
 
 ```camp
 namespace Camp;
@@ -431,10 +422,8 @@ within (this.allocator)
 }
 ```
 
-Do not write the alpha-accepted legacy form
-`performWork(input, within allocator)`. That form has no canonical Camp
-semantics, must not appear in beta source, and must be rejected by the beta
-compiler.
+Do not write `performWork(input, within allocator)`: `within` is not an argument
+modifier.
 
 An allocator-aware library operation must keep every allocation made on behalf
 of the call in the caller-supplied context. This includes returned objects,
@@ -542,8 +531,7 @@ representation is the behavior under test; do not use a golden merely to avoid
 asserting meaningful fields.
 
 Platform-specific stdlib and Waystone target paths require Windows, Linux, and
-macOS evidence. Generic paths normally run on the implementation platform while
-iterating and receive the cross-platform insurance required by their segment.
+macOS evidence. Other code can be tested on the platform you work on.
 
 ## 13. Build files and generated state
 
@@ -553,7 +541,7 @@ the module's own source and tests where the build format requires ordering.
 
 Do not embed absolute local paths, hostnames, accounts, credentials, or private
 machine settings in source or `.campbuild` files. Machine-local configuration
-belongs in ignored `beta/local/`. Scratch, spills, generated fixtures, and
+belongs in the ignored `local/` directory. Scratch, spills, generated fixtures, and
 temporary artifacts belong in ignored `tmp/`; reusable generated state belongs
 in `cache/`; deliverables belong in project `bin/`; publication staging belongs
 in `pub/`.

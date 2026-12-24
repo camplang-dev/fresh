@@ -10,10 +10,7 @@ BETA-013 (its last `SYN`-prefixed fixtures were removed alongside new
 camp-testsuite entries in the same pre-BETA-013 commit), leaving the
 directory empty. Its former `camp-test-support` build inclusion and
 discovery-based runner sat unused until BETA-013's 20M confirmed no
-fixture or other consumer needed them and retired both. See
-`standards/factorytest-golden-testing.md` for the shared
-discovery/comparison contract those fixtures once used, and for how to
-reinstate a module-local `tokens`/`cst` lane if a future need arises.
+fixture or other consumer needed them and retired both.
 
 The lexer accepts a borrowed UTF-8 `const char[]` view and returns compact
 32-bit span records. Token text remains in the caller's source view; callers

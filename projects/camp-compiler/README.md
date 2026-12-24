@@ -86,8 +86,7 @@ versioned; module behavior is covered through Camp `@test` suites.
 
 `camp-testsuite` is a test-only module outside the production graph: it owns the
 numbered language goldens and links the shared Camp library. See its
-own README and
-[`../../standards/factorytest-golden-testing.md`](../../standards/factorytest-golden-testing.md).
+own README and [`TESTING.md`](../../TESTING.md).
 
 ## Canonical allocator syntax
 
@@ -100,6 +99,6 @@ beta language feature nor a compatibility requirement. Beta source uses
 eventually prove that the legacy argument form is rejected.
 
 All compiler library paths follow the allocator rules in
-[`../../standards/camp-coding-style.md`](../../standards/camp-coding-style.md): a supplied
+[`docs/contributing/coding-style.md`](../../docs/contributing/coding-style.md): a supplied
 allocation context governs returned and temporary allocations transitively,
 and `within (default)` requires a documented, exceptional justification.

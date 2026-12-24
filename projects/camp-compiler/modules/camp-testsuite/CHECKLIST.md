@@ -16,8 +16,7 @@ This is the complete ID-assigned Semantic Golden Checklist, originating in `beta
 - 768 reserved entries: 688 original entries plus 80 narrowly scoped additions. 742 are language/syntax or Camp-source-projection candidates; 26 are excluded artifact/API/documentation checks, retained only for traceability. Excluded entries have **no fixture** in this suite. Five 24-3 entries (01, 04, 05, 06, 07) were reclassified from excluded to M on 2026-11-08 (see the evidence codes), and 24-5-02 from E to excluded on 2026-11-09.
 - Group/section/test identifiers are permanent, not recalculated from future document order. Append within a section; never recycle or renumber. Existing unsectioned groups use section 1. File pattern is `##-#-##-camelCaseName[.skip].camp`.
 - Initial placeholder creation is complete; do not recreate or reset existing fixtures. Unimplemented entries retain skipped, code-free placeholders with `// Purpose:` and no required expected output. Optional `//!expected` mode is only a hint; do not force a future project test into a single-source shape.
-- Active golden headers follow `handoffs/beta-handoff-onboarding.md` and
-  `standards/factorytest-golden-testing.md`: stable verb-first
+- Active golden headers follow `TESTING.md` section 3: stable verb-first
   `// Purpose:`, optional brief `// Regressions:` and `// Incomplete:` bullet
   lists, and one-line Purpose only for skipped placeholders. Read code before
   setting Purpose; keep it synchronized with this inventory when scope changes.
