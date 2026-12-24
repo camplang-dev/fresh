@@ -70,3 +70,5 @@ tar -czf mylib-1.0-c99.tar.gz LICENSE bin/c99/mylib bin/cache/std-*/c99/std
 ```
 
 Whoever unpacks it runs `make -C bin/c99/mylib`. `zip -r` works too.
+
+Libraries that share a dependency build it in that dependency's folder, so don't run two such builds at the same time.
