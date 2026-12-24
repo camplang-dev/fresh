@@ -26,13 +26,14 @@ work="$(mktemp -d "${TMPDIR:-/tmp}/camp-c-source.XXXXXX")" || stop "no temporary
 trap 'rm -rf "$work"' EXIT
 tar -xzf "$archive" -C "$work" || stop "cannot unpack"
 root="$work/$package"
-[ -f "$root/Makefile" ] && [ -f "$root/VERSION" ] || stop "the archive does not hold a source package in $package"
+[ -f "$root/src/Makefile" ] && [ -f "$root/VERSION" ] && [ -f "$root/lib/std/std.wir" ] ||
+	stop "the archive does not hold a source package in $package"
 version="$(sed -n 1p "$root/VERSION")"
 commit="$(sed -n 2p "$root/VERSION")"
 
 jobs="$(getconf _NPROCESSORS_ONLN 2> /dev/null || echo 2)"
 started=$(date +%s)
-(cd "$root" && env -i HOME="$work" PATH=/usr/bin:/bin:/usr/sbin:/sbin make -j"$jobs" "$@" > "$work/make.log" 2>&1) ||
+(cd "$root/src" && env -i HOME="$work" PATH=/usr/bin:/bin:/usr/sbin:/sbin make -j"$jobs" "$@" > "$work/make.log" 2>&1) ||
 	{ tail -30 "$work/make.log" >&2; stop "make failed"; }
 echo "test-c-source: built from C in $(( $(date +%s) - started ))s"
 reported="$("$root/bin/campc" --version)" || stop "the built campc does not run"

@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Assembles camp-TAG-c99.tar.gz, the C source package of the toolchain, and its SHA-256 file.
 
-    tools/package-c-source.py --campc bin/campc --version v0.1.0 --output-dir DIR
+    tools/package-c-source.py --campc bin/campc --version v0.1.0 --output-dir DIR [--std-wir lib/std/std.wir]
 
-The package holds the C trees that `campc build --target c99` writes for campc, camp-lsp and camp-dap, with each
-provider that they share stored once, the standard library's sources, and a Makefile and build.bat on top that build the
-three tools and lib/std/std.wir with only a C compiler. tools/test-c-source.sh and .ps1 check the result.
+The package is a release like the platform archives, with `src/` in place of `bin/`: the C trees that
+`campc build --target c99` writes for campc, camp-lsp and camp-dap, with each provider that they share stored once, and a
+Makefile and build.bat that build the three tools into `bin/` with only a C compiler. It carries the release's
+lib/std/std.wir, which is the same for every target. tools/test-c-source.sh and .ps1 check the result.
 """
 import argparse
 import gzip
@@ -92,16 +93,15 @@ all:
 \t$(MAKE) -C campc
 \t$(MAKE) -C camp-lsp
 \t$(MAKE) -C camp-dap
-\tmkdir -p bin lib/std
-\tcp campc/build/campc camp-lsp/build/camp-lsp camp-dap/build/camp-dap bin/
-\tprintf '%s %s %s\\n' @COMMIT@ "$$(wc -c < bin/campc | tr -d ' ')" @RELEASE@ > bin/campc.stamp
-\tcd std-lib && unset CAMP_HOME && ../bin/campc build std-lib.campbuild -o ../lib/std/std.wir
+\tmkdir -p ../bin
+\tcp campc/build/campc camp-lsp/build/camp-lsp camp-dap/build/camp-dap ../bin/
+\tprintf '%s %s %s\\n' @COMMIT@ "$$(wc -c < ../bin/campc | tr -d ' ')" @RELEASE@ > ../bin/campc.stamp
 
 clean:
 \t$(MAKE) -C campc clean
 \t$(MAKE) -C camp-lsp clean
 \t$(MAKE) -C camp-dap clean
-\trm -rf bin lib
+\trm -rf ../bin
 """
 
 BUILD_BAT = """@echo off
@@ -111,15 +111,11 @@ pushd "%~dp0"
 call campc\\build.bat %* || goto failed
 call camp-lsp\\build.bat %* || goto failed
 call camp-dap\\build.bat %* || goto failed
-if not exist bin mkdir bin
-if not exist lib\\std mkdir lib\\std
-copy /y campc\\build\\campc.exe bin\\ >nul || goto failed
-copy /y camp-lsp\\build\\camp-lsp.exe bin\\ >nul || goto failed
-copy /y camp-dap\\build\\camp-dap.exe bin\\ >nul || goto failed
-for %%A in (bin\\campc.exe) do >bin\\campc.stamp echo @COMMIT@ %%~zA @RELEASE@
-set "CAMP_HOME="
-cd std-lib || goto failed
-..\\bin\\campc.exe build std-lib.campbuild -o ..\\lib\\std\\std.wir || goto failed
+if not exist ..\\bin mkdir ..\\bin
+copy /y campc\\build\\campc.exe ..\\bin\\ >nul || goto failed
+copy /y camp-lsp\\build\\camp-lsp.exe ..\\bin\\ >nul || goto failed
+copy /y camp-dap\\build\\camp-dap.exe ..\\bin\\ >nul || goto failed
+for %%A in (..\\bin\\campc.exe) do >..\\bin\\campc.stamp echo @COMMIT@ %%~zA @RELEASE@
 popd
 exit /b 0
 :failed
@@ -129,14 +125,17 @@ exit /b 1
 
 README = """# Camp @VERSION@, C source
 
-The generated C of the Camp toolchain: `campc`, `camp-lsp`, `camp-dap` and the libraries they use. It was generated from
-commit @COMMIT@ of the Camp repository. A C compiler is all you need.
+A release of Camp as generated C: `src/` holds the C of `campc`, `camp-lsp`, `camp-dap` and the libraries they use.
+It was generated from commit @COMMIT@ of the Camp repository. A C compiler is all you need.
 
-- Linux and macOS: run `make` (GNU make 3.81 or later, with GCC or Clang). `make -j8` builds faster.
-- Windows: run `build.bat` from a Visual Studio developer prompt.
+- Linux and macOS: run `make -C src` (GNU make 3.81 or later, with GCC or Clang). `make -C src -j8` builds faster.
+- Windows: run `src\\build.bat` from a Visual Studio developer prompt.
 
-The result has the layout of a release: `bin/` holds the three tools and `lib/std/std.wir` the standard library, which
-`campc` finds beside its own `bin` folder. `BUILDING.md` in the Camp repository says how to build a clone with it.
+That writes the three tools to `bin/`. `lib/std/std.wir` is the standard library, which `campc` finds beside its own
+`bin` folder, so no environment variable is needed. Then add `bin` to your path with `extras/add-to-path.sh`, or on
+Windows `powershell -ExecutionPolicy Bypass -File extras\\add-to-path.ps1`. `extras/editors/` installs editor support.
+
+`BUILDING.md` in the Camp repository says how to build a clone with these tools.
 
 Camp is licensed under the MIT License; see `LICENSE`. `TRADEMARKS.md` says how Camp's names and logo may be used.
 Programs compiled with Camp are not considered derivative works
@@ -150,9 +149,10 @@ def write_text(path, text, line_end="\n"):
         stream.write(text)
 
 
-def assemble(trees, stage, version, commit):
-    """Lays the trees out below `stage`: one folder for each tool, and below `providers/` one for each module they
-    link."""
+def assemble(trees, stage, version, commit, std_wir):
+    """Lays a release out below `stage`. Its `src/` holds one folder for each tool, and below `providers/` one for each
+    module they link."""
+    source = os.path.join(stage, "src")
     places = {}
     for name, tree in trees:
         for folder in provider_folders(tree):
@@ -161,11 +161,16 @@ def assemble(trees, stage, version, commit):
                 fail("two different C trees are named " + os.path.basename(folder))
     copied = [(tree, name) for name, tree in trees] + sorted(places.items(), key=lambda item: item[1])
     for tree, place in copied:
-        target = os.path.join(stage, *place.split("/"))
+        target = os.path.join(source, *place.split("/"))
         copy_tree(tree, target, ("build",))
         for build_file in ("Makefile", "build.bat", "README.md"):
             repoint(os.path.join(target, build_file), tree, place, places)
-    copy_tree(os.path.join(REPO, "projects", "std-lib"), os.path.join(stage, "std-lib"), ("bin", "cache", "tmp", "pub"))
+    os.makedirs(os.path.join(stage, "lib", "std"))
+    shutil.copyfile(std_wir, os.path.join(stage, "lib", "std", "std.wir"))
+    extras = os.path.join(stage, "extras")
+    copy_tree(os.path.join(REPO, "extras", "editors"), os.path.join(extras, "editors"), ())
+    for name in ("add-to-path.sh", "add-to-path.ps1"):
+        shutil.copyfile(os.path.join(REPO, "extras", name), os.path.join(extras, name))
     for name in ("LICENSE", "TRADEMARKS.md"):
         shutil.copyfile(os.path.join(REPO, name), os.path.join(stage, name))
     release = version[1:]
@@ -173,8 +178,8 @@ def assemble(trees, stage, version, commit):
     def fill(text):
         return text.replace("@VERSION@", version).replace("@RELEASE@", release).replace("@COMMIT@", commit)
 
-    write_text(os.path.join(stage, "Makefile"), fill(MAKEFILE))
-    write_text(os.path.join(stage, "build.bat"), fill(BUILD_BAT), "\r\n")
+    write_text(os.path.join(source, "Makefile"), fill(MAKEFILE))
+    write_text(os.path.join(source, "build.bat"), fill(BUILD_BAT), "\r\n")
     write_text(os.path.join(stage, "README.md"), fill(README))
     write_text(os.path.join(stage, "VERSION"), "%s\n%s\nc99\n" % (version, commit))
     return len(places)
@@ -190,7 +195,7 @@ def write_archive(work, package, archive, time):
             entry = tarfile.TarInfo(package + "/" + name)
             entry.size = len(content)
             entry.mtime = time
-            entry.mode = 0o644
+            entry.mode = 0o755 if name.endswith(".sh") else 0o644
             tar.addfile(entry, io.BytesIO(content))
     with open(archive, "wb") as stream:
         with gzip.GzipFile(filename="", mode="wb", fileobj=stream, mtime=time) as compressed:
@@ -202,14 +207,19 @@ def main():
     parser.add_argument("--campc", required=True, help="the compiler that writes the C trees, built from this commit")
     parser.add_argument("--version", required=True, help="the release's tag, such as v0.1.0")
     parser.add_argument("--output-dir", required=True)
+    parser.add_argument("--std-wir", default=os.path.join(REPO, "lib", "std", "std.wir"),
+                        help="the release's standard library image (default: the one build-release installs)")
     options = parser.parse_args()
     if not re.match(r"^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$", options.version):
         fail("--version must be the release's tag, such as v0.1.0")
     campc = os.path.abspath(options.campc)
     if not os.path.isfile(campc):
         fail("no compiler at " + campc)
-    if git("status", "--porcelain", "--", "projects", "tools"):
-        fail("the tree has uncommitted changes under projects/ or tools/")
+    std_wir = os.path.abspath(options.std_wir)
+    if not os.path.isfile(std_wir):
+        fail("no standard library image at " + std_wir)
+    if git("status", "--porcelain", "--", "projects", "tools", "extras"):
+        fail("the tree has uncommitted changes under projects/, tools/ or extras/")
     commit = git("rev-parse", "HEAD")
     environment = dict(os.environ)
     environment.pop("CAMP_HOME", None)
@@ -226,7 +236,7 @@ def main():
     work = os.path.join(REPO, "tmp", "package-c-source")
     shutil.rmtree(work, ignore_errors=True)
     os.makedirs(os.path.join(work, package))
-    providers = assemble(trees, os.path.join(work, package), options.version, commit)
+    providers = assemble(trees, os.path.join(work, package), options.version, commit, std_wir)
     os.makedirs(options.output_dir, exist_ok=True)
     archive = os.path.join(os.path.abspath(options.output_dir), package + ".tar.gz")
     write_archive(work, package, archive, int(git("log", "-1", "--format=%ct")))

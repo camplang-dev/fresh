@@ -31,12 +31,14 @@ New-Item -ItemType Directory -Path $work | Out-Null
 try {
 	Invoke-Logged 'unpacking' "$work\tar.log" $work { & "$env:SystemRoot\System32\tar.exe" -xzf $Archive }
 	$root = Join-Path $work $package
-	if (-not (Test-Path -LiteralPath (Join-Path $root 'build.bat'))) { throw "test-c-source: the archive does not hold a source package in $package" }
+	if (-not (Test-Path -LiteralPath (Join-Path $root 'src\build.bat')) -or -not (Test-Path -LiteralPath (Join-Path $root 'lib\std\std.wir'))) {
+		throw "test-c-source: the archive does not hold a source package in $package"
+	}
 	$lines = @(Get-Content -LiteralPath (Join-Path $root 'VERSION'))
 	$wanted = "v$($lines[0] -replace '^v', '')+$($lines[1])"
 
 	$watch = [Diagnostics.Stopwatch]::StartNew()
-	Invoke-Logged 'build.bat' "$work\build.log" $root { & cmd /c .\build.bat }
+	Invoke-Logged 'build.bat' "$work\build.log" (Join-Path $root 'src') { & cmd /c .\build.bat }
 	Write-Output ("test-c-source: built from C in {0:0}s" -f $watch.Elapsed.TotalSeconds)
 	$campc = Join-Path $root 'bin\campc.exe'
 	$reported = (& $campc --version | Out-String).Trim()
