@@ -12,6 +12,7 @@ import gzip
 import hashlib
 import io
 import os
+import posixpath
 import re
 import shutil
 import subprocess
@@ -49,16 +50,6 @@ def files_below(folder, skipped_folders=()):
     return sorted(found)
 
 
-def text_digest(folder):
-    digest = hashlib.sha256()
-    for name in files_below(folder, ("build",)):
-        if name in REUSE_FILES:
-            continue
-        with open(os.path.join(folder, name), "rb") as stream:
-            digest.update(name.encode("utf-8") + b"\0" + hashlib.sha256(stream.read()).digest())
-    return digest.hexdigest()
-
-
 def copy_tree(source, target, skipped_folders):
     for name in files_below(source, skipped_folders):
         if name in REUSE_FILES:
@@ -68,17 +59,31 @@ def copy_tree(source, target, skipped_folders):
         shutil.copyfile(os.path.join(source, name), destination)
 
 
-def repoint(path, shared):
-    """Rewrites the names `providers/NN` of a tool's build file to the shared folder's `../providers/MM`."""
+def provider_folders(tree):
+    """The folders of the C trees that a tool's tree links, as its Makefile names their libraries."""
+    with open(os.path.join(tree, "Makefile"), encoding="utf-8") as stream:
+        found = re.search(r"^PROVIDER_ARCHIVES = (.+)$", stream.read(), re.MULTILINE)
+    if not found:
+        fail("no provider libraries named in " + os.path.join(tree, "Makefile"))
+    return [os.path.normpath(os.path.join(tree, os.path.dirname(os.path.dirname(library))))
+            for library in found.group(1).split()]
+
+
+def repoint(path, tree, place, places):
+    """Rewrites the relative names that the build file `path`, copied from `tree` to `place` in the package, gives the
+    other trees. `places` maps each provider's folder to its folder in the package."""
+    renamed = {}
+    for folder, target in places.items():
+        old = os.path.relpath(folder, tree).replace(os.sep, "/")
+        new = posixpath.relpath(target, place)
+        for separator in ("/", "\\"):
+            renamed[old.replace("/", separator).encode("utf-8")] = new.replace("/", separator).encode("utf-8")
+    renamed.pop(b".", None)
+    names = b"|".join(re.escape(old) for old in sorted(renamed, key=len, reverse=True))
     with open(path, "rb") as stream:
         text = stream.read()
-
-    def replace(found):
-        separator = found.group(1)
-        return b".." + separator + b"providers" + separator + shared[found.group(2).decode("ascii")].encode("ascii")
-
     with open(path, "wb") as stream:
-        stream.write(re.sub(rb"(?<![\w./\\])providers([/\\])([0-9]+)(?![0-9])", replace, text))
+        stream.write(re.sub(rb"(?<![\w./\\-])(?:" + names + rb")(?![\w.-])", lambda found: renamed[found.group(0)], text))
 
 
 MAKEFILE = """# Builds the Camp toolchain from generated C: GNU make 3.81 or later and a C compiler.
@@ -146,22 +151,20 @@ def write_text(path, text, line_end="\n"):
 
 
 def assemble(trees, stage, version, commit):
-    """Lays the three trees out below `stage`, sharing the providers whose files are the same."""
-    by_digest = {}
+    """Lays the trees out below `stage`: one folder for each tool, and below `providers/` one for each module they
+    link."""
+    places = {}
     for name, tree in trees:
-        shared = {}
-        providers = os.path.join(tree, "providers")
-        for number in sorted(os.listdir(providers)):
-            source = os.path.join(providers, number)
-            digest = text_digest(source)
-            if digest not in by_digest:
-                by_digest[digest] = "%02d" % (len(by_digest) + 1)
-                copy_tree(source, os.path.join(stage, "providers", by_digest[digest]), ("build",))
-            shared[number] = by_digest[digest]
-        target = os.path.join(stage, name)
-        copy_tree(tree, target, ("build", "providers"))
-        for build_file in ("Makefile", "build.bat"):
-            repoint(os.path.join(target, build_file), shared)
+        for folder in provider_folders(tree):
+            place = "providers/" + os.path.basename(folder)
+            if places.setdefault(folder, place) == place and list(places.values()).count(place) > 1:
+                fail("two different C trees are named " + os.path.basename(folder))
+    copied = [(tree, name) for name, tree in trees] + sorted(places.items(), key=lambda item: item[1])
+    for tree, place in copied:
+        target = os.path.join(stage, *place.split("/"))
+        copy_tree(tree, target, ("build",))
+        for build_file in ("Makefile", "build.bat", "README.md"):
+            repoint(os.path.join(target, build_file), tree, place, places)
     copy_tree(os.path.join(REPO, "projects", "std-lib"), os.path.join(stage, "std-lib"), ("bin", "cache", "tmp", "pub"))
     for name in ("LICENSE", "TRADEMARKS.md"):
         shutil.copyfile(os.path.join(REPO, name), os.path.join(stage, name))
@@ -174,7 +177,7 @@ def assemble(trees, stage, version, commit):
     write_text(os.path.join(stage, "build.bat"), fill(BUILD_BAT), "\r\n")
     write_text(os.path.join(stage, "README.md"), fill(README))
     write_text(os.path.join(stage, "VERSION"), "%s\n%s\nc99\n" % (version, commit))
-    return len(by_digest)
+    return len(places)
 
 
 def write_archive(work, package, archive, time):
