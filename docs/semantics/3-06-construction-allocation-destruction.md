@@ -70,7 +70,7 @@ When the type permits generated construction and has no written constructor, an 
 
 Both written and generated lifecycle operations can [reserve names][generated-name-reservations]. For example, a constructor can require `Box_create` even when no method named `create` appears in `Box`. An instance field named `Box_create` occupies a different scope. See [native lifecycle boundaries][native-lifecycle-boundaries] for the names and responsibilities of the operations.
 
-Apply declared field defaults and the language defaults for the actual storage, including fixed fields and dispatch state. A generic type may require evidence for size, copying or initialization. Report a missing operation at the use. Neither an unknown generic layout nor an external representation implies that filling bytes with zero is valid. [`default`][default-values-null] as a value does not call a user constructor.
+Apply the language defaults (zero, `null` or `default`) for the actual storage, including fixed fields and dispatch state. A generic type may require evidence for size, copying or initialization. Report a missing operation at the use. Neither an unknown generic layout nor an external representation implies that filling bytes with zero is valid. [`default`][default-values-null] as a value does not call a user constructor.
 
 <a id="field-initialization-definite-assignment"></a>
 
@@ -93,7 +93,7 @@ export int main() => 0;
 
 Assign `this.y = 0;` in the constructor as well. A trailing initializer at one call site cannot repair the constructor’s contract.
 
-Combine the [lifetimes][fields-containing-objects] retained from arguments and field initializers. Retaining a scoped reference limits the resulting contents. A heap object requires retained values safe to escape, or harmless empty values such as null. Unknown provenance cannot establish that a borrow is safe.
+Combine the [lifetimes][fields-containing-objects] retained from the arguments and initializers of the construction. Retaining a scoped reference limits the resulting contents. A heap object requires retained values safe to escape, or harmless empty values such as null. Unknown provenance cannot establish that a borrow is safe.
 
 <a id="base-construction"></a>
 
