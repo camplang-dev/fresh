@@ -98,6 +98,7 @@ editor. Their installers are in [`extras/editors/`](extras/editors/), in every r
 
 ## Documentation
 
+- The [language guide](docs/guide/index.md) teaches Camp chapter by chapter. Start here if you are new to it.
 - The [language reference](docs/semantics/index.md) describes the whole language, with examples.
 - The [standard library](projects/std-lib/src/) is documented by the comments in its source.
 - The [release notes](docs/releases/) say what each release contains.
