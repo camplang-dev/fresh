@@ -1,0 +1,201 @@
+namespace Camp;
+
+/// Finds the declaration that the name [path] spells in the source of [state]: a single identifier, or one qualified
+/// by namespaces with `::`. Returns zero when the name denotes no single visible declaration.
+/// @remarks The scopes are searched as for any other name: the enclosing namespaces outward, then the root, the
+/// imports and `Std`. An overloaded name is not found, because this check does not select an overload.
+internal SymbolId availabilityLookupName(AvailabilityProofState* state, TextSpan path)
+{
+	SyntaxNodeDescriptor written = default;
+	written.span = path;
+	SemanticNameReference reference = default;
+	fixed char[SEMANTIC_NAME_PATH_CAPACITY] scratch = default;
+	if (!semanticReadNameReference(null, state.tree, written, &reference, scratch[..])
+		|| !availabilityNameMayBeGuarded(state, reference.getName()))
+		return (SymbolId)0;
+	SemanticNameScope* scope = state.scope;
+	scope.lexicalOwner = availabilityNamespaceAt(state, path);
+	semanticResolveQualifier(state.symbols, state.tree, scope, &reference);
+	SymbolId owner = scope.lexicalOwner;
+	while (!scope.qualified && !scope.rooted)
+	{
+		// The innermost scope that declares the name decides, so its overloads hide the outer declarations too.
+		SymbolLookupResult found = semanticLookupDeclared(state.symbols, owner, reference.getName(), state.document);
+		if (found.succeeded())
+			return found.symbol.id;
+		if (found.diagnostic.code == SymbolDiagnosticCode.AMBIGUOUS_NAME)
+			return (SymbolId)0;
+		if ((uint)owner == 0)
+			break;
+		owner = state.symbols.getSymbol((uint)owner - 1).owner;
+	}
+	SymbolLookupResult visible = semanticLookupVisibleName(state.symbols, state.tree, scope, reference.getName());
+	return visible.succeeded() ? visible.symbol.id : (SymbolId)0;
+}
+
+/// Reports whether some declaration named [name] outside a type can be unavailable somewhere.
+/// @remarks Most names in a body are locals and members, so this saves looking them up scope by scope.
+bool availabilityNameMayBeGuarded(AvailabilityProofState* state, const char[] name)
+{
+	for (SymbolId id = state.symbols.nextNamed(name); (uint)id != 0; id = state.symbols.nextNamed(name, id))
+	{
+		SymbolDescriptor candidate = state.symbols.getSymbol((uint)id - 1);
+		if ((uint)candidate.owner != 0
+			&& (state.symbols.getSymbol((uint)candidate.owner - 1).kind != SymbolKind.NAMESPACE
+				|| availabilityStatesModuleRequirement(state, candidate.document)))
+			continue;
+		if (candidate.kind == SymbolKind.ALIAS || candidate.getContract().getAvailability() != 0
+			|| availabilityModuleRequirementOf(state, candidate).length != 0
+			|| availabilitySymbolHasTestMarker(state.inputs, candidate))
+			return true;
+	}
+	return false;
+}
+
+/// Returns what a use of [declaration] needs beyond its own requirement, because the build file of the referenced
+/// module that declares it requires that. Empty for a declaration of the root module.
+/// @remarks Only a declaration outside every namespace needs it so far; a namespace member is held to its own
+/// requirement alone.
+internal scoped(state) const char[] availabilityModuleRequirementOf(
+	AvailabilityProofState* state,
+	SymbolDescriptor declaration) =>
+	(uint)declaration.owner != 0 ? default : availabilityModuleRequirementText(state, declaration.document);
+
+/// Reports whether [document] is the interface of a module built apart. It prints the requirement of the module on each
+/// declaration, where it cannot be told from the declaration's own.
+internal bool availabilityStatesModuleRequirement(AvailabilityProofState* state, DocumentId document)
+{
+	for (nuint index = 0; index < state.inputs.length; index++)
+		if (state.inputs[index].document == document)
+			return state.inputs[index].declarationOnly;
+	return false;
+}
+
+/// Returns what the build file of the referenced module that holds [document] requires, or empty for the root's own.
+internal scoped(state) const char[] availabilityModuleRequirementText(AvailabilityProofState* state, DocumentId document)
+{
+	for (nuint index = 0; index < state.inputs.length; index++)
+		if (state.inputs[index].document == document)
+			return state.inputs[index].referencedRequirement;
+	return default;
+}
+
+/// Finds the namespace that the declaration around [span] is in, or zero for the root.
+SymbolId availabilityNamespaceAt(AvailabilityProofState* state, TextSpan span)
+{
+	if (state.scopeSpan.length != 0 && bodySpanContains(state.scopeSpan, span))
+		return state.scope.lexicalOwner;
+	SymbolId owner = (SymbolId)0;
+	SyntaxNodeDescriptor container = state.tree.getRoot();
+	uint ordinal = 0;
+	while (ordinal < container.childCount)
+	{
+		SyntaxChildDescriptor child = default;
+		if (!state.tree.getChild(container.id, ordinal++, out child) || child.kind != SyntaxChildKind.NODE)
+			continue;
+		if (child.node.span.start > span.start)
+			break;
+		bool around = bodySpanContains(child.node.span, span);
+		if (child.node.kind == SyntaxNodeKind.NAMESPACE_DECLARATION
+			|| child.node.kind == SyntaxNodeKind.NAMESPACE_BLOCK && around)
+			owner = availabilityDeclaredNamespace(state, child.node);
+		if (!around)
+			continue;
+		if (child.node.kind != SyntaxNodeKind.NAMESPACE_BLOCK && child.node.kind != SyntaxNodeKind.REQUIREMENT_SCOPE)
+		{
+			state.scopeSpan = child.node.span;
+			state.inTestDeclaration = availabilityDeclarationIsTest(state.tree, child.node);
+			break;
+		}
+		container = child.node;
+		ordinal = 0;
+	}
+	return owner;
+}
+
+/// Reports whether the top-level [declaration] carries a test attribute, which stands before everything else of it.
+bool availabilityDeclarationIsTest(SyntaxTree* tree, SyntaxNodeDescriptor declaration)
+{
+	LexedDocument* lexical = tree.getLexedDocument();
+	uint end = declaration.span.start + declaration.span.length;
+	uint depth = 0;
+	for (uint index = bodyTokenIndexAtOrAfter(lexical, declaration.span.start); index < lexical.getTokenCount(); index++)
+	{
+		SyntaxToken token = default;
+		if (!lexical.getToken(index, out token) || token.span.start >= end)
+			break;
+		if (bodyTokenEquals(tree, token, "("))
+			depth++;
+		else if (bodyTokenEquals(tree, token, ")") && depth != 0)
+			depth--;
+		else if (depth == 0 && token.kind != SyntaxTokenKind.ATTRIBUTE_IDENTIFIER)
+			return availabilityHasTestMarker(tree, declaration.span.start, token.span.start);
+	}
+	return false;
+}
+
+/// Finds the namespace that a namespace declaration or block names; its path always counts from the root.
+SymbolId availabilityDeclaredNamespace(AvailabilityProofState* state, SyntaxNodeDescriptor declaration)
+{
+	SyntaxNodeDescriptor path = bodyDirectNode(state.tree, declaration, SyntaxNodeKind.QUALIFIED_NAME, 0);
+	SemanticNameReference reference = default;
+	fixed char[SEMANTIC_NAME_PATH_CAPACITY] scratch = default;
+	if (path.id == (SyntaxId)0
+		|| !semanticReadNameReference(null, state.tree, path, &reference, scratch[..]))
+		return (SymbolId)0;
+	return semanticFindNamespace(state.symbols, reference.text);
+}
+
+/// Returns the path that ends with the identifier at [tokenIndex], from the first of the names that `::` joins to it.
+internal TextSpan availabilityPathEndingAt(SyntaxTree* tree, LexedDocument* lexical, uint tokenIndex, TextSpan name)
+{
+	uint start = name.start;
+	uint index = tokenIndex;
+	while (true)
+	{
+		uint before = availabilitySkipSeparatorBack(tree, lexical, index);
+		SyntaxToken qualifier = default;
+		if (before == index || before == 0 || !lexical.getToken(before - 1, out qualifier)
+			|| qualifier.kind != SyntaxTokenKind.IDENTIFIER)
+			return { start, name.start + name.length - start };
+		index = before - 1;
+		start = qualifier.span.start;
+	}
+}
+
+/// Returns the index of the first token of the `::` that ends before [index], which the lexer delivers as one token or
+/// as two; or [index] when no `::` is there.
+uint availabilitySkipSeparatorBack(SyntaxTree* tree, LexedDocument* lexical, uint index)
+{
+	SyntaxToken last = default;
+	if (index == 0 || !lexical.getToken(index - 1, out last))
+		return index;
+	if (bodyTokenEquals(tree, last, "::"))
+		return index - 1;
+	SyntaxToken first = default;
+	return index >= 2 && bodyTokenEquals(tree, last, ":") && lexical.getToken(index - 2, out first)
+		&& bodyTokenEquals(tree, first, ":") && first.span.start + 1 == last.span.start ? index - 2 : index;
+}
+
+/// Reports whether the identifier at [tokenIndex] is followed by `::`, so that it names a namespace.
+internal bool availabilityIsQualifier(SyntaxTree* tree, LexedDocument* lexical, uint tokenIndex)
+{
+	SyntaxToken first = default;
+	SyntaxToken second = default;
+	return lexical.getToken(tokenIndex + 1, out first) && (bodyTokenEquals(tree, first, "::")
+		|| bodyTokenEquals(tree, first, ":") && lexical.getToken(tokenIndex + 2, out second)
+			&& bodyTokenEquals(tree, second, ":") && first.span.start + 1 == second.span.start);
+}
+
+/// Reports whether the identifier at [tokenIndex] is the label of a named argument or of an initializer: it follows
+/// `(`, `,` or `{`, and a `:` follows it.
+internal bool availabilityIsArgumentLabel(SyntaxTree* tree, LexedDocument* lexical, uint tokenIndex)
+{
+	SyntaxToken before = default;
+	SyntaxToken after = default;
+	return tokenIndex != 0 && lexical.getToken(tokenIndex - 1, out before)
+		&& (bodyTokenEquals(tree, before, "(") || bodyTokenEquals(tree, before, ",")
+			|| bodyTokenEquals(tree, before, "{"))
+		&& lexical.getToken(tokenIndex + 1, out after) && bodyTokenEquals(tree, after, ":")
+		&& !availabilityIsQualifier(tree, lexical, tokenIndex);
+}

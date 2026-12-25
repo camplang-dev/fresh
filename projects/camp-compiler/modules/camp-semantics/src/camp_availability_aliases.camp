@@ -1,0 +1,235 @@
+namespace Camp;
+
+/// The longest alias chain one use follows. A cycle is reported where the aliases are bound.
+internal inline uint SEMANTIC_AVAILABILITY_ALIAS_DEPTH = 64;
+
+/// Reports whether the proof context [context] of the use at [span] makes every target that [aliasSymbol] can stand for
+/// there available.
+/// @remarks The requirement written on the alias itself is not part of this. When a target can be unavailable, writes
+/// what the use requires into [text] and sets [length], and clears [fits] when it does not fit.
+internal bool availabilityImpliesAliasTargets(
+	AvailabilityProofState* state,
+	TextSpan span,
+	AvailabilityRegionSet context,
+	SymbolDescriptor aliasSymbol,
+	bool implemented,
+	char[] text,
+	uint* length,
+	bool* fits,
+	within Allocator* allocator)
+{
+	uint requirement = availabilityAliasRequirement(state, span, context, aliasSymbol, implemented, 0);
+	if (requirement == uint.MAX)
+	{
+		state.resourceFailed = true;
+		return true;
+	}
+	if (requirement == 0)
+		return true;
+	fixed SyntaxConfigurationValue[SEMANTIC_AVAILABILITY_MAX_ATOMS] local = default;
+	uint localCount = 0;
+	if (!availabilityCollectSetAtoms(state, context, local[..], &localCount)
+		|| !availabilityCollectIndexAtoms(state.symbols, requirement, local[..], &localCount))
+		return availabilityTooComplex(state);
+	AvailabilityProofState narrowed = (*state);
+	narrowed.atoms = local[..localCount];
+	uint combinations = (uint)1 << localCount;
+	for (uint assignment = 0; assignment < combinations; assignment++)
+		if (availabilityEvaluateSet(&narrowed, context, assignment)
+			&& !availabilityEvaluateIndexFormula(&narrowed, requirement, assignment))
+		{
+			*fits = availabilityIndexFormulaText(state.symbols, requirement, text, length, 0);
+			return false;
+		}
+	return true;
+}
+
+/// Builds what a use of [aliasSymbol] requires because of the targets its arms name.
+/// @remarks An arm is chosen when its own condition holds and that of every earlier arm fails, so each arm adds "not
+/// chosen, or its target is available". A target that is itself an alias adds what its own arms require.
+/// @returns A formula of the symbol index, zero when every target is always available, or `uint.MAX` on failure.
+uint availabilityAliasRequirement(
+	AvailabilityProofState* state,
+	TextSpan span,
+	AvailabilityRegionSet context,
+	SymbolDescriptor aliasSymbol,
+	bool implemented,
+	uint depth,
+	within Allocator* allocator)
+{
+	SyntaxTree* tree = bodySourceTree(state.inputs, aliasSymbol.document);
+	if (tree == null || depth == SEMANTIC_AVAILABILITY_ALIAS_DEPTH)
+		return 0;
+	SyntaxNodeDescriptor declaration = semanticSourceNode(tree, aliasSymbol.span, SyntaxNodeKind.ALIAS_DECLARATION);
+	uint result = 0;
+	for (uint ordinal = 0; ordinal < declaration.childCount; ordinal++)
+	{
+		SyntaxChildDescriptor arm = default;
+		if (!tree.getChild(declaration.id, ordinal, out arm) || arm.kind != SyntaxChildKind.NODE
+			|| arm.node.kind != SyntaxNodeKind.ALIAS_TARGET_CANDIDATE)
+			continue;
+		uint chosen = state.symbols.getAliasChoiceFormula(aliasSymbol.id, arm.node.span.start);
+		bool last = chosen == 0;
+		uint target = availabilityAliasTargetRequirement(state, span, context, tree, aliasSymbol, arm.node,
+			implemented, depth);
+		if (target != 0 && target != uint.MAX)
+		{
+			for (uint earlierOrdinal = 0; earlierOrdinal < ordinal; earlierOrdinal++)
+			{
+				SyntaxChildDescriptor earlier = default;
+				if (tree.getChild(declaration.id, earlierOrdinal, out earlier) && earlier.kind == SyntaxChildKind.NODE
+					&& earlier.node.kind == SyntaxNodeKind.ALIAS_TARGET_CANDIDATE)
+					chosen = state.symbols.conjoinAvailability(chosen, state.symbols.negateAvailability(
+						state.symbols.getAliasChoiceFormula(aliasSymbol.id, earlier.node.span.start)));
+			}
+			target = state.symbols.conjoinAvailability(chosen, state.symbols.negateAvailability(target));
+			result = state.symbols.conjoinAvailability(result, state.symbols.negateAvailability(target));
+		}
+		if (target == uint.MAX || result == uint.MAX)
+			return uint.MAX;
+		// No arm after an unguarded one is ever chosen.
+		if (last)
+			break;
+	}
+	return result;
+}
+
+/// Builds the requirement of the declaration that one arm of [aliasSymbol] names, looked up where the alias is declared.
+/// @remarks A built-in type, and a name that the binding of the alias reports, requires nothing here. A base list may
+/// name an interface that is not always available, so [implemented] leaves an interface out.
+/// @returns A formula of the symbol index, zero when there is no requirement, or `uint.MAX` on failure.
+uint availabilityAliasTargetRequirement(
+	AvailabilityProofState* state,
+	TextSpan span,
+	AvailabilityRegionSet context,
+	SyntaxTree* tree,
+	SymbolDescriptor aliasSymbol,
+	SyntaxNodeDescriptor arm,
+	bool implemented,
+	uint depth,
+	within Allocator* allocator)
+{
+	SyntaxNodeDescriptor written = semanticFirstTypeNode(tree, arm);
+	SemanticNameReference reference = default;
+	fixed char[SEMANTIC_NAME_PATH_CAPACITY] scratch = default;
+	if (written.id == (SyntaxId)0 || !semanticReadNameReference(null, tree, written, &reference, scratch[..]))
+		return 0;
+	SemanticNameScope scope = default;
+	semanticBeginNameScope(&scope, aliasSymbol.owner, aliasSymbol.document);
+	semanticResolveQualifier(state.symbols, tree, &scope, &reference);
+	SymbolLookupResult found = semanticLookupVisibleName(state.symbols, tree, &scope, reference.getName());
+	if (!found.succeeded() || found.symbol.id == aliasSymbol.id)
+		return 0;
+	if ((uint)found.symbol.owner != 0 && availabilityStatesModuleRequirement(state, found.symbol.document))
+		return 0;
+	uint requirement = 0;
+	if (!implemented || found.symbol.kind != SymbolKind.INTERFACE)
+	{
+		requirement = state.symbols.conjoinAvailability(found.symbol.getContract().getAvailability(),
+			availabilityModuleRequirementBetween(state, aliasSymbol.document, found.symbol));
+		// A test attribute puts `requires (TEST_MODULE)` on its declaration.
+		if (availabilitySymbolHasTestMarker(state.inputs, found.symbol)
+			&& !availabilityUseIsTestContext(state, span, context))
+			requirement = state.symbols.conjoinAvailability(requirement, state.symbols.atomFormula("TEST_MODULE"));
+	}
+	if (requirement == uint.MAX || found.symbol.kind != SymbolKind.ALIAS)
+		return requirement;
+	return state.symbols.conjoinAvailability(requirement,
+		availabilityAliasRequirement(state, span, context, found.symbol, implemented, depth + 1));
+}
+
+/// Builds the requirement that its module places on the declaration [to] when a declaration in the document [from]
+/// names it, or zero when both come from modules with the same requirement.
+uint availabilityModuleRequirementBetween(
+	AvailabilityProofState* state,
+	DocumentId from,
+	SymbolDescriptor to,
+	within Allocator* allocator)
+{
+	const char[] required = availabilityModuleRequirementOf(state, to);
+	if (required.length == 0 || constantTextEquals(availabilityModuleRequirementText(state, from), required))
+		return 0;
+	char[] source = new char[required.length + 14] finally delete;
+	if (source.elements == null)
+		return uint.MAX;
+	appendAvailabilityModuleRequirement(source, 0, required);
+	ConditionalProjectionCreateResult projected = projectConditionalSource(source, state.atoms);
+	if (!projected.succeeded())
+		return uint.MAX;
+	uint result = state.symbols.importConfiguredFormula(projected.projection, source,
+		availabilityModuleFormula(projected.projection, 0));
+	releaseConditionalProjection(projected.projection);
+	return result;
+}
+
+/// Adds the distinct atoms of a formula of the symbol index to [local]; false when there are more than it holds.
+bool availabilityCollectIndexAtoms(
+	SymbolIndex* symbols,
+	uint formula,
+	SyntaxConfigurationValue[] local,
+	uint* count)
+{
+	if (formula == 0)
+		return true;
+	ConditionalAvailabilityFormulaDescriptor node = symbols.getAvailabilityFormula(formula);
+	if (node.getKind() == ConditionalFormulaKind.TRUE || node.getKind() == ConditionalFormulaKind.FALSE)
+		return true;
+	if (node.getKind() == ConditionalFormulaKind.ATOM)
+		return availabilityCollectName(local, count, node.getAtom());
+	return availabilityCollectIndexAtoms(symbols, node.getFirst(), local, count)
+		&& (node.getKind() == ConditionalFormulaKind.NOT
+			|| availabilityCollectIndexAtoms(symbols, node.getSecond(), local, count));
+}
+
+/// Evaluates a formula of the symbol index over the flag values that [assignment] gives the atoms of [state].
+bool availabilityEvaluateIndexFormula(AvailabilityProofState* state, uint formula, uint assignment)
+{
+	if (formula == 0)
+		return true;
+	ConditionalAvailabilityFormulaDescriptor node = state.symbols.getAvailabilityFormula(formula);
+	ConditionalFormulaKind kind = node.getKind();
+	if (kind == ConditionalFormulaKind.TRUE)
+		return true;
+	if (kind == ConditionalFormulaKind.FALSE)
+		return false;
+	if (kind == ConditionalFormulaKind.ATOM)
+	{
+		for (uint index = 0; index < state.atoms.length; index++)
+			if (constantTextEquals(state.atoms[index].name, node.getAtom()))
+				return (assignment & (1u << index)) != 0;
+		return false;
+	}
+	bool first = availabilityEvaluateIndexFormula(state, node.getFirst(), assignment);
+	if (kind == ConditionalFormulaKind.NOT)
+		return !first;
+	bool second = availabilityEvaluateIndexFormula(state, node.getSecond(), assignment);
+	return kind == ConditionalFormulaKind.AND ? first && second
+		: kind == ConditionalFormulaKind.OR ? first || second : first != second;
+}
+
+/// Prints a formula of the symbol index as a requirement; false when it does not fit [buffer] or is too deep.
+bool availabilityIndexFormulaText(SymbolIndex* symbols, uint formula, char[] buffer, uint* length, uint depth)
+{
+	if (depth > 12)
+		return false;
+	if (formula == 0)
+		return semanticNarrowAppend(buffer, length, "true");
+	ConditionalAvailabilityFormulaDescriptor node = symbols.getAvailabilityFormula(formula);
+	ConditionalFormulaKind kind = node.getKind();
+	if (kind == ConditionalFormulaKind.TRUE)
+		return semanticNarrowAppend(buffer, length, "true");
+	if (kind == ConditionalFormulaKind.FALSE)
+		return semanticNarrowAppend(buffer, length, "false");
+	if (kind == ConditionalFormulaKind.ATOM)
+		return semanticNarrowAppend(buffer, length, node.getAtom());
+	if (kind == ConditionalFormulaKind.NOT)
+		return semanticNarrowAppend(buffer, length, "!(")
+			&& availabilityIndexFormulaText(symbols, node.getFirst(), buffer, length, depth + 1)
+			&& semanticNarrowAppend(buffer, length, ")");
+	return semanticNarrowAppend(buffer, length, "(")
+		&& availabilityIndexFormulaText(symbols, node.getFirst(), buffer, length, depth + 1)
+		&& semanticNarrowAppend(buffer, length, kind == ConditionalFormulaKind.AND ? ") && ("
+			: kind == ConditionalFormulaKind.OR ? ") || (" : ") ^ (")
+		&& availabilityIndexFormulaText(symbols, node.getSecond(), buffer, length, depth + 1)
+		&& semanticNarrowAppend(buffer, length, ")");
+}

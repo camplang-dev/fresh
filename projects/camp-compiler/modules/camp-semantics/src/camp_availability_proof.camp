@@ -1,6 +1,6 @@
 namespace Camp;
 
-struct AvailabilityProofState
+internal struct AvailabilityProofState
 {
 	SemanticAvailabilityAnalysis* analysis;
 	SymbolIndexInput[] inputs;
@@ -16,6 +16,12 @@ struct AvailabilityProofState
 	bool limitReported;
 	/// The formula of the module requirement, which holds around every use of this document; 0 when there is none.
 	uint moduleFormula;
+	/// Where names are looked up from. It keeps the imports of the document and the namespace of [scopeSpan].
+	SemanticNameScope* scope;
+	/// The declaration that the last name looked up is in; every name inside it has the same namespace.
+	TextSpan scopeSpan;
+	/// Whether that declaration carries a test attribute, so that it exists only where `TEST_MODULE` holds.
+	bool inTestDeclaration;
 }
 
 /// Names the body diagnostic for a source projection failure: a flag nothing declares is its own error, and any
@@ -132,6 +138,9 @@ public SemanticAvailabilityResult analyzeSemanticAvailability(
 		};
 		if (moduleRequirement.length != 0)
 			state.moduleFormula = availabilityModuleFormula(projection, sourceLength);
+		SemanticNameScope scope = default;
+		semanticBeginNameScope(&scope, (SymbolId)0, state.document);
+		state.scope = &scope;
 		proveAvailabilityAliases(&state);
 		proveAvailabilityUses(&state);
 		proveAvailabilityTypeUses(&state, inputs[inputIndex].declarationOnlyProducer);
@@ -326,18 +335,22 @@ void proveAvailabilityUses(
 		SyntaxToken token = default;
 		if (!document.getToken(tokenIndex, out token)
 			|| token.kind != SyntaxTokenKind.IDENTIFIER
-			|| !availabilityInsideBody(state.tree, token.span))
+			|| !availabilityInsideBody(state.tree, token.span)
+			|| availabilityIsQualifier(state.tree, document, tokenIndex))
 			continue;
 		fixed char[SEMANTIC_SIGNATURE_TEXT_CAPACITY] name = default;
 		uint required = 0;
 		if (token.span.length > name.length
 			|| state.tree.copySource(token.span, name, out required) != OperationStatus.OK)
 			continue;
-		SymbolLookupResult lookup = state.symbols.lookup(
-			(SymbolId)0, name[..required], state.document);
-		if (!lookup.succeeded() || lookup.symbol.document == state.document
-				&& lookup.symbol.span.start <= token.span.start
-				&& token.span.start < lookup.symbol.span.start + lookup.symbol.span.length)
+		TextSpan path = availabilityPathEndingAt(state.tree, document, tokenIndex, token.span);
+		SymbolId declared = availabilityLookupName(state, path);
+		if ((uint)declared == 0)
+			continue;
+		SymbolDescriptor symbol = state.symbols.getSymbol((uint)declared - 1);
+		if (symbol.document == state.document
+				&& symbol.span.start <= token.span.start
+				&& token.span.start < symbol.span.start + symbol.span.length)
 			continue;
 		AvailabilityRegionSet useRequirements = availabilityContextAt(state, token.span);
 		uint reportedBefore = state.analysis.getDiagnosticCount();
@@ -346,26 +359,36 @@ void proveAvailabilityUses(
 		fixed char[SEMANTIC_CONTRIBUTION_PREDICATE_CAPACITY] declarationText = default;
 		uint declarationLength = 0;
 		bool declarationTextFits = true;
-		if (lookup.symbol.document != state.document)
-			available = availabilityImpliesAcrossDocuments(state, useRequirements, lookup.symbol,
+		if (symbol.document != state.document)
+			available = availabilityImpliesAcrossDocuments(state, useRequirements, symbol,
 				declarationText[..], &declarationLength, &declarationTextFits);
 		else
 		{
-			AvailabilityRegionSet declaredHere = availabilityRegionsAt(state.projection, lookup.symbol.span);
+			AvailabilityRegionSet declaredHere = availabilityRegionsAt(state.projection, symbol.span);
 			available = availabilityImplies(state, useRequirements, declaredHere);
 			if (!available)
 				declarationTextFits = availabilitySetText(state.projection, state.source, declaredHere,
 					declarationText[..], &declarationLength);
 		}
-		bool testMarked = availabilitySymbolHasTestMarker(state.inputs, lookup.symbol);
-		// A selected member or a local or parameter that shares the name of a guarded declaration
-		// does not refer to it.
-		if ((!available || testMarked)
+		bool testMarked = availabilitySymbolHasTestMarker(state.inputs, symbol);
+		fixed char[SEMANTIC_CONTRIBUTION_PREDICATE_CAPACITY] targetText = default;
+		uint targetLength = 0;
+		bool targetTextFits = true;
+		bool targetsAvailable = symbol.kind != SymbolKind.ALIAS
+			|| availabilityImpliesAliasTargets(state, token.span, useRequirements, symbol, false,
+				targetText[..], &targetLength, &targetTextFits);
+		// A selected member, a local or a parameter that shares the name of a guarded declaration does not refer to
+		// it. A name qualified by its namespace can only mean the declaration.
+		if ((!available || testMarked || !targetsAvailable) && path.length == token.span.length
 			&& availabilityNameIsOtherThanGlobal(state, document, tokenIndex, token, name[..required]))
 			continue;
 		if (!available)
-			reportUnprovenUse(state, token.span, { lookup.symbol.document, lookup.symbol.nameSpan },
+			reportUnprovenUse(state, token.span, { symbol.document, symbol.nameSpan },
 				useRequirements, declarationText[..declarationLength], declarationTextFits);
+		// Explicit mode reports a use once, whether the alias or its target is unavailable.
+		if (!targetsAvailable && state.analysis.getDiagnosticCount() == reportedBefore)
+			reportUnprovenUse(state, token.span, { symbol.document, symbol.nameSpan },
+				useRequirements, targetText[..targetLength], targetTextFits);
 		// A test attribute puts `requires (TEST_MODULE)` on its declaration, so production code may not use it.
 		if (state.analysis.getDiagnosticCount() == reportedBefore
 			&& testMarked
@@ -373,7 +396,7 @@ void proveAvailabilityUses(
 			reportAvailability(state,
 				SemanticBodyDiagnosticCode.AVAILABILITY_UNGUARDED_USE,
 				token.span,
-				{ lookup.symbol.document, lookup.symbol.nameSpan });
+				{ symbol.document, symbol.nameSpan });
 	}
 }
 
@@ -388,7 +411,8 @@ bool availabilityNameIsOtherThanGlobal(
 	SyntaxToken token,
 	const char[] name)
 {
-	if (availabilityIsMemberSelector(state, lexical, tokenIndex))
+	if (availabilityIsMemberSelector(state, lexical, tokenIndex)
+		|| availabilityIsArgumentLabel(state.tree, lexical, tokenIndex))
 		return true;
 	for (uint nodeIndex = 0; nodeIndex < state.tree.getNodeCount(); nodeIndex++)
 	{
@@ -456,16 +480,20 @@ bool availabilityIsMemberSelector(
 
 /// Reports whether [symbol] is written with `@test`, `@testonly` or `@factorytest`, which keep it out of
 /// production builds.
-bool availabilitySymbolHasTestMarker(SymbolIndexInput[] inputs, SymbolDescriptor symbol)
+internal bool availabilitySymbolHasTestMarker(SymbolIndexInput[] inputs, SymbolDescriptor symbol)
 {
 	SyntaxTree* tree = bodySourceTree(inputs, symbol.document);
-	if (tree == null)
-		return false;
+	return tree != null && availabilityHasTestMarker(tree, symbol.span.start, symbol.nameSpan.start);
+}
+
+/// Reports whether one of those attributes is written from [start] up to [end].
+internal bool availabilityHasTestMarker(SyntaxTree* tree, uint start, uint end)
+{
 	LexedDocument* lexical = tree.getLexedDocument();
-	for (uint index = bodyTokenIndexAtOrAfter(lexical, symbol.span.start); index < lexical.getTokenCount(); index++)
+	for (uint index = bodyTokenIndexAtOrAfter(lexical, start); index < lexical.getTokenCount(); index++)
 	{
 		SyntaxToken token = default;
-		if (!lexical.getToken(index, out token) || token.span.start >= symbol.nameSpan.start)
+		if (!lexical.getToken(index, out token) || token.span.start >= end)
 			break;
 		if (token.kind != SyntaxTokenKind.ATTRIBUTE_IDENTIFIER || token.span.length > 12)
 			continue;
@@ -483,7 +511,7 @@ bool availabilitySymbolHasTestMarker(SymbolIndexInput[] inputs, SymbolDescriptor
 
 /// Reports whether the use at [span] is in test code: inside a declaration that carries a test
 /// attribute, or where the configuration requirements prove `TEST_MODULE`.
-bool availabilityUseIsTestContext(
+internal bool availabilityUseIsTestContext(
 	AvailabilityProofState* state,
 	TextSpan span,
 	AvailabilityRegionSet useRequirements)
@@ -546,20 +574,16 @@ void proveAvailabilityTypeUses(
 			|| node.kind != SyntaxNodeKind.QUALIFIED_NAME_TYPE || node.missing
 			|| availabilityInsideBody(state.tree, node.span))
 			continue;
-		fixed char[SEMANTIC_SIGNATURE_TEXT_CAPACITY] name = default;
-		uint required = 0;
-		if (node.span.length > name.length
-			|| state.tree.copySource(node.span, name, out required) != OperationStatus.OK
-			|| !availabilityPlainName(name[..required]))
+		SymbolId declared = availabilityLookupName(state, node.span);
+		if ((uint)declared == 0)
 			continue;
-		SymbolLookupResult lookup = state.symbols.lookup(
-			(SymbolId)0, name[..required], state.document);
-		if (!lookup.succeeded() || !availabilityIsTypeSymbol(lookup.symbol.kind)
-			|| lookup.symbol.document == state.document
-				&& lookup.symbol.span.start <= node.span.start
-				&& node.span.start < lookup.symbol.span.start + lookup.symbol.span.length)
+		SymbolDescriptor symbol = state.symbols.getSymbol((uint)declared - 1);
+		if (!availabilityIsTypeSymbol(symbol.kind)
+			|| symbol.document == state.document
+				&& symbol.span.start <= node.span.start
+				&& node.span.start < symbol.span.start + symbol.span.length)
 			continue;
-		if (lookup.symbol.kind == SymbolKind.INTERFACE
+		if (symbol.kind == SymbolKind.INTERFACE
 			&& availabilityNamesImplementedInterface(state, document, node))
 			continue;
 		AvailabilityRegionSet useRequirements = availabilityContextAt(state, node.span);
@@ -568,19 +592,29 @@ void proveAvailabilityTypeUses(
 		uint declarationLength = 0;
 		bool declarationTextFits = true;
 		bool available = true;
-		if (lookup.symbol.document != state.document)
-			available = availabilityImpliesAcrossDocuments(state, useRequirements, lookup.symbol,
+		if (symbol.document != state.document)
+			available = availabilityImpliesAcrossDocuments(state, useRequirements, symbol,
 				declarationText[..], &declarationLength, &declarationTextFits);
 		else
 		{
-			AvailabilityRegionSet declaredHere = availabilityRegionsAt(state.projection, lookup.symbol.span);
+			AvailabilityRegionSet declaredHere = availabilityRegionsAt(state.projection, symbol.span);
 			available = availabilityImplies(state, useRequirements, declaredHere);
 			if (!available)
 				declarationTextFits = availabilitySetText(state.projection, state.source, declaredHere,
 					declarationText[..], &declarationLength);
 		}
+		uint reportedBefore = state.analysis.getDiagnosticCount();
 		if (!available)
-			reportUnprovenUse(state, node.span, { lookup.symbol.document, lookup.symbol.nameSpan },
+			reportUnprovenUse(state, node.span, { symbol.document, symbol.nameSpan },
+				useRequirements, declarationText[..declarationLength], declarationTextFits);
+		if (symbol.kind != SymbolKind.ALIAS || state.analysis.getDiagnosticCount() != reportedBefore)
+			continue;
+		declarationLength = 0;
+		declarationTextFits = true;
+		if (!availabilityImpliesAliasTargets(state, node.span, useRequirements, symbol,
+			availabilityNamesImplementedInterface(state, document, node), declarationText[..], &declarationLength,
+			&declarationTextFits))
+			reportUnprovenUse(state, node.span, { symbol.document, symbol.nameSpan },
 				useRequirements, declarationText[..declarationLength], declarationTextFits);
 	}
 }
@@ -654,21 +688,6 @@ bool availabilityIsTypeSymbol(SymbolKind kind) =>
 	kind == SymbolKind.STRUCT || kind == SymbolKind.CLASS || kind == SymbolKind.INTERFACE
 	|| kind == SymbolKind.ENUM || kind == SymbolKind.NEWTYPE || kind == SymbolKind.ALIAS;
 
-bool availabilityPlainName(const char[] name)
-{
-	if (name.length == 0)
-		return false;
-	for (uint index = 0; index < name.length; index++)
-	{
-		char value = name[index];
-		bool word = value == '_' || (value >= 'a' && value <= 'z')
-			|| (value >= 'A' && value <= 'Z') || (index != 0 && value >= '0' && value <= '9');
-		if (!word)
-			return false;
-	}
-	return true;
-}
-
 /// Reports whether [node] sits in a base list or follows the `:` of an implementation.
 bool availabilityNamesImplementedInterface(
 	AvailabilityProofState* state,
@@ -708,7 +727,7 @@ bool availabilityNamesImplementedInterface(
 }
 
 /// Writes the directive `requires (EXPRESSION);` after the [sourceLength] characters of [buffer], on its own line.
-void appendAvailabilityModuleRequirement(char[] buffer, uint sourceLength, const char[] expression)
+internal void appendAvailabilityModuleRequirement(char[] buffer, uint sourceLength, const char[] expression)
 {
 	const char[] opening = "\nrequires (";
 	const char[] closing = ");\n";
@@ -724,7 +743,7 @@ void appendAvailabilityModuleRequirement(char[] buffer, uint sourceLength, const
 /// Finds the formula of the module requirement directive that [appendAvailabilityModuleRequirement] put after the
 /// first [sourceLength] characters: the last file-wide region, whose guard starts there. 0 when the directive did not
 /// project.
-uint availabilityModuleFormula(ConditionalProjection* projection, uint sourceLength)
+internal uint availabilityModuleFormula(ConditionalProjection* projection, uint sourceLength)
 {
 	for (uint index = projection.getRegionCount(); index != 0; index--)
 	{
@@ -797,7 +816,7 @@ bool availabilityImplies(
 }
 
 /// Adds [name] to [local] unless it is there; false when [local] is full.
-bool availabilityCollectName(
+internal bool availabilityCollectName(
 	SyntaxConfigurationValue[] local,
 	uint* count,
 	unscoped(local) const char[] name)
@@ -831,7 +850,7 @@ bool availabilityCollectAtoms(
 			|| availabilityCollectAtoms(state, node.second, local, count));
 }
 
-bool availabilityCollectSetAtoms(
+internal bool availabilityCollectSetAtoms(
 	unscoped(local) AvailabilityProofState* state,
 	AvailabilityRegionSet requirements,
 	SyntaxConfigurationValue[] local,
@@ -844,7 +863,7 @@ bool availabilityCollectSetAtoms(
 }
 
 /// Reports, once per file, that a check named more atoms than its truth table holds; the check then counts as proved.
-bool availabilityTooComplex(AvailabilityProofState* state)
+internal bool availabilityTooComplex(AvailabilityProofState* state)
 {
 	if (!state.limitReported)
 	{
@@ -854,11 +873,14 @@ bool availabilityTooComplex(AvailabilityProofState* state)
 	return true;
 }
 
-bool availabilityEvaluateSet(
+internal bool availabilityEvaluateSet(
 	AvailabilityProofState* state,
 	AvailabilityRegionSet requirements,
 	uint assignment)
 {
+	for (uint atom = 0; state.inTestDeclaration && atom < state.atoms.length; atom++)
+		if ((assignment & (1u << atom)) == 0 && constantTextEquals(state.atoms[atom].name, "TEST_MODULE"))
+			return false;
 	for (uint index = 0; index < requirements.count; index++)
 		if (!availabilityEvaluateFormula(state, requirements.formulas[index], assignment))
 			return false;
@@ -918,10 +940,9 @@ bool availabilityImpliesAcrossDocuments(
 	if (tree == null)
 		return false;
 	// A declaration of a referenced module also needs what that module's build file requires.
-	const char[] referenced = default;
-	for (nuint inputIndex = 0; inputIndex < state.inputs.length; inputIndex++)
-		if (state.inputs[inputIndex].document == declaration.document)
-			referenced = state.inputs[inputIndex].referencedRequirement;
+	const char[] referenced = availabilityModuleRequirementOf(state, declaration);
+	if (referenced.length == 0 && declaration.getContract().getAvailability() == 0)
+		return true;
 	uint sourceLength = tree.getSourceLength();
 	char[] source = new char[referenced.length == 0 ? sourceLength : sourceLength + (uint)referenced.length + 14];
 	if (source.elements == null)
