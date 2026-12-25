@@ -317,7 +317,8 @@ OperationStatus publishCapturedProject(const Project* project, const BuildOption
 	status = collectProjectConsumerNatives(project, context, &consumer);
 	if (status != OK)
 		return status;
-	ProjectNativeBuild build = { .consumer = &consumer, .target = context, .catalog = project.core.borrowWaystoneCatalog(),
+	ProjectNativeBuild build = { .consumer = &consumer, .target = context, .resolved = selected,
+		.catalog = project.core.borrowWaystoneCatalog(),
 		.platform = platformName, .directory = project.projectDirectory(), .project = project, .profile = profile,
 		.debugInfo = options != null && options.debugInfo,
 		.rebuild = options != null && options.rebuild, .identity = project.core.buildIdentity(), .observer = observer,
@@ -422,6 +423,10 @@ internal struct ProjectNativeBuild
 	bool workDirectoryCollision;
 	// The root build's own native libraries and runtime directories; null for a build with none to name.
 	const ProjectConsumerNatives* consumer;
+	// The same target as [target], for settling the flags that `.wir` references declare.
+	ResolvedTarget* resolved;
+	// The library of a shared package: the program's own configuration stops at it.
+	bool sharedPackage;
 }
 
 // [buildPath] is the build file that [image] was compiled from, and empty when this machine has no sources for it.
@@ -529,6 +534,12 @@ internal OperationStatus publishProjectNativeImage(const ProjectNativeBuild* bui
 		.sourceLines = sourceLines };
 	if (result.artifact != BuildArtifact.EXECUTABLE)
 		deliveryOptions.publicHeaderModules = headerModules[..nativeCount];
+	ProjectCTreeFlags settled = default;
+	finally delete settled.flags;
+	status = settleProjectNativeFlags(build, name, image, providers, result, &settled);
+	if (status != OK)
+		return status;
+	deliveryOptions.flags = settled.flags[..settled.count];
 	delivery.setOptions(&deliveryOptions);
 	// Windows C declares data from a DLL differently from data in a static library, so the libraries are read before it
 	// is written.
@@ -546,6 +557,77 @@ internal OperationStatus publishProjectNativeImage(const ProjectNativeBuild* bui
 	observeProjectBuild(build.observer, name, ProjectBuildPhase.FINGERPRINT, false);
 	return publishCampNativeProduct(delivery, build, result, metadata, links[..linkCount], &validation, name,
 		cacheTree ? fingerprint[..] : default);
+}
+
+// The image of a `.wir` reference holds each flag at the value it was built with. This settles one value for each flag
+// from every image, as a run does, and lists it so that the C code takes it as the flag's default.
+OperationStatus settleProjectNativeFlags(const ProjectNativeBuild* build, const char[] name,
+	const Wstn::WirModuleImage* image, ProjectProviderSet* providers, BuildResult* result, ProjectCTreeFlags* settled,
+	within allocator)
+{
+	nuint capacity = 0;
+	for (uint index = 0; providers != null && index < providers.visibleCount(); index++)
+		capacity += providers.visibleAt(index).flags.length;
+	if (capacity == 0)
+		return OK;
+	Table<ProjectRuntimeInput> inputs = default;
+	finally releaseProjectRuntimeInputs(&inputs);
+	for (uint index = 0; index <= providers.visibleCount(); index++)
+	{
+		ProjectProvider* provider = index == 0 ? null : providers.visibleAt(index - 1);
+		if (provider != null && (provider.apiOnly || provider.apiReference || provider.metadataOnly || provider.sharedPackage))
+			continue;
+		ProjectRuntimeInput input = { .image = provider == null ? image : provider.image, .source = provider };
+		OperationStatus selected = selectProjectRuntimeFacts(input.image, build.resolved, out input.facts);
+		if (selected != OK)
+			return selected;
+		if (!inputs.append(input))
+		{
+			delete input.facts;
+			return RESOURCE_LIMIT;
+		}
+	}
+	PortableFileProblemSink report = (PortableFileProblem problem, const char[] path, const char[] detail) =>
+		keepProjectPublicationDetail(result, path, detail);
+	OperationStatus status = build.sharedPackage
+		? settleProjectRuntimeFlags(&inputs, build.resolved, default, name, report)
+		: settleProjectBuiltRuntimeFlags(&inputs, build.resolved, build.project, name, report);
+	if (status != OK)
+		return status;
+	settled.flags = new Wstn::AotDeliveryFlag[capacity];
+	if (settled.flags.elements == null)
+		return RESOURCE_LIMIT;
+	for (uint index = 0; index < providers.visibleCount(); index++)
+		foreach (CampMetadataFlagView flag in providers.visibleAt(index).flags)
+		{
+			const byte[] bytes = flag.getName();
+			const char[] flagName = { .elements = (const char*)bytes.elements, .length = bytes.length };
+			bool value;
+			if (findProjectSettledFlag(&inputs, flagName, out value))
+				addProjectCTreeFlag(settled, flagName, value ? "true" : "false", false, false, false);
+		}
+	return OK;
+}
+
+// The value that settling gave an image's definition of the flag [name]; false when it replaced none.
+bool findProjectSettledFlag(Table<ProjectRuntimeInput>* inputs, const char[] name, out bool value)
+{
+	value = false;
+	for (uint input = 0; input < inputs.count; input++)
+	{
+		ProjectRuntimeInput* kept = inputs.at(input);
+		for (nuint index = 0; index < kept.facts.length; index++)
+		{
+			fixed char[128] fact;
+			uint length;
+			if (!kept.facts[index].replaces || !kept.image.copyFactName((uint)index, fact[..], out length)
+				|| fact[..length].compareTo(name) != 0)
+				continue;
+			value = kept.facts[index].value;
+			return true;
+		}
+	}
+	return false;
 }
 
 bool fingerprintNativeCTree(const ProjectNativeBuild* build, const Wstn::WirModuleImage* image, ProjectProviderSet* providers,
