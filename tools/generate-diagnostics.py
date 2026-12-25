@@ -26,7 +26,7 @@ MODULES = os.path.join(ROOT, 'modules')
 # The contexts whose failures can carry a related location and arguments, and what an argument
 # `form:source` means: how the symbol is written, and which field of the failure names it.
 SHAPED = ('body', 'signature', 'constant')
-FORMS = {'name': 'NAME', 'namespace': 'NAMESPACE', 'qualified': 'QUALIFIED_NAMESPACE'}
+FORMS = {'name': 'NAME', 'namespace': 'NAMESPACE', 'qualified': 'QUALIFIED_NAMESPACE', 'kind': 'KIND'}
 SOURCES = {'subject': 'SUBJECT', 'other': 'OTHER_SUBJECT', 'detail': 'DETAIL'}
 
 CATALOG_FILE = 'camp-diagnostics/src/camp_diagnostic_catalog.camp'
