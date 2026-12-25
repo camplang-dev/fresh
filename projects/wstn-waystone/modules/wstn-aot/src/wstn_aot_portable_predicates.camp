@@ -22,6 +22,8 @@ public escaped class WirAotPortablePredicates
 	Allocator* conditionAllocator;
 	// The image's target conditions in fact order; the names are slices of the image.
 	escaped WirAotPortableFact[] facts;
+	// The facts from this one on are not the image's: the formulas of its flags name them.
+	uint imageFactCount;
 	Allocator* factAllocator;
 	// For each fact that is a flag a build sets, the condition its image defines it by: the value in the build that
 	// wrote the image.
@@ -291,7 +293,7 @@ public escaped class WirAotPortablePredicates
 	internal WirAotPortableFact factAt(uint index) => this.facts[index];
 
 	// Reads the image's fact names, in fact-ID order from one. Returns false when they are malformed or memory runs out.
-	internal bool readFacts(WirImageView image, within allocator)
+	internal bool readFacts(WirImageView image, const ToolchainFlag[] flags, within allocator)
 	{
 		this.factAllocator = allocator;
 		this.pool = within (allocator) new WirAotCondPool();
@@ -303,9 +305,14 @@ public escaped class WirAotPortablePredicates
 		const byte[] bytes = section.payload();
 		if ((nuint)section.entryCount() > bytes.length / 5)
 			return false;
-		this.facts = within (allocator) new WirAotPortableFact[section.entryCount()] { ? };
-		if (this.facts.elements == null)
+		uint named = 0;
+		foreach (ToolchainFlag flag in flags)
+			named += countWirAotFormulaNames(flag.formula);
+		WirAotPortableFact[] room = within (allocator) new WirAotPortableFact[(nuint)section.entryCount() + named] { ? };
+		if (room.elements == null)
 			return false;
+		this.imageFactCount = section.entryCount();
+		this.facts = (escaped)room[..this.imageFactCount];
 		nuint offset = 0;
 		for (nuint index = 0; index < this.facts.length; index++)
 		{
@@ -319,7 +326,102 @@ public escaped class WirAotPortablePredicates
 			this.facts[index].name = { .elements = (const char*)&bytes[offset], .length = length };
 			offset += length;
 		}
+		// The formula of a flag that the image tests may name facts that the image does not.
+		for (uint index = 0; index < this.facts.length; index++)
+		{
+			int flag = findWirAotFlag(flags, this.facts[index].name);
+			if (flag < 0)
+				continue;
+			WirAotFormulaCursor cursor = { flags[flag].formula };
+			while (true)
+			{
+				const char[] name = cursor.nextName();
+				if (name.length == 0)
+					break;
+				if (this.findFact(name) >= 0)
+					continue;
+				uint added = (uint)this.facts.length;
+				room[added] = default;
+				room[added].name = (escaped const char[])name;
+				this.facts = (escaped)room[..added + 1];
+			}
+		}
 		return true;
+	}
+
+	int findFact(const char[] name)
+	{
+		for (uint index = 0; index < this.facts.length; index++)
+			if (this.facts[index].name.compareTo(name) == 0)
+				return (int)index;
+		return -1;
+	}
+
+	// Reads the formula at [cursor] as a condition over the facts, from the operator with [precedence]: 0 `||`, 1 `&&`,
+	// 2 `^`. Returns false when it is malformed or names something that is neither a fact nor a flag.
+	bool readFormula(WirAotFormulaCursor* cursor, const ToolchainFlag[] flags, uint precedence, uint depth,
+		out WirAotCond value)
+	{
+		if (precedence == 3)
+			return this.readFormulaTerm(cursor, flags, depth, out value);
+		if (!this.readFormula(cursor, flags, precedence + 1, depth, out value))
+			return false;
+		const char[] operation = precedence == 0 ? "||" : precedence == 1 ? "&&" : "^";
+		while (cursor.take(operation))
+		{
+			WirAotCond right;
+			if (!this.readFormula(cursor, flags, precedence + 1, depth, out right))
+				return false;
+			value = precedence == 0 ? this.pool.or(value, right) : precedence == 1 ? this.pool.and(value, right)
+				: this.pool.or(this.pool.without(value, right), this.pool.without(right, value));
+		}
+		return true;
+	}
+
+	bool readFormulaTerm(WirAotFormulaCursor* cursor, const ToolchainFlag[] flags, uint depth, out WirAotCond value)
+	{
+		value = this.never();
+		if (depth == 64)
+			return false;
+		if (cursor.take("!"))
+		{
+			if (!this.readFormulaTerm(cursor, flags, depth + 1, out value))
+				return false;
+			value = this.pool.not(value);
+			return true;
+		}
+		if (cursor.take("("))
+			return this.readFormula(cursor, flags, 0, depth + 1, out value) && cursor.take(")");
+		const char[] name = cursor.takeName();
+		if (name.compareTo("true") == 0 || name.compareTo("false") == 0)
+		{
+			value = name.compareTo("true") == 0 ? this.always() : this.never();
+			return true;
+		}
+		int flag = findWirAotFlag(flags, name);
+		// A flag that no build sets has no macro, so its own formula stands in its place.
+		if (flag >= 0 && !isWirAotSettableFlag(flags[flag]) && flags[flag].kind != ToolchainFlagKind.VARIANT)
+		{
+			WirAotFormulaCursor inner = { flags[flag].formula };
+			return this.readFormula(&inner, flags, 0, depth + 1, out value) && inner.atEnd();
+		}
+		int fact = this.findFact(name);
+		if (fact < 0 || this.facts[fact].kind == WIR_AOT_FACT_UNRESOLVED)
+			return false;
+		value = this.facts[fact].kind == WIR_AOT_FACT_TRUE ? this.always()
+			: this.facts[fact].kind == WIR_AOT_FACT_FALSE ? this.never() : this.pool.fact((uint)fact);
+		return true;
+	}
+
+	// The condition that [flag] holds by: the build's when it says so, and otherwise [image], the image's own.
+	bool defineFlag(ToolchainFlag flag, const ToolchainFlag[] flags, WirAotCond image, out WirAotCond definition)
+	{
+		definition = flag.kind == ToolchainFlagKind.SET_TRUE ? this.always()
+			: flag.kind == ToolchainFlagKind.SET_FALSE ? this.never() : image;
+		if (flag.formula.length == 0 || (flag.kind != ToolchainFlagKind.SET_FORMULA && flag.kind != ToolchainFlagKind.DEFAULT_FORMULA))
+			return true;
+		WirAotFormulaCursor cursor = { flag.formula };
+		return this.readFormula(&cursor, flags, 0, 0, out definition) && cursor.atEnd();
 	}
 
 	internal uint pointerSizeAt(uint index) => this.pointerSizes[index];
@@ -337,6 +439,8 @@ public escaped class WirAotPortablePredicates
 			bool value = known && assignments[index].value;
 			if (isWirAotCatalogFact(context, this.facts[index].name))
 			{
+				if (index >= this.imageFactCount)
+					value = context.factEnabled(this.facts[index].name);
 				this.facts[index].kind = WIR_AOT_FACT_TARGET;
 				if (value)
 					this.facts[index].trueOn |= bit;
@@ -374,9 +478,16 @@ public escaped class WirAotPortablePredicates
 			if (this.definitions.elements == null)
 				return false;
 		}
+		// A flag that only a formula names is a variable like the ones the image tests.
+		for (uint index = this.imageFactCount; index < this.facts.length; index++)
+			if (findWirAotSettableFlag(flags, this.facts[index].name, out ToolchainFlagKind added))
+			{
+				this.facts[index].kind = WIR_AOT_FACT_FLAG;
+				this.facts[index].declared = added;
+			}
 		for (nuint index = 0; index < this.facts.length; index++)
 		{
-			if (this.facts[index].kind == WIR_AOT_FACT_UNRESOLVED)
+			if (this.facts[index].kind == WIR_AOT_FACT_UNRESOLVED && index < this.imageFactCount)
 				this.anyUnresolved = true;
 			if (this.facts[index].kind == WIR_AOT_FACT_TARGET && opensWirAotVariant(flags, this.facts[index].name))
 			{
@@ -402,7 +513,7 @@ public escaped class WirAotPortablePredicates
 			uint first = view.first(predicate);
 			if (operation == FACT)
 			{
-				if (first == 0 || first > this.facts.length)
+				if (first == 0 || first > this.imageFactCount)
 					return false;
 				// A fact the image defines is its definition, and the build's facts do not fix it. A flag that a build
 				// sets is a variable of its own instead, so that the tree tests its macro.
@@ -432,12 +543,104 @@ public escaped class WirAotPortablePredicates
 			else
 				this.conds[index] = this.pool.or(left, this.conds[view.second(predicate)]);
 		}
+		for (uint index = 0; index < this.facts.length; index++)
+		{
+			int flag = this.facts[index].kind == WIR_AOT_FACT_FLAG ? findWirAotFlag(flags, this.facts[index].name) : -1;
+			if (flag < 0)
+				continue;
+			WirAotCond image = index < this.imageFactCount ? this.definitions[index]
+				: flags[flag].kind == ToolchainFlagKind.DEFAULT_TRUE ? this.always() : this.never();
+			WirAotCond definition;
+			if (!this.defineFlag(flags[flag], flags, image, out definition))
+				return false;
+			this.definitions[index] = definition;
+		}
 		return !this.pool.hasFailed();
 	}
 }
 
 bool isWirAotSettableFlag(ToolchainFlag flag)
 	=> flag.kind != ToolchainFlagKind.FIXED && flag.kind != ToolchainFlagKind.FOLDED && flag.kind != ToolchainFlagKind.VARIANT;
+
+// The place of the flag called [name] in [flags], or -1.
+int findWirAotFlag(const ToolchainFlag[] flags, const char[] name)
+{
+	for (uint index = 0; index < flags.length; index++)
+	{
+		const char[] held = { .elements = flags[index].name.bytes, .length = flags[index].name.length };
+		if (held.compareTo(name) == 0)
+			return (int)index;
+	}
+	return -1;
+}
+
+// Reads the formula of a flag.
+struct WirAotFormulaCursor
+{
+	TargetAotText text;
+	uint at;
+
+	void skipSpace(this)
+	{
+		while (this.at < this.text.length && this.text.bytes[this.at] == ' ')
+			this.at++;
+	}
+
+	bool atEnd(this)
+	{
+		this.skipSpace();
+		return this.at == this.text.length;
+	}
+
+	// Takes [mark] when it comes next.
+	bool take(this, const char[] mark)
+	{
+		this.skipSpace();
+		if (mark.length > this.text.length - this.at)
+			return false;
+		for (uint index = 0; index < mark.length; index++)
+			if (this.text.bytes[this.at + index] != mark[index])
+				return false;
+		this.at += (uint)mark.length;
+		return true;
+	}
+
+	// Takes the name that comes next, or nothing.
+	const char[] takeName(this)
+	{
+		this.skipSpace();
+		uint start = this.at;
+		while (this.at < this.text.length && isWirAotNameCharacter(this.text.bytes[this.at]))
+			this.at++;
+		return { .elements = &this.text.bytes[start], .length = this.at - start };
+	}
+
+	// Takes the next name of a fact or flag, past everything before it, or nothing at the end.
+	const char[] nextName(this)
+	{
+		while (this.at < this.text.length)
+		{
+			const char[] name = this.takeName();
+			if (name.length == 0)
+				this.at++;
+			else if (name.compareTo("true") != 0 && name.compareTo("false") != 0)
+				return name;
+		}
+		return default;
+	}
+}
+
+bool isWirAotNameCharacter(char value) => (value >= 'a' && value <= 'z') || (value >= 'A' && value <= 'Z')
+	|| (value >= '0' && value <= '9') || value == '_';
+
+uint countWirAotFormulaNames(TargetAotText formula)
+{
+	WirAotFormulaCursor cursor = { formula };
+	uint count = 0;
+	while (cursor.nextName().length != 0)
+		count++;
+	return count;
+}
 
 // Whether [flags] lets a build choose the target fact called [name].
 bool opensWirAotVariant(const ToolchainFlag[] flags, const char[] name)
@@ -514,7 +717,7 @@ public WirAotPortablePredicateResult prepareWirAotPortablePredicates(WirImageVie
 	WirAotPortablePredicates* predicates = new WirAotPortablePredicates(pool.count());
 	if (predicates == null)
 		return { EMITTER_CAPACITY_EXCEEDED, null };
-	if (!predicates.readFacts(image))
+	if (!predicates.readFacts(image, flags))
 	{
 		delete predicates;
 		return { PREDICATE_MALFORMED, null };
