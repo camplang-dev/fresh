@@ -305,7 +305,7 @@ Keep the existing `index.md` in place while restructuring. It is the record of p
 
 After a move, split or merge, the utility stops before writing if a published identifier would disappear or a link has a missing or ambiguous destination. Resolve the problem in the authored files and rerun both commands. Review the changes. A second update should leave every file untouched.
 
-Finally, follow the affected links in Gitea and the other Markdown viewers readers use. Check that external links reach the right index entry and that local and cross-file links lead to a passage that still answers the reader's question. Verify [Camp examples](#code-examples-verification) separately.
+Finally, follow the affected links in the Markdown viewers readers use. Check that external links reach the right index entry and that local and cross-file links lead to a passage that still answers the reader's question. Verify [Camp examples](#code-examples-verification) separately.
 
 <!-- references -->
 
