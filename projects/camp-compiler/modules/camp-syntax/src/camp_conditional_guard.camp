@@ -1,0 +1,400 @@
+namespace Camp;
+
+inline uint CONDITIONAL_MAX_GUARD_DEPTH = 32;
+
+/// Holds the working state of the guard analysis of one source file.
+/// @remarks [proved] has an entry for every `configured(...)` query, set once the condition around it is analyzed.
+internal struct ConditionalGuardState
+{
+	ConditionalProjection* projection;
+	LexedDocument* document;
+	const char[] source;
+	SyntaxConfigurationValue[] values;
+	bool[] proved;
+	bool resourceFailed;
+}
+
+/// What a condition proves: [success] holds where it was true and [failure] where it was false. 0 proves nothing.
+struct ConditionalFacts
+{
+	uint success;
+	uint failure;
+}
+
+/// Records the regions that the condition at [index] guards: an `if`, a `while`, or an expression with a
+/// `configured(...)` query that no condition analyzed before contains.
+/// @remarks The right operand of `&&` runs only where the left one was true, and the right operand of `||` only where
+/// it was false. The arms of `?:` and the bodies of `if`, `else` and `while` follow the whole condition.
+internal void proveConditionalGuard(ConditionalGuardState* state, uint index)
+{
+	LexedDocument* document = state.document;
+	if (!conditionalTokenAt(document, state.source, index, "configured"))
+	{
+		proveConditionalStatement(state, index);
+		return;
+	}
+	uint query = conditionalQueryAt(state, index);
+	if (query == 0 || state.proved[query - 1])
+		return;
+	uint start = conditionalExpressionStart(state, index);
+	uint end = conditionalExpressionEnd(state, index);
+	// Grouping parentheses belong to the condition: `(configured(A) && ready()) ? first() : second()`.
+	for (uint depth = 0; depth < CONDITIONAL_MAX_GUARD_DEPTH && start != 0
+		&& conditionalTokenAt(document, state.source, start - 1, "(")
+		&& conditionalTokenAt(document, state.source, end, ")")
+		&& conditionalGroupIsOperand(state, start - 1, end + 1); depth++)
+	{
+		uint inner = start - 1;
+		start = conditionalExpressionStart(state, inner);
+		end = conditionalExpressionEnd(state, end + 1);
+	}
+	ConditionalFacts facts = conditionalConditionFacts(state, start, end, 0);
+	state.proved[query - 1] = true;
+	if (!conditionalTokenAt(document, state.source, end, "?") || facts.success == 0 && facts.failure == 0)
+		return;
+	uint colon = conditionalArmEnd(state, end + 1);
+	if (!conditionalTokenAt(document, state.source, colon, ":"))
+		return;
+	TextSpan guard = conditionalTokenRange(document, start, end);
+	appendConditionalGuard(state, CONFIGURED_THEN, guard, conditionalTokenRange(document, end + 1, colon), facts.success);
+	appendConditionalGuard(state, CONFIGURED_ELSE, guard,
+		conditionalTokenRange(document, colon + 1, conditionalArmEnd(state, colon + 1)), facts.failure);
+}
+
+/// Records what the condition of the `if` or `while` at [keyword] proves in its body, and in the `else` body.
+void proveConditionalStatement(ConditionalGuardState* state, uint keyword)
+{
+	LexedDocument* document = state.document;
+	uint close = 0;
+	if (!conditionalTokenAt(document, state.source, keyword + 1, "(")
+		|| !findConditionalClose(document, state.source, keyword + 1, "(", ")", out close)
+		|| !conditionalHasQuery(state, keyword + 2, close))
+		return;
+	ConditionalFacts facts = conditionalConditionFacts(state, keyword + 2, close, 0);
+	if (facts.success == 0 && facts.failure == 0)
+		return;
+	uint count = document.getTokenCount();
+	uint thenStart = close + 1;
+	uint thenEnd = conditionalStatementEnd(document, state.source, thenStart);
+	if (thenEnd <= thenStart || thenEnd > count)
+	{
+		reportConditionalGuard(state, conditionalTokenRange(document, keyword + 2, close));
+		return;
+	}
+	appendConditionalGuard(state, CONFIGURED_THEN, conditionalTokenRange(document, keyword, thenStart),
+		conditionalBodySpan(document, state.source, thenStart, thenEnd), facts.success);
+	if (facts.failure == 0 || conditionalTokenAt(document, state.source, keyword, "while") || thenEnd + 1 >= count
+		|| !conditionalTokenAt(document, state.source, thenEnd, "else"))
+		return;
+	uint elseStart = thenEnd + 1;
+	uint elseEnd = conditionalStatementEnd(document, state.source, elseStart);
+	if (elseEnd <= elseStart || elseEnd > count)
+	{
+		reportConditionalGuard(state, conditionalTokenRange(document, keyword + 2, close));
+		return;
+	}
+	appendConditionalGuard(state, CONFIGURED_ELSE, conditionalTokenRange(document, thenEnd, elseStart),
+		conditionalBodySpan(document, state.source, elseStart, elseEnd), facts.failure);
+}
+
+void reportConditionalGuard(ConditionalGuardState* state, TextSpan span)
+{
+	if (!state.projection.appendDiagnostic(makeConditionalDiagnostic(ConditionalDiagnosticCode.UNBALANCED_GUARD, span)))
+		state.resourceFailed = true;
+}
+
+/// Records that [formula] holds in [content]. Nothing is recorded for the formula 0 or for no content.
+void appendConditionalGuard(
+	ConditionalGuardState* state,
+	ConditionalRegionKind kind,
+	TextSpan guard,
+	TextSpan content,
+	uint formula)
+{
+	if (formula == 0 || content.length == 0 || state.resourceFailed)
+		return;
+	bool selected = evaluateConditionalFormula(state.projection, formula, state.source, state.values);
+	if (!appendConditionalRegion(state.projection, kind, guard, content, formula, selected))
+		state.resourceFailed = true;
+}
+
+/// Returns what the condition at tokens [start, end) proves, and records the regions of its right operands.
+ConditionalFacts conditionalConditionFacts(ConditionalGuardState* state, uint start, uint end, uint depth)
+{
+	if (start >= end || depth == CONDITIONAL_MAX_GUARD_DEPTH || state.resourceFailed)
+		return default;
+	if (conditionalOperandEnd(state, start, end, "|") != end)
+		return conditionalChainFacts(state, start, end, "|", depth);
+	if (conditionalOperandEnd(state, start, end, "&") != end)
+		return conditionalChainFacts(state, start, end, "&", depth);
+	uint close = 0;
+	if (conditionalTokenAt(state.document, state.source, start, "!"))
+	{
+		ConditionalFacts negated = conditionalConditionFacts(state, start + 1, end, depth + 1);
+		return { negated.failure, negated.success };
+	}
+	if (conditionalTokenAt(state.document, state.source, start, "(")
+		&& findConditionalClose(state.document, state.source, start, "(", ")", out close) && close + 1 == end)
+		return conditionalConditionFacts(state, start + 1, close, depth + 1);
+	uint query = conditionalQueryAt(state, start);
+	if (query != 0 && findConditionalClose(state.document, state.source, start + 1, "(", ")", out close)
+		&& close + 1 == end)
+	{
+		state.proved[query - 1] = true;
+		uint formula = state.projection.getConfiguredExpression(query - 1).formula;
+		return { formula, appendConditionalFact(state, ConditionalFormulaKind.NOT, formula, 0) };
+	}
+	// A query inside a comparison or another operator decides nothing on its own.
+	uint nested = 0;
+	for (uint index = start; index < end; index++)
+	{
+		if (conditionalTokenOpens(state, index))
+			nested++;
+		else if (conditionalTokenCloses(state, index) && nested != 0)
+			nested--;
+		else if (nested == 0)
+		{
+			uint inner = conditionalQueryAt(state, index);
+			if (inner != 0)
+				state.proved[inner - 1] = true;
+		}
+	}
+	return default;
+}
+
+/// Returns what a chain of `&&` or `||` operands from token [start] up to [end] proves, joined by the doubled [joiner]. A
+/// conjunction that succeeded proves every operand true, and a disjunction that failed proves every operand false.
+ConditionalFacts conditionalChainFacts(
+	ConditionalGuardState* state,
+	uint start,
+	uint end,
+	const char[] joiner,
+	uint depth)
+{
+	bool conjunction = joiner[0] == '&';
+	uint combined = 0;
+	uint operand = start;
+	while (operand < end)
+	{
+		uint operandEnd = conditionalOperandEnd(state, operand, end, joiner);
+		ConditionalFacts facts = conditionalConditionFacts(state, operand, operandEnd, depth + 1);
+		uint fact = conjunction ? facts.success : facts.failure;
+		if (fact != 0)
+		{
+			if (operandEnd + 2 < end)
+				appendConditionalGuard(state, conjunction ? CONFIGURED_THEN : CONFIGURED_ELSE,
+					conditionalTokenRange(state.document, operand, operandEnd),
+					conditionalTokenRange(state.document, operandEnd + 2, end), fact);
+			combined = combined == 0 ? fact : appendConditionalFact(state, ConditionalFormulaKind.AND, combined, fact);
+		}
+		operand = operandEnd + 2;
+	}
+	if (conjunction)
+		return { combined, 0 };
+	return { 0, combined };
+}
+
+uint appendConditionalFact(ConditionalGuardState* state, ConditionalFormulaKind kind, uint first, uint second)
+{
+	uint formula = state.projection.appendFormula({ kind, first, second });
+	if (formula == 0)
+		state.resourceFailed = true;
+	return formula;
+}
+
+/// Returns the token index of the doubled [joiner] that ends the operand at [start], or [end] when there is none.
+uint conditionalOperandEnd(ConditionalGuardState* state, uint start, uint end, const char[] joiner)
+{
+	uint depth = 0;
+	for (uint index = start; index < end; index++)
+	{
+		if (conditionalTokenOpens(state, index))
+			depth++;
+		else if (conditionalTokenCloses(state, index))
+		{
+			if (depth != 0)
+				depth--;
+		}
+		else if (depth == 0 && conditionalPairAt(state.document, state.source, index, joiner))
+			return index;
+	}
+	return end;
+}
+
+/// Returns the one-based index of the query whose `configured` is the token [index], or 0.
+uint conditionalQueryAt(ConditionalGuardState* state, uint index)
+{
+	SyntaxToken token = default;
+	if (!conditionalTokenAt(state.document, state.source, index, "configured")
+		|| !state.document.getToken(index, out token))
+		return 0;
+	// The queries are recorded in source order.
+	uint low = 0;
+	uint high = state.projection.getConfiguredExpressionCount();
+	while (low < high)
+	{
+		uint middle = low + (high - low) / 2;
+		uint start = state.projection.getConfiguredExpression(middle).span.start;
+		if (start == token.span.start)
+			return middle + 1;
+		if (start < token.span.start)
+			low = middle + 1;
+		else
+			high = middle;
+	}
+	return 0;
+}
+
+bool conditionalHasQuery(ConditionalGuardState* state, uint start, uint end)
+{
+	for (uint index = start; index < end; index++)
+		if (conditionalQueryAt(state, index) != 0)
+			return true;
+	return false;
+}
+
+bool conditionalTokenOpens(ConditionalGuardState* state, uint index) =>
+	conditionalTokenAt(state.document, state.source, index, "(")
+		|| conditionalTokenAt(state.document, state.source, index, "[")
+		|| conditionalTokenAt(state.document, state.source, index, "{");
+
+bool conditionalTokenCloses(ConditionalGuardState* state, uint index) =>
+	conditionalTokenAt(state.document, state.source, index, ")")
+		|| conditionalTokenAt(state.document, state.source, index, "]")
+		|| conditionalTokenAt(state.document, state.source, index, "}");
+
+/// Reports whether tokens [index] and [index] + 1 are `first` and `second` written without a gap.
+bool conditionalAdjacent(ConditionalGuardState* state, uint index, const char[] first, const char[] second)
+{
+	SyntaxToken left = default;
+	SyntaxToken right = default;
+	return conditionalTokenAt(state.document, state.source, index, first)
+		&& conditionalTokenAt(state.document, state.source, index + 1, second)
+		&& state.document.getToken(index, out left) && state.document.getToken(index + 1, out right)
+		&& left.span.start + left.span.length == right.span.start;
+}
+
+/// Reports whether the token [index] is a single `:`, not half of a `::`.
+bool conditionalTokenIsColon(ConditionalGuardState* state, uint index) =>
+	conditionalTokenAt(state.document, state.source, index, ":")
+		&& !conditionalAdjacent(state, index, ":", ":")
+		&& (index == 0 || !conditionalAdjacent(state, index - 1, ":", ":"));
+
+/// Reports whether the token [index] is the `=` of an assignment or initializer, not part of a comparison.
+bool conditionalTokenAssigns(ConditionalGuardState* state, uint index) =>
+	conditionalTokenAt(state.document, state.source, index, "=")
+		&& !conditionalAdjacent(state, index, "=", "=")
+		&& (index == 0 || !conditionalAdjacent(state, index - 1, "=", "=")
+			&& !conditionalAdjacent(state, index - 1, "!", "=") && !conditionalAdjacent(state, index - 1, "<", "=")
+			&& !conditionalAdjacent(state, index - 1, ">", "="));
+
+/// Reports whether the condition around it cannot reach past the token [index], at its own nesting level.
+bool conditionalTokenBounds(ConditionalGuardState* state, uint index) =>
+	conditionalTokenAt(state.document, state.source, index, ";")
+		|| conditionalTokenAt(state.document, state.source, index, ",")
+		|| conditionalTokenAt(state.document, state.source, index, "?")
+		|| conditionalTokenIsColon(state, index);
+
+/// Reports whether the token [index] is a word that an expression follows.
+bool conditionalWordBefore(ConditionalGuardState* state, uint index) =>
+	conditionalTokenAt(state.document, state.source, index, "return")
+		|| conditionalTokenAt(state.document, state.source, index, "yield")
+		|| conditionalTokenAt(state.document, state.source, index, "case")
+		|| conditionalTokenAt(state.document, state.source, index, "else")
+		|| conditionalTokenAt(state.document, state.source, index, "do");
+
+/// Returns the first token of the condition, within its own parentheses, that holds the token [index].
+uint conditionalExpressionStart(ConditionalGuardState* state, uint index)
+{
+	uint depth = 0;
+	for (uint start = index; start != 0; start--)
+	{
+		uint before = start - 1;
+		if (depth == 0 && conditionalTokenAt(state.document, state.source, before, "}"))
+			return start;
+		if (conditionalTokenCloses(state, before))
+			depth++;
+		else if (conditionalTokenOpens(state, before))
+		{
+			if (depth == 0)
+				return start;
+			depth--;
+		}
+		else if (depth == 0 && (conditionalTokenBounds(state, before) || conditionalWordBefore(state, before)
+			|| conditionalTokenAssigns(state, before)
+			|| before != 0 && conditionalAdjacent(state, before - 1, "=", ">")))
+			return start;
+	}
+	return 0;
+}
+
+/// Returns the token index one past the condition, within its own parentheses, that holds the token [index].
+uint conditionalExpressionEnd(ConditionalGuardState* state, uint index)
+{
+	uint depth = 0;
+	uint count = state.document.getTokenCount();
+	for (uint end = index; end < count; end++)
+	{
+		if (conditionalTokenOpens(state, end))
+			depth++;
+		else if (conditionalTokenCloses(state, end))
+		{
+			if (depth == 0)
+				return end;
+			depth--;
+		}
+		else if (depth == 0 && conditionalTokenBounds(state, end))
+			return end;
+	}
+	return count;
+}
+
+/// Reports whether the parenthesized tokens [open, end) are a whole operand of `&&`, `||` or `?:`, or a whole
+/// condition, so that what they prove carries over to what follows.
+bool conditionalGroupIsOperand(ConditionalGuardState* state, uint open, uint end)
+{
+	uint first = open;
+	while (first != 0 && conditionalTokenAt(state.document, state.source, first - 1, "!"))
+		first--;
+	bool begins = first == 0 || conditionalTokenOpens(state, first - 1) || conditionalTokenBounds(state, first - 1)
+		|| conditionalWordBefore(state, first - 1) || conditionalTokenAssigns(state, first - 1)
+		|| first >= 2 && (conditionalAdjacent(state, first - 2, "=", ">")
+			|| conditionalAdjacent(state, first - 2, "&", "&") || conditionalAdjacent(state, first - 2, "|", "|"));
+	return begins && (conditionalTokenCloses(state, end) || conditionalTokenBounds(state, end)
+		|| conditionalPairAt(state.document, state.source, end, "&")
+		|| conditionalPairAt(state.document, state.source, end, "|"));
+}
+
+/// Returns the token index one past the arm of a conditional expression that starts at [start]. An arm can hold a
+/// conditional expression of its own.
+uint conditionalArmEnd(ConditionalGuardState* state, uint start)
+{
+	uint depth = 0;
+	uint questions = 0;
+	uint count = state.document.getTokenCount();
+	for (uint index = start; index < count; index++)
+	{
+		if (conditionalTokenOpens(state, index))
+			depth++;
+		else if (conditionalTokenCloses(state, index))
+		{
+			if (depth == 0)
+				return index;
+			depth--;
+		}
+		else if (depth != 0)
+			continue;
+		else if (conditionalTokenAt(state.document, state.source, index, "?"))
+			questions++;
+		else if (conditionalTokenIsColon(state, index))
+		{
+			if (questions == 0)
+				return index;
+			questions--;
+		}
+		else if (conditionalTokenAt(state.document, state.source, index, ";")
+			|| conditionalTokenAt(state.document, state.source, index, ","))
+			return index;
+	}
+	return count;
+}
