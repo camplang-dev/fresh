@@ -157,7 +157,7 @@ fixed struct TextBuilder
 	nuint length;
 	nuint capacity;
 
-	TextBuilder(unscoped(this) char* buffer, nuint capacity)
+	TextBuilder(unscoped char* buffer, nuint capacity)
 	{
 		this.buffer = buffer;
 		this.length = 0;
@@ -181,7 +181,7 @@ void reuse(char* scratch)
 }
 ```
 
-The builder remembers the pointer. The `unscoped(this)` parameter tells
+The builder remembers the pointer. The `unscoped` parameter tells
 you to supply a buffer that lasts as long as the builder needs it. Here
 `reuse` expects space for at least 256 characters.
 
@@ -565,7 +565,7 @@ class Buffer
 	const char[] name;
 	escaped byte[] data;
 
-	Buffer(unscoped(this) const char[] name, nuint length)
+	Buffer(unscoped const char[] name, nuint length)
 	{
 		this.name = name;
 		this.data = new byte[length];
@@ -828,7 +828,7 @@ separate file.
 ```camp
 class Widget
 {
-	static scoped(name) string typeName(string name = typenameof(classtype)) => name;
+	static scoped string typeName(string name = typenameof(classtype)) => name;
 }
 
 class Label: Widget { }

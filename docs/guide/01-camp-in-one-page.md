@@ -136,13 +136,13 @@ Suppose we actually want to hand the caller a pointer into an array.
 Here's a helper for use with a nonempty buffer.
 
 ```camp
-export scoped(bytes) byte* firstByte(const byte[] bytes)
+export scoped byte* firstByte(const byte[] bytes)
 {
 	return bytes.elements;
 }
 ```
 
-`scoped(bytes)` ties the result to the storage the caller supplied.
+`scoped` ties the result to the storage the caller supplied.
 It also makes the result follow the argument's constness. Pass a mutable
 array and the pointer is mutable. Pass a const view and the pointer is
 const. Neither call transfers ownership of the buffer.
@@ -155,7 +155,7 @@ class TextCache
 {
 	const char[] text;
 
-	void remember(unscoped(this) const char[] value)
+	void remember(unscoped const char[] value)
 	{
 		this.text = value;
 	}
@@ -163,7 +163,7 @@ class TextCache
 ```
 
 `remember` stores the view. It doesn't make a private copy of the text.
-`unscoped(this)` tells the caller to supply storage that can live as long
+`unscoped` tells the caller to supply storage that can live as long
 as the cache needs it. That's a fairly important detail to leave in a
 comment.
 

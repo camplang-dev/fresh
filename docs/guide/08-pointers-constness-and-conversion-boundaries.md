@@ -139,7 +139,7 @@ passes a mutable buffer, the result should be mutable. If the caller
 passes a read-only buffer, the result should be read-only.
 
 ```camp
-scoped(source) int* firstInt(const int[] source)
+scoped int* firstInt(const int[] source)
 {
 	return source.elements;
 }
@@ -157,7 +157,7 @@ export int main()
 ```
 
 The answer is `9`. Inside `firstInt`, `source` permits only reads. At
-the call site, `scoped(source)` ties the result to the lifetime of the
+the call site, `scoped` ties the result to the lifetime of the
 argument and also carries its constness. A second annotation to say the
 same thing would just be paperwork.
 

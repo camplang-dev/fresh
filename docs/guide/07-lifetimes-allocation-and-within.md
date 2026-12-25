@@ -21,7 +21,7 @@ When you're reading somebody else's code, keep three questions handy.
 3. Who releases the allocation, and with which allocator?
 
 The vocabulary is small. The trick is learning to read `scoped`, `escaped`,
-`unscoped(anchor)` and `within` as part of the API's story. Unless marked
+`unscoped` and `within` as part of the API's story. Unless marked
 as a complete program, the examples below are separate declarations or
 statements for the body of a function.
 
@@ -30,7 +30,7 @@ statements for the body of a function.
 Start with a simple borrowed view:
 
 ```camp
-scoped(text) const char[] prefix(const char[] text, nuint count)
+scoped const char[] prefix(const char[] text, nuint count)
 {
 	return text[..count];
 }
@@ -41,10 +41,10 @@ existing text. The result should not be stored somewhere that can outlive
 `text`, because the result is only meaningful while the original storage is
 still meaningful.
 
-That is what `scoped(text)` says: the returned view is tied to the `text`
-parameter. The caller can use it immediately, pass it to another borrowed-view
-API, or copy its contents somewhere else. The caller should not treat it as an
-owned buffer.
+That is what `scoped` says: the returned view is borrowed from what the caller
+passed in, and only `text` could have supplied it. The caller can use it
+immediately, pass it to another borrowed-view API, or copy its contents
+somewhere else. The caller should not treat it as an owned buffer.
 
 Leaving the annotation off would make a different promise. An ordinary
 free function borrows its pointer-bearing inputs for the call, but its
@@ -60,13 +60,14 @@ Either string can outlive the call. Neither belongs to you to free.
 ## The Lifetime Vocabulary
 
 The three most common lifetime words describe where a pointer-bearing value may
-go:
+go. Two of them can also name an anchor, the value whose lifetime matters:
 
 | Form | Use It When |
 |---|---|
-| `scoped` | The value is borrowed for the current call or local scope. |
-| `scoped(anchor)` | The value is borrowed from a named anchor, such as a parameter or `this`. |
+| `scoped` | An input or a local is borrowed for the current call or scope. A result is borrowed from the caller's inputs. |
+| `scoped(anchor)` | The value is borrowed from a named anchor, such as one of several parameters or `this`. |
 | `escaped` | The value may be retained beyond the current call or scope. |
+| `unscoped` | An input of a method or constructor must last long enough for the object to keep it. |
 | `unscoped(anchor)` | An input must last long enough to be kept by the named destination. A result can follow what the named object retains. |
 
 A value's lifetime is not the same thing as its ownership. An `escaped byte*`
@@ -93,23 +94,28 @@ parameter or the receiver `this`.
 but returns part of its input.
 
 ```camp
-const byte[] firstBytes(const byte[] source, nuint count)
+const char[] withoutPrefix(const char[] text, const char[] prefix)
 {
-	return source[..count];
+	return text.startsWith(prefix) ? text[prefix.length..] : text;
 }
 ```
 
-Keep the body and tell the caller where the bytes came from.
+Keep the body and tell the caller where the characters came from. This time
+there are two inputs that hold pointers, so name the one you mean.
 
 ```camp
-scoped(source) const byte[] firstBytes(const byte[] source, nuint count)
+scoped(text) const char[] withoutPrefix(const char[] text, const char[] prefix)
 {
-	return source[..count];
+	return text.startsWith(prefix) ? text[prefix.length..] : text;
 }
 ```
 
+The result lasts as long as `text`. The prefix only has to survive the call, so
+a caller can build it in a temporary buffer. A bare `scoped` would tie the
+result to both.
+
 Anchors are part of the source contract. If a signature says
-`scoped(source)`, the parameter name `source` matters. Rename it with the same
+`scoped(text)`, the parameter name `text` matters. Rename it with the same
 care you would use when renaming a public parameter that documentation or named
 arguments depend on.
 
@@ -286,18 +292,19 @@ the result as living only as long as the shortest-lived argument. So
 
 ## `unscoped(anchor)`
 
-`unscoped(anchor)` is easy to misread. It does not mean "global" or "owned."
+`unscoped` is easy to misread. It does not mean "global" or "owned."
 It means the value is not limited to the immediate call or local expression
-because it is known to be valid with respect to a named anchor.
+because it is known to be valid with respect to an anchor.
 
-One common use is constructing an aggregate that keeps a borrowed view:
+One common use is constructing an aggregate that keeps a borrowed view. A
+constructor or method keeps things in `this`, so there's no need to name it:
 
 ```camp
 struct View
 {
 	const char[] text;
 
-	View(unscoped(this) const char[] text)
+	View(unscoped const char[] text)
 	{
 		this.text = text;
 	}

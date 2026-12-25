@@ -320,7 +320,7 @@ nuint countBytes(const byte[] data)
 	return data.length;
 }
 
-scoped(data) byte* firstByte(const byte[] data)
+scoped byte* firstByte(const byte[] data)
 {
 	return data.elements;
 }
@@ -372,7 +372,7 @@ A slice borrows the original storage. Here's a helper that drops the
 first score and returns the rest.
 
 ```camp
-scoped(scores) int[] afterFirst(const int[] scores)
+scoped int[] afterFirst(const int[] scores)
 {
 	return scores[1..];
 }
@@ -618,7 +618,7 @@ Use `@range` on the first parameter of an `index, count` pair. That lets
 callers use either direct `index, count` form or boundary range form.
 
 Here is a complete program. The row borrows the pixels supplied to its
-constructor. The `unscoped(this)` on the parameter is the same promise
+constructor. The `unscoped` on the parameter is the same promise
 we made to the [text cache](01-camp-in-one-page.md#what-camp-makes-explicit).
 The row can keep the view, so the pixels have to last long enough.
 
@@ -627,7 +627,7 @@ class PixelRow
 {
 	byte[] pixels;
 
-	PixelRow(unscoped(this) byte[] pixels)
+	PixelRow(unscoped byte[] pixels)
 	{
 		this.pixels = pixels;
 	}
