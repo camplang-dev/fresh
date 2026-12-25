@@ -107,6 +107,9 @@ interpreter lock:
   instruction interval; and
 - a native thread that enters through a trampoline acquires the lock.
 
+The modules of a linked program share one lock, so a thread that waits in one
+module's native code holds up none of the others.
+
 Threads receive the lock in the order they asked for it, so a thread that keeps
 releasing and asking again cannot starve the others. A thread that native code
 started is forgotten, and its storage released, when its last callback returns.
