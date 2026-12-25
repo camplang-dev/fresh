@@ -413,9 +413,9 @@ the tables ignores them; `CampMetadataReader.debugLocationAt` reads one row with
 
 ## `camp.flags` tables
 
-`camp.flags` (set tag `0x43464C47`, major 1, minor 0, preservable) records the project flags a build was made with, so a
-loader can check them without the build graph. It holds one table and is written by the Camp compiler; a module built
-without flags has an empty table.
+`camp.flags` (set tag `0x43464C47`, major 1, minor 0, preservable) records the project flags a build was made with, and the
+values it configured, so a loader can check and settle them without the build graph. It holds one table and is written
+by the Camp compiler; a module built without flags has an empty table.
 
 | ID | Table | Columns |
 |---|---|---|
@@ -424,7 +424,9 @@ without flags has an empty table.
 Rows are in declaration order, and `ordinal` is the row's index. The three formulas are text in one spelling: `true`,
 `false`, an atom (a flag name), `!x`, `(a && b)`, `(a || b)` and `(a ^ b)`. `default_formula` is the declared default;
 `configured_formula` is the configured value, empty when no `configure` named the flag (and then `configuring_module` is
-empty too); `active_formula` is the formula the build resolved, which is already substituted into WIR predicates. Bit 0
+empty too); `active_formula` is the formula the build resolved. The image's conditions name the flag, which the image
+defines by that formula as a defined fact (`predicates-v1.md`), except for a flag with bit 1 below, which is
+substituted. A module that configures another module's flag records a row for it too. Bit 0
 of `flags` (`CAMP_FLAGS_CONFIGURED`) is set when a configuration named the flag. Bit 1 (`CAMP_FLAGS_FOLDED`) is set
 when the flag chose a type or a length as the module was compiled, so the module's code holds its value. Bit 2
 (`CAMP_FLAGS_FIXED`) is set when the declaring module configures the flag itself. A C tree written from the image refuses
