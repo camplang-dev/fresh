@@ -60,10 +60,10 @@ On Linux and macOS:
 curl -fsSL https://raw.githubusercontent.com/camplang-dev/fresh/master/install.sh | sh
 ```
 
-On Windows:
+On Windows, open PowerShell and run:
 
 ```powershell
-powershell -c "irm https://raw.githubusercontent.com/camplang-dev/fresh/master/install.ps1 | iex"
+irm https://raw.githubusercontent.com/camplang-dev/fresh/master/install.ps1 | iex
 ```
 
 The script installs the latest release for your user only, in `~/.camp` or `%LOCALAPPDATA%\Camp`, and adds its `bin`
