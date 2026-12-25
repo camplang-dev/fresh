@@ -222,7 +222,7 @@ A bound reference reads the selected entry at reference formation and keeps its 
 
 ## 8.11 Interface tables
 
-A table preserves the interface’s slot order and base layouts. Base tables are embedded in declaration order. Project the actual base subtable when needed. Relabeling the entire derived table can select the wrong entry. Preserve the declaring receiver for inherited defaults and the appropriate indirect representation for struct views.
+A table preserves the interface’s slot order and base layouts in the [selected configuration][availability-generated-declarations]. Base tables are embedded in declaration order. Project the actual base subtable when needed. Relabeling the entire derived table can select the wrong entry. Preserve the declaring receiver for inherited defaults and the appropriate indirect representation for struct views.
 
 For each slot use the compatible concrete or inherited implementation, then a declared default, then an empty optional entry. If none applies, the implementation is incomplete. Validate each function’s full contract before erasing representation details. An ordinary unbound interface entry has an explicit interface pointer as its first argument. An instance call supplies it automatically. For a call with an [erased result][generic-results-calling-contracts], the receiver comes first, followed by the declared argument components and then the result storage.
 
@@ -333,6 +333,7 @@ This returns `8`. Here the implementing method itself is virtual. Only `Base.rea
 
 <!-- references -->
 
+[availability-generated-declarations]: 1-03-configuration-availability.md#availability-generated-declarations
 [bound-receivers]: 4-02-callables-lambdas-captures.md#bound-receivers
 [calling-convention-specifiers]: 5-03-native-interoperability.md#calling-convention-specifiers
 [class-dispatch-tables]: 3-05-structs-classes-inheritance.md#class-dispatch-tables

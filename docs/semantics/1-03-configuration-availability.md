@@ -670,7 +670,7 @@ export int main()
 
 With `EXTRA` off, `Packet` has only the `id` field and the program returns `3`. With `EXTRA` on, `Packet` also has a `tag` field and the program returns `7`. Generated initialization and cleanup must use the same set of fields as the selected layout.
 
-A virtual table contains a slot only where its introducing method is available. Its storage and initialization depend on both the type and the slot. Portable descriptions retain these conditions.
+A virtual table contains a slot only where its introducing method is available. Its storage and initialization depend on both the type and the slot. Portable descriptions retain these conditions. A table’s layout follows the selected configuration, as a struct’s fields do. An unavailable slot takes no place, so the slots after it move up. This applies to class tables and [interface tables][interface-tables] alike.
 
 Test participation fixes `TEST_MODULE`. When preparing the portable view, a declaration survives that step if some assignment of the remaining flags can satisfy its requirement. Native generation, test discovery and coverage then use the selected configuration. Production code still cannot depend on test-only declarations.
 
@@ -682,6 +682,7 @@ Test participation fixes `TEST_MODULE`. When preparing the portable view, a decl
 [file-module-public-visibility]: 1-02-names-namespaces-visibility.md#file-module-public-visibility
 [inline-constants]: 2-02-expressions-operators-inference.md#inline-constants
 [interface-declarations]: 3-08-interfaces-dynamic-dispatch.md#interface-declarations
+[interface-tables]: 3-08-interfaces-dynamic-dispatch.md#interface-tables
 [namespace-abi-collisions]: 1-02-names-namespaces-visibility.md#namespace-abi-collisions
 [numeric-literals]: 2-02-expressions-operators-inference.md#numeric-literals
 [positional-named-arguments]: 3-01-functions-parameters-calls.md#positional-named-arguments
