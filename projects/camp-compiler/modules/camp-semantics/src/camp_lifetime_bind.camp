@@ -2050,6 +2050,9 @@ void lifetimeDeclare(SemanticBodyBindState* state, SyntaxNodeDescriptor declarat
 			value = semanticLifetimeMake(SemanticLifetimeKind.ESCAPED);
 	}
 	local.lifetimeFact = value;
+	SyntaxNodeDescriptor copied = bodyDirectNode(state.tree, declaration, SyntaxNodeKind.ASSIGNMENT, 0);
+	lifetimeRecordCopy(state, found, (uint)copied.id != 0
+		? bodyFirstExpressionDescendant(state.tree, copied) : default, value, false);
 }
 
 /// Reports whether [target] names storage that keeps only escaped values: a global, a static field,
@@ -2089,6 +2092,19 @@ internal bool lifetimeCallOutputFits(SemanticBodyBindState* state, SyntaxNodeDes
 	if (!fact.present() || fact.kind == SemanticLifetimeKind.ESCAPED || fact.kind == SemanticLifetimeKind.UNKNOWN
 		|| fact.kind == SemanticLifetimeKind.NULL_VALUE || fact.kind == SemanticLifetimeKind.DEFAULT_VALUE) return true;
 	if (lifetimeEscapedTarget(state, target) || lifetimeEscapedElementTarget(state, target)) return false;
+	nuint copy = state.storeAliasLocal == 0 ? lifetimeStoredThroughCopy(state, target) : state.locals.count;
+	if (copy < state.locals.count)
+	{
+		finally { state.storeAliasLocal = 0; }
+		for (uint index = 0; index < 64; index++)
+		{
+			if ((state.locals.at((uint)copy).copiedParameters & (ulong)1 << (int)index) == 0) continue;
+			state.storeAliasLocal = copy + 1;
+			state.storeAliasParameter = index;
+			if (!lifetimeCallOutputFits(state, target, fact)) return false;
+			state.storeAliasLocal = 0;
+		}
+	}
 	SemanticLifetimeAnnotation relation = default;
 	bool interior = (fact.origin & (uint)SemanticLifetimeOrigin.OWN_MEMORY) != 0;
 	if (lifetimeOutFieldTarget(state, target, out relation))
@@ -2189,6 +2205,119 @@ nuint lifetimeInlineStorageLocal(SemanticBodyBindState* state, SyntaxNodeDescrip
 	return lifetimeFindLocal(state, target);
 }
 
+/// The bit and alias index that stand for the receiver among the parameters a local copies.
+internal inline uint LIFETIME_COPIED_RECEIVER = 63;
+
+/// Reports whether a store through [root] is being judged as a store through the receiver.
+bool lifetimeStoresThroughReceiverCopy(SemanticBodyBindState* state, SyntaxNodeDescriptor root)
+{
+	return state.storeAliasLocal != 0 && state.storeAliasParameter == LIFETIME_COPIED_RECEIVER
+		&& lifetimeFindLocal(state, root) == state.storeAliasLocal - 1;
+}
+
+/// Finds the local that a store through [root] is judged as writing through: the parameter being
+/// considered when [root] copies it, and otherwise [root] itself.
+nuint lifetimeStoreRoot(SemanticBodyBindState* state, SyntaxNodeDescriptor root)
+{
+	nuint found = lifetimeFindLocal(state, root);
+	return state.storeAliasLocal != 0 && state.storeAliasParameter != LIFETIME_COPIED_RECEIVER
+		&& found == state.storeAliasLocal - 1 ? state.storeAliasParameter : found;
+}
+
+/// Reports whether the local at [index] is the receiver or a pointer parameter that a local can copy.
+bool lifetimePointerParameter(SemanticBodyBindState* state, uint index)
+{
+	SemanticLocalRecord* local = state.locals.at(index);
+	if (local.scopeEnd != uint.MAX || local.lambdaParameter || index >= LIFETIME_COPIED_RECEIVER
+		|| bodyTextEquals(local.name(), "this"))
+		return false;
+	if (local.parameterOrdinal == 0 || !lifetimeTypeIs(state, semanticResolveAlias(state.types,
+		semanticUnqualifiedType(state.types, local.type)), SemanticTypeKind.POINTER))
+		return false;
+	return ((uint)state.signatures.getParameter(state.signature.id, local.parameterOrdinal - 1).getFlags()
+		& (uint)SemanticParameterFlags.OUT) == 0;
+}
+
+/// The receiver and pointer parameters that a pointer local given [value], with the fact [fact], may
+/// lead to: the one it names, or each one its relation is anchored to.
+ulong lifetimeCopiedParameters(SemanticBodyBindState* state, SyntaxNodeDescriptor value,
+	SemanticLifetimeFact fact)
+{
+	ulong copied = 0;
+	if ((uint)value.id != 0)
+	{
+		nuint named = lifetimeFindLocal(state, lifetimeStrip(state, value));
+		if (named < state.locals.count)
+		{
+			if (lifetimePointerParameter(state, (uint)named))
+				copied |= (ulong)1 << (int)named;
+			else
+				copied |= state.locals.at((uint)named).copiedParameters;
+		}
+	}
+	// A pointer read out of an object leads elsewhere, not into the object.
+	if ((fact.origin & (uint)SemanticLifetimeOrigin.HELD_CONTENT) != 0)
+		return copied;
+	for (uint index = 0; index < fact.anchorCount; index++)
+	{
+		uint anchor = fact.anchorAt(index, &state.anchorPool);
+		if (anchor == SEMANTIC_LIFETIME_THIS)
+			copied |= (ulong)1 << (int)LIFETIME_COPIED_RECEIVER;
+		else if (semanticLifetimeAnchorIsLocal(anchor))
+		{
+			uint local = semanticLifetimeAnchorLocalIndex(anchor);
+			if (local < state.locals.count && bodyTextEquals(state.locals.at(local).name(), "this"))
+				copied |= (ulong)1 << (int)LIFETIME_COPIED_RECEIVER;
+			else if (local < state.locals.count && lifetimePointerParameter(state, local))
+				copied |= (ulong)1 << (int)local;
+		}
+	}
+	return copied;
+}
+
+/// Records what the local at [index] copies, when it is a pointer declared in the body. With [adds], a
+/// conditional assignment, it may still lead to what it copied before.
+void lifetimeRecordCopy(SemanticBodyBindState* state, nuint index, SyntaxNodeDescriptor value,
+	SemanticLifetimeFact fact, bool adds)
+{
+	if (index >= state.locals.count || !lifetimeDeclaredLocal(state, (uint)index))
+		return;
+	SemanticLocalRecord* local = state.locals.at((uint)index);
+	if (!lifetimeTypeIs(state, semanticResolveAlias(state.types,
+		semanticUnqualifiedType(state.types, local.type)), SemanticTypeKind.POINTER))
+		return;
+	ulong copied = lifetimeCopiedParameters(state, value, fact);
+	if (adds)
+		copied |= local.copiedParameters;
+	local.copiedParameters = copied;
+}
+
+/// The declared local that [target] stores through, as `copy.field`, `*copy` or `copy[0]` does, when it
+/// copies a parameter.
+nuint lifetimeStoredThroughCopy(SemanticBodyBindState* state, SyntaxNodeDescriptor target)
+{
+	SyntaxNodeDescriptor left = lifetimeStrip(state, target);
+	while (true)
+	{
+		SyntaxNodeDescriptor root = default;
+		if (left.kind == SyntaxNodeKind.UNARY_EXPRESSION
+			&& expressionHasUnaryPrefix(state.tree, left, SyntaxOperator.MULTIPLY))
+			root = expressionLastChildExpression(state.tree, left);
+		else if (left.kind == SyntaxNodeKind.POSTFIX_EXPRESSION
+			&& bodyDirectNode(state.tree, left, SyntaxNodeKind.CALL_POSTFIX, 0).id == (SyntaxId)0)
+			root = bodyFirstDirectNode(state.tree, left);
+		else
+			return state.locals.count;
+		root = lifetimeStrip(state, root);
+		nuint found = lifetimeFindLocal(state, root);
+		if (found < state.locals.count)
+			return state.locals.at((uint)found).copiedParameters != 0 ? found : state.locals.count;
+		// An inline field or element of what the copy points at is still reached through it.
+		left = root;
+	}
+	return state.locals.count;
+}
+
 /// Finds the anchor of the object whose field [target] writes. A field of a declared local is
 /// always writable, so such a target reports no anchor.
 bool lifetimeAnchoredTarget(
@@ -2205,7 +2334,9 @@ bool lifetimeAnchoredTarget(
 	SemanticFieldDescriptor field = lifetimeFindField(state, left, root, out found);
 	if (!found || field.isStaticMember())
 		return false;
-	nuint rootLocal = lifetimeFindLocal(state, root);
+	if (lifetimeStoresThroughReceiverCopy(state, root))
+		return true;
+	nuint rootLocal = lifetimeStoreRoot(state, root);
 	if (rootLocal < state.locals.count)
 	{
 		if (lifetimeDeclaredLocal(state, (uint)rootLocal))
@@ -2500,7 +2631,7 @@ internal bool lifetimeOutFieldTarget(
 	SyntaxNodeDescriptor left = lifetimeStrip(state, target);
 	if (!lifetimeFieldReference(state, left))
 		return false;
-	nuint root = lifetimeFindLocal(state, lifetimeStrip(state, bodyFirstDirectNode(state.tree, left)));
+	nuint root = lifetimeStoreRoot(state, lifetimeStrip(state, bodyFirstDirectNode(state.tree, left)));
 	if (root >= state.locals.count || state.locals.at((uint)root).scopeEnd != uint.MAX
 		|| state.locals.at((uint)root).parameterOrdinal == 0)
 		return false;
@@ -2535,7 +2666,7 @@ internal bool lifetimeOutParameterTarget(
 		indirect = true;
 		left = holder;
 	}
-	nuint root = lifetimeFindLocal(state, left);
+	nuint root = indirect ? lifetimeStoreRoot(state, left) : lifetimeFindLocal(state, left);
 	if (root >= state.locals.count || state.locals.at((uint)root).scopeEnd != uint.MAX
 		|| state.locals.at((uint)root).parameterOrdinal == 0)
 		return false;
@@ -2557,7 +2688,7 @@ internal bool lifetimeOutputHasWrittenRelation(SemanticBodyBindState* state, Syn
 	if (root.kind == SyntaxNodeKind.UNARY_EXPRESSION
 		&& expressionHasUnaryPrefix(state.tree, root, SyntaxOperator.MULTIPLY))
 		root = lifetimeStrip(state, expressionLastChildExpression(state.tree, root));
-	nuint index = lifetimeFindLocal(state, root);
+	nuint index = lifetimeStoreRoot(state, root);
 	if (index >= state.locals.count || state.locals.at((uint)index).parameterOrdinal == 0) return true;
 	return state.signatures.getParameter(state.signature.id,
 		state.locals.at((uint)index).parameterOrdinal - 1).getLifetime().written();
@@ -2699,7 +2830,7 @@ bool lifetimeIndexParameterTarget(SemanticBodyBindState* state, SyntaxNodeDescri
 		|| expressionIndexHasRange(state.tree, index))
 		return false;
 	SyntaxNodeDescriptor primary = lifetimeStrip(state, bodyFirstDirectNode(state.tree, left));
-	nuint found = lifetimeFindLocal(state, primary);
+	nuint found = lifetimeStoreRoot(state, primary);
 	if (found >= state.locals.count || state.locals.at((uint)found).scopeEnd != uint.MAX
 		|| state.locals.at((uint)found).parameterOrdinal == 0 || !lifetimeTracked(state, state.locals.at((uint)found).type)
 		|| lifetimeEscapedByType(state, state.locals.at((uint)found).type))
@@ -2740,12 +2871,12 @@ bool lifetimePointerStoreDestination(SemanticBodyBindState* state, SyntaxNodeDes
 	else if (lifetimeFieldReference(state, root))
 		root = lifetimeStrip(state, bodyFirstDirectNode(state.tree, root));
 	else return false;
-	if (root.kind == SyntaxNodeKind.THIS_EXPRESSION)
+	if (root.kind == SyntaxNodeKind.THIS_EXPRESSION || lifetimeStoresThroughReceiverCopy(state, root))
 	{
 		position = 255;
 		return true;
 	}
-	nuint found = lifetimeFindLocal(state, root);
+	nuint found = lifetimeStoreRoot(state, root);
 	if (found >= state.locals.count || state.locals.at((uint)found).scopeEnd != uint.MAX
 		|| state.locals.at((uint)found).parameterOrdinal == 0) return false;
 	SemanticParameterDescriptor parameter = state.signatures.getParameter(state.signature.id,
@@ -2768,7 +2899,7 @@ bool lifetimePointeeTarget(SemanticBodyBindState* state, SyntaxNodeDescriptor ta
 	if (left.kind != SyntaxNodeKind.UNARY_EXPRESSION
 		|| !lifetimePointerStoreDestination(state, left, out position) || position == 255)
 		return false;
-	nuint root = lifetimeFindLocal(state, lifetimeStrip(state, expressionLastChildExpression(state.tree, left)));
+	nuint root = lifetimeStoreRoot(state, lifetimeStrip(state, expressionLastChildExpression(state.tree, left)));
 	if (state.signatures.getParameter(state.signature.id,
 		state.locals.at((uint)root).parameterOrdinal - 1).getLifetime().written())
 		return false;
@@ -2879,8 +3010,21 @@ void lifetimeCheckAssignment(SemanticBodyBindState* state, SyntaxNodeDescriptor 
 	if (report && lifetimeGenericBody(state) && !lifetimeFactUsesInParameter(state, fact)
 		&& lifetimeMentionsTypeParameter(state, valueType))
 		report = false;
-	if (report)
+	// A store through a copy of a parameter is judged as a store through each parameter it may lead to.
+	nuint copy = report ? lifetimeStoredThroughCopy(state, left) : state.locals.count;
+	finally { state.storeAliasLocal = 0; }
+	bool failedBefore = state.failed;
+	for (uint index = 0; report && index < 64; index++)
 	{
+		if (copy < state.locals.count)
+		{
+			if ((state.locals.at((uint)copy).copiedParameters & (ulong)1 << (int)index) == 0) continue;
+			state.storeAliasLocal = copy + 1;
+			state.storeAliasParameter = index;
+		}
+		else if (index != 0)
+			break;
+		state.failed = false;
 		uint anchor = 0;
 		SemanticLifetimeAnnotation relation = default;
 		uint ownerOfValue = 0;
@@ -2943,13 +3087,19 @@ void lifetimeCheckAssignment(SemanticBodyBindState* state, SyntaxNodeDescriptor 
 		}
 		else if (lifetimeOuterLocalTarget(state, left, fact))
 			reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.LIFETIME_ANCHORED_STORAGE, right.span);
+		// One report is enough.
+		if (state.failed) break;
 	}
+	state.storeAliasLocal = 0;
+	state.failed = state.failed || failedBefore;
 	uint owner = 0;
 	if (lifetimeFindLocal(state, lifetimeStrip(state, left)) < state.locals.count && lifetimeTracked(state, valueType)
 		&& lifetimePointsIntoOwn(state, right, 0, out owner) && owner != SEMANTIC_CONSTOF_THIS_ANCHOR)
 		fact = semanticLifetimeMake(SemanticLifetimeKind.SCOPED, (uint)SemanticLifetimeOrigin.OWN_MEMORY,
 			lifetimeOwnerFactAnchor(state, owner));
 	lifetimeRecordAssignment(state, left, fact);
+	lifetimeRecordCopy(state, lifetimeFindLocal(state, lifetimeStrip(state, left)), right, fact,
+		lifetimeArrayAssignmentRegion(state, left).length != 0);
 }
 
 /// Reports whether [type], with its qualifiers removed, is of [kind].
