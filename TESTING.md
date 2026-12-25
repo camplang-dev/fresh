@@ -199,6 +199,9 @@ The root build file lists the root module's sources and a
 `--project-reference lib/lib.campbuild:static` line for each helper. A helper
 build file carries `--name`, which is the module name of its `.wir`.
 
+- **The harness flags.** A program declares a flag in one module only, so the harness puts `TEST_TRUE` and the others
+  on one build file: that of the first helper in dependency order, which references no other. The root can use them,
+  and so can a helper that references that one; any other helper can't.
 - **Two runs, one expected file.** The harness runs the root once for each
   reference kind:
   - **source**: each helper is a project reference, built to its own `.wir`
