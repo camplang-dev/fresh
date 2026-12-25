@@ -227,19 +227,19 @@ This returns `3` because all three elements are zero. At length zero, no element
 
 ### 4.6.2 Fixed fields, static storage and text
 
-A fixed array can take a list, `default` or a compatible string literal. A plain literal must fit in decoded units. Spare elements remain zero. An exact fit leaves no room for a terminator. Using [interpolation][result-types-destinations] opts into truncation to capacity, even without holes.
+A fixed array can take a list, `default` or a compatible string literal. A plain literal must fit in decoded units, together with the zero that ends it. Spare elements remain zero. Using [interpolation][result-types-destinations] opts into truncation, even without holes. An array of `N` elements then keeps at most `N - 1` code units, followed by zero.
 
 ```camp
 export int main()
 {
-    fixed char[2] a = $"abc";
+    fixed char[3] a = $"abc";
     return (int)a[1];
 }
 ```
 
-This returns `98`, the code for `b`. The first two units fit and `c` is dropped.
+This returns `98`, the code for `b`. The first two units fit before the final zero and `c` is dropped.
 
-**INVALID:** Removing the `$` requests a plain literal copy. Its three units exceed the two available slots.
+**INVALID:** Removing the `$` requests a plain literal copy. Its three units and their zero exceed the three available slots.
 
 For a global fixed array or a static fixed array field, every element left out of the initializer takes its default value. Listed values must satisfy the constant, address and storage-duration rules. Adding `const` cannot change the storage duration or make a runtime allocation a static initializer. Camp has no static local declaration.
 

@@ -481,7 +481,7 @@ For [runtime interpolation](#runtime-interpolation), the destination determines 
 | `char[]` or `const char[]` | A view with the full logical count |
 | Fixed `char` array initializer | Write directly into the fixed capacity |
 
-Other runtime targets, including a formatter delegate, are errors. With a fixed destination, zero the storage and copy the prefix that fits. Spare elements remain zero. An exact fit has no extra terminator.
+Other runtime targets, including a formatter delegate, are errors. With a fixed destination, zero the storage and copy the prefix that fits. Spare elements remain zero. The last element is always zero, so `N` elements hold at most `N - 1` code units of text.
 
 ```camp
 export int main()
@@ -500,24 +500,24 @@ Using interpolation opts into truncation, **even without holes**.
 export int main()
 {
     fixed char[2] text = $"abcd";
-    return text[0] == 'a' && text[1] == 'b' ? 0 : 1;
+    return text[0] == 'a' && text[1] == 0 ? 0 : 1;
 }
 ```
 
-This returns `0`. The two elements hold `a` and `b`. The same rule applies when the literal prefix already fills the destination before a runtime hole.
+This returns `0`. The two elements hold `a` and the final zero. The same rule applies when the literal prefix already fills the destination before a runtime hole.
 
 ```camp
 export int main()
 {
     char end = 'z';
     fixed char[2] text = $"abcd{end}";
-    return text[0] == 'a' && text[1] == 'b' ? 0 : 1;
+    return text[0] == 'a' && text[1] == 0 ? 0 : 1;
 }
 ```
 
 This also returns `0`. The capacity limits writing. Camp still evaluates the hole and checks the complete length.
 
-**INVALID EXAMPLE:** The plain string literal contains four code units and the destination has room for two.
+**INVALID EXAMPLE:** The plain string literal contains four code units and the destination has room for one before its final zero.
 
 ```camp
 export int main()
