@@ -1,6 +1,6 @@
 namespace Wstn;
 
-// Generated callback trampolines for x86-64 (System V and Win64) and x86 cdecl.
+// Generated callback trampolines for x86-64 (System V and Win64) and x86 (cdecl and stdcall).
 //
 // A trampoline is a small native entry point that stands for one callback: its address can be handed to native
 // code and called with any signature the native call stubs support. Every trampoline loads the address of its
@@ -27,7 +27,8 @@ public struct TargetCallbackData
 	ulong function;
 	/// The entry the trampoline calls.
 	void* entry;
-	ulong reserved;
+	/// The bytes of arguments the callback removes from the stack when it returns; only x86 code reads it.
+	ulong stackBytes;
 }
 
 // Executable chunks live for the whole process; each holds the thunk and then 64-byte trampoline slots.
@@ -127,7 +128,7 @@ void callbackX86StackOperand(TargetStubEmitter* emitter, uint reg, uint offset)
 
 // Entered with EAX pointing at the data and ECX naming the block-taking cdecl entry.
 // The outgoing call is 16-byte aligned on both Windows and System V i386.
-void emitTargetCallbackThunkX86(TargetStubEmitter* emitter, uint reservedOffset)
+void emitTargetCallbackThunkX86(TargetStubEmitter* emitter, uint stackBytesOffset)
 {
 	uint block = 16;
 	stubByte(emitter, 0x55);                            // push ebp
@@ -162,13 +163,17 @@ void emitTargetCallbackThunkX86(TargetStubEmitter* emitter, uint reservedOffset)
 	stubByte(emitter, 0x8B); callbackX86StackOperand(emitter, 0, block + STUB_SLOT_RESULT_RAX * 8);
 	stubByte(emitter, 0x8B); callbackX86StackOperand(emitter, 2, block + STUB_SLOT_RESULT_RAX * 8 + 4);
 	stubByte(emitter, 0x8B); callbackX86StackOperand(emitter, 1, block); // reload data into ecx
-	// System V i386 callees remove the hidden structure-result pointer; Windows cdecl callers do.
-	stubByte(emitter, 0x83); stubByte(emitter, 0xB9); stubUInt32(emitter, reservedOffset); stubByte(emitter, 0);
-	stubByte(emitter, 0x0F); stubByte(emitter, 0x84);
-	uint ordinaryReturn = emitter.length; stubUInt32(emitter, 0);
-	stubByte(emitter, 0xC9); stubByte(emitter, 0xC2); stubByte(emitter, 4); stubByte(emitter, 0);
-	callbackPatchJump(emitter, ordinaryReturn);
-	stubByte(emitter, 0xC9); stubByte(emitter, 0xC3);    // leave; ret
+	// A stdcall callee removes its arguments, and a System V i386 one the hidden structure-result pointer. The
+	// return address moves up over them, so that one `ret` serves every count, zero included.
+	stubByte(emitter, 0x8B); stubByte(emitter, 0x89); stubUInt32(emitter, stackBytesOffset); // mov ecx, [ecx + count]
+	stubByte(emitter, 0x52);                            // push edx
+	stubByte(emitter, 0x8B); stubByte(emitter, 0x55); stubByte(emitter, 4);  // mov edx, [ebp + 4]
+	stubByte(emitter, 0x89); stubByte(emitter, 0x54); stubByte(emitter, 0x0D); stubByte(emitter, 4); // mov [ebp + ecx + 4], edx
+	stubByte(emitter, 0x8D); stubByte(emitter, 0x4C); stubByte(emitter, 0x0D); stubByte(emitter, 4); // lea ecx, [ebp + ecx + 4]
+	stubByte(emitter, 0x5A);                            // pop edx
+	stubByte(emitter, 0x8B); stubByte(emitter, 0x6D); stubByte(emitter, 0);  // mov ebp, [ebp]
+	stubByte(emitter, 0x89); stubByte(emitter, 0xCC);    // mov esp, ecx
+	stubByte(emitter, 0xC3);                            // ret
 }
 
 // Maps a new chunk, writes its thunk and makes it the current one.
@@ -191,8 +196,8 @@ bool addTargetCallbackChunk()
 	if (configured(ARCH_X86))
 	{
 		TargetCallbackData layout = default;
-		uint reservedOffset = (uint)((nuint)(void*)&layout.reserved - (nuint)(void*)&layout);
-		emitTargetCallbackThunkX86(&emitter, reservedOffset);
+		uint stackBytesOffset = (uint)((nuint)(void*)&layout.stackBytes - (nuint)(void*)&layout);
+		emitTargetCallbackThunkX86(&emitter, stackBytesOffset);
 	}
 	else
 		emitTargetCallbackThunk(&emitter, targetStubWindows());
@@ -205,9 +210,11 @@ bool addTargetCallbackChunk()
 
 /// Creates a native-callable trampoline that calls [entry] with a block whose slot 0 addresses the
 /// trampoline's [TargetCallbackData] carrying [token] and [function].
-/// @remarks The trampoline lives as long as the process. [entry] is a C-callable function taking the block.
+/// @remarks The trampoline lives as long as the process. [entry] is a C-callable function taking the block. On x86,
+/// [stackBytes] is what the callback's own convention removes from the stack when it returns: the size of its
+/// arguments, with a hidden result pointer, for stdcall, and zero for cdecl. Other hosts ignore it.
 /// Returns the trampoline's address, or 0 when the host cannot generate trampolines.
-public nuint createTargetCallbackTrampoline(nuint token, ulong function, void* entry)
+public nuint createTargetCallbackTrampoline(nuint token, ulong function, void* entry, uint stackBytes = 0)
 {
 	if (configured(ARCH_X64 || ARCH_X86))
 	{
@@ -242,7 +249,7 @@ public nuint createTargetCallbackTrampoline(nuint token, ulong function, void* e
 		data.token = token;
 		data.function = function;
 		data.entry = entry;
-		data.reserved = 0;
+		data.stackBytes = stackBytes;
 		targetCallbackSlotsUsed++;
 		return (nuint)slot;
 	}
@@ -319,7 +326,8 @@ bool readTargetCallbackArgumentsX86(const ulong* block, TargetFfiValue* values, 
 	const TargetFfiValue* returned)
 {
 	TargetCallbackData* data = (TargetCallbackData*)(nuint)block[0];
-	data.reserved = !targetStubWindows() && callbackReturnsMemory(returned) ? 4 : 0;
+	if (!targetStubWindows())
+		data.stackBytes = callbackReturnsMemory(returned) ? 4 : 0;
 	const byte* stack = (const byte*)(nuint)block[STUB_SLOT_STACK];
 	uint offset = callbackReturnsMemory(returned) ? 4 : 0;
 	for (uint index = 0; index < count; index++)
@@ -482,7 +490,8 @@ void writeTargetCallbackResultX86(ulong* block, const TargetFfiValue* returned)
 	if (returned.kind == TargetFfiValueKind.NONE)
 		return;
 	TargetCallbackData* data = (TargetCallbackData*)(nuint)block[0];
-	data.reserved = !targetStubWindows() && callbackReturnsMemory(returned) ? 4 : 0;
+	if (!targetStubWindows())
+		data.stackBytes = callbackReturnsMemory(returned) ? 4 : 0;
 	if (returned.kind == TargetFfiValueKind.POINTER)
 		block[STUB_SLOT_RESULT_RAX] = (ulong)(nuint)returned.pointer;
 	else if (returned.kind == TargetFfiValueKind.FP64)
