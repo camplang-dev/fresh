@@ -161,19 +161,15 @@ the call site, `scoped` ties the result to the lifetime of the
 argument and also carries its constness. A second annotation to say the
 same thing would just be paperwork.
 
-The same rule applies to a borrowed `out` result. Here's the explicit
-spelling for a pointer output.
+The same rule applies to a borrowed `out` result. Here's a pointer
+output.
 
 ```camp
-void borrow(const int* source, out scoped(source) constof(source) int* result)
+void borrow(const int* source, out scoped(source) int* result)
 {
 	result = source;
 }
 ```
-
-> **Compiler note.** On an output, Camp lets you omit `constof(source)`
-> here. Current Fresh still needs it. Stick to the pointer example above.
-> The corresponding array-view output can fail at runtime on this build.
 
 ## Dependent Constness In Parameters
 
