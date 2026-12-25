@@ -46,7 +46,9 @@ A shared library can use those dependencies without publishing them. Even a dire
 
 A saved interface supplied for an existing native library passes through both static and shared references, including transitive paths. Its declarations still belong to their provider.
 
-If a shared library’s signature refers to a type exported by an absorbed dependency, the type still belongs to that dependency. The signature does not republish it. A client may need a separate reference to the original provider.
+A shared library’s types are separate from the types of the programs that use it. To use an absorbed dependency’s type in its API, the library must publish the type with an [export projection](#export-projections). To a client the published type belongs to the library. If the client also references the dependency directly, it sees two distinct types. A value of one is not accepted where the other is expected, even if their names and layouts match.
+
+A type from another shared library still belongs to that library. A signature can refer to it without publishing it again.
 
 **Rationale (non-normative).** Why have two surfaces? Several modules can cooperate to implement a library. Publishing every name they use to talk to one another would also commit clients to the library’s choice of dependencies.
 

@@ -84,10 +84,13 @@ The tree's build takes these:
   line that writes the tree doesn't change it. Code that includes the library's header needs the same choice, as
   `-D<MODULE>_UNICODE=0` for `ansi` or `=1` for `unicode`; the tree's `README.md` names the macro.
 
-The tree has each flag's declared default, whatever `-c` the Camp build that wrote it had. Two kinds of flag can't be
-set this way, and the C compile stops with a message if you try: one that its module sets itself, and one that chose a
-type or an array length when the tree was written. Set the second with `-c` in the Camp build and write the tree
-again.
+A flag that the Camp build set with `-c` keeps that value in the tree. Every other flag starts at its declared default.
+`FLAGS` can't change three kinds of flag, and the C compile stops with a message if you try: one that its module sets
+itself, one that the Camp build set with `-c`, and one that chose a type or an array length when the tree was written.
+For the last two, change the value with `-c` in the Camp build and write the tree again.
+
+A flag can't have the name of a macro that the tree defines for a module, such as `MYLIB_OS_WINDOWS` in a library
+named `mylib`. Camp refuses it when it writes the tree.
 
 ## Versions
 

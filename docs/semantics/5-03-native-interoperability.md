@@ -219,7 +219,7 @@ Check [source keywords][reserved-words] before constructing a native name. Check
 - A root name beginning with an underscore is an error, including a root namespace that would supply such a prefix. An owner or namespace prefix can make an underscored member or nested name safe. Bare parameters, locals and instance fields have no such protection.
 - External declarations and their fields and parameters are exempt from the leading-underscore rule. An explicit `@symbol` can also start with an underscore. Only an explicit external binding to an existing entity may use a reserved standard name as its override.
 - Aliases emit no identifier and are exempt from the underscore and standard-name checks. Keyword restrictions still apply. The discard `_` emits no name. Declared configuration flags follow the keyword, underscore and standard-name restrictions.
-- An implementation must also avoid conflicts introduced by its own helper names, header guards and includes.
+- An implementation must also avoid conflicts introduced by its own helper names, header guards and includes. If its C output keeps a configuration flag as a macro, a flag with the name of another macro that the output defines for a module is an error.
 
 The same 131 standard names are reserved on every target. In this list replace `N` with each of `8`, `16`, `32` and `64`. Join each prefix in a row with each suffix in that row.
 

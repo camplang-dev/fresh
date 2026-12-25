@@ -1,12 +1,10 @@
-# Native library companions and manifests, version 2
+# Native library companions and manifests, version 3
 
 A native library built from a WIR image is published as several files that belong
 together: the native library, any files it needs beside it, a metadata-only
 **companion** WIR image, and a text **manifest**. A consumer checks all of them
 against what it expects before it links anything. The module `wstn-companion`
 implements this page.
-
-This companion and manifest arrangement is temporary until after the B10N gate.
 
 ## The companion
 
@@ -67,20 +65,16 @@ to the manifest's folder and confines the result to the module's output root;
 it checks the expected path and supplied header bytes before linking. This does
 not relax the basename-only rule for native binary files.
 
-Computed Camp publications include the header row, and graph consumers require it.
-Their static and shared binaries live in separate
-`bin/<native target>[_flags]_static_<PROFILE>/` and
-`bin/<native target>[_flags]_shared_<PROFILE>/` folders. Both refer to the same
-`../c99[_flags]/NAME/NAME.h`, whose bytes depend only on the source and configured
-flags. The header is generated from the portable closure and every eligible
-target; each module owns its whole C tree under its generated file-stem spelling,
-so rebuilding another module under the same output root cannot remove the header.
-It is not copied into binary folders. Explicit `-o` and direct `--out-dir path/.`
-destinations are honored. A binary folder outside that C-tree output root omits the
-header row and the private graph-cache input record; it is not reused automatically.
-Other producers may omit the row.
+Camp writes the header row, and a build that uses the library requires it. Static and shared libraries are built in
+separate folders, `bin/<compiler>-<target>_static_<PROFILE>/` and `bin/<compiler>-<target>_shared_<PROFILE>/`, such as
+`bin/clang-macos-x64_shared_DEBUG/`. Flags set with `-c` go into the name too, as in
+`bin/clang-macos-x64_FAST_shared_DEBUG/`. Each folder holds the library, its `NAME.h`, its companion
+(`NAME.static.wir` or `NAME.shared.wir`) and its manifest. With `-o`, those files go beside the named library.
 
-Camp's per-flagset C-tree and public-header placement are temporary until after the B10N gate.
+Each header describes the library in its own folder: its target, the values its flags were built with and its kind. On
+Windows only a shared library's header declares its functions and data with `dllimport`. A header that needs another
+library's types includes that library's header by name, so a C client puts both folders on its include path. Other
+producers may leave out the row.
 
 A digest is 64 lower-case hexadecimal characters. N is at least one, with no
 leading zero. The reader takes exactly N bytes after the colon as the WIR name,
@@ -100,7 +94,7 @@ give equal bytes. `writeNativeLibraryManifest` writes it,
 writer could have written), and `findNativeLibraryFile` and
 `findNativeLibraryExport` read one `file` or `export` line.
 
-The writer emits version 2 and the reader accepts version 2 only. Version 1 is
+The writer emits version 3 and the reader accepts version 3 only. An earlier version is
 refused as an unsupported format version; its diagnostic names the found version.
 Remove old local native caches and rebuild them; no migration is performed.
 
