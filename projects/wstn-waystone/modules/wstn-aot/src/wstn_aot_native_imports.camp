@@ -65,6 +65,143 @@ TargetAotStatus refuseWirAotNativeImport(WirAotNativePublication* publication, T
 	return publication.keepToolFailure(describeToolchainImportFailure(library, symbol, reason));
 }
 
+// Whether the C view can declare the symbol of two imports of an image once for both. Object pointers of a function may
+// differ, because the view then declares them as plain pointers.
+bool sameWirAotNativeDeclaration(WirImageView image, const byte[] records, uint first, uint second)
+{
+	nuint firstRecord = (nuint)first * WIR_IMPORT_RECORD_SIZE;
+	nuint secondRecord = (nuint)second * WIR_IMPORT_RECORD_SIZE;
+	if (records[firstRecord + 4] != records[secondRecord + 4])
+		return false;
+	WirSectionView types;
+	if (!image.findSection(TYPES, out types))
+		return true;
+	if ((WirSymbolKind)records[firstRecord + 4] == SYMBOL_GLOBAL)
+		return sameWirAotNativeType(image, types, readWirAotGlobalType(image, readAotU32(records, firstRecord + 16)),
+			readWirAotGlobalType(image, readAotU32(records, secondRecord + 16)));
+	WirFunctionTypeView left;
+	WirFunctionTypeView right;
+	if (!findWirDefinedFunctionType(image, (WirFunctionId)readAotU32(records, firstRecord + 12), out left)
+		|| !findWirDefinedFunctionType(image, (WirFunctionId)readAotU32(records, secondRecord + 12), out right))
+		return true;
+	return sameWirAotNativeSignature(image, types, left, right);
+}
+
+// Names do not matter: a C declaration spells an enumeration as its integer, and two callbacks by their signatures.
+// A callback type may name itself, so the comparison stops at a [depth] that no real signature reaches.
+bool sameWirAotNativeType(WirImageView image, WirSectionView types, uint left, uint right, uint depth = 0)
+{
+	if (left == right || (isWirAotObjectPointer(image, types, left) && isWirAotObjectPointer(image, types, right)))
+		return true;
+	const byte[] bytes = types.payload();
+	nuint first;
+	nuint second;
+	if (!findWirAotPortableType(bytes, types.entryCount(), left, out first)
+		|| !findWirAotPortableType(bytes, types.entryCount(), right, out second) || bytes[first + 4] != bytes[second + 4])
+		return false;
+	if (first == second)
+		return true;
+	if ((WirTypeKind)bytes[first + 4] == PRIMITIVE)
+		return wirAotPrimitiveCType((WirPrimitiveType)bytes[first + 5]).compareTo(
+			wirAotPrimitiveCType((WirPrimitiveType)bytes[second + 5])) == 0;
+	WirFunctionTypeView leftFunction;
+	WirFunctionTypeView rightFunction;
+	return findWirPointeeFunctionType(image, (WirTypeId)left, out leftFunction)
+		&& findWirPointeeFunctionType(image, (WirTypeId)right, out rightFunction)
+		&& (depth == 8 || sameWirAotNativeSignature(image, types, leftFunction, rightFunction, depth + 1));
+}
+
+bool sameWirAotNativeSignature(WirImageView image, WirSectionView types, WirFunctionTypeView left, WirFunctionTypeView right,
+	uint depth = 0)
+{
+	if (left.getId() == right.getId())
+		return true;
+	if (left.getParameterCount() != right.getParameterCount()
+		|| !sameWirAotNativeType(image, types, left.getReturnType().raw(), right.getReturnType().raw(), depth))
+		return false;
+	for (uint parameter = 0; parameter < left.getParameterCount(); parameter++)
+		if (!sameWirAotNativeType(image, types, left.getParameterType(parameter).raw(), right.getParameterType(parameter).raw(), depth))
+			return false;
+	return true;
+}
+
+bool isWirAotObjectPointer(WirImageView image, WirSectionView types, uint type)
+{
+	uint depth;
+	uint referent = wirAotCallbackTypeBase(types, type, out depth);
+	return depth != 0 && (depth != 1 || !findWirFunctionType(image, (WirTypeId)referent, out _));
+}
+
+uint readWirAotGlobalType(WirImageView image, uint global)
+{
+	WirSectionView globals;
+	if (global == 0 || !image.findSection(GLOBALS, out globals) || global > globals.entryCount())
+		return 0;
+	const byte[] bytes = globals.payload();
+	return readAotU32(bytes, (nuint)(global - 1) * (bytes.length / globals.entryCount()) + 8);
+}
+
+// Refuses two imports of one symbol that no C declaration serves, naming the place of each.
+TargetAotStatus refuseWirAotNativeDeclarations(WirAotNativePublication* publication, WirImageView image,
+	const WirAotStringTable* strings, const byte[] records, uint first, uint second, within Allocator* allocator)
+{
+	fixed char[1024] reason = default;
+	uint length = 0;
+	appendWirAotDetail(reason[..], &length, "has two different declarations: ");
+	appendWirAotImportPlace(reason[..], &length, image, strings, records, first);
+	appendWirAotDetail(reason[..], &length, " and ");
+	appendWirAotImportPlace(reason[..], &length, image, strings, records, second);
+	appendWirAotDetail(reason[..], &length, ". Make them the same.");
+	return refuseWirAotNativeImport(publication, default,
+		wirAotNativeImportString(strings, readAotU32(records, (nuint)first * WIR_IMPORT_RECORD_SIZE + 28)), reason[..length]);
+}
+
+// Adds where the source declares an import, as `file(line,column) in module 'name'`, as far as the image records it.
+void appendWirAotImportPlace(char[] text, uint* length, WirImageView image, const WirAotStringTable* strings,
+	const byte[] records, uint index)
+{
+	nuint record = (nuint)index * WIR_IMPORT_RECORD_SIZE;
+	bool data = (WirSymbolKind)records[record + 4] == SYMBOL_GLOBAL;
+	uint entity = readAotU32(records, record + (data ? 16 : 12));
+	WirOrigin origin;
+	if (!findWirOrigin(image, data ? WirOriginKind.GLOBAL : WirOriginKind.FUNCTION, entity, out origin))
+	{
+		appendWirAotDetail(text, length, "one with no recorded place");
+		return;
+	}
+	const byte[] path = readWirAotSourcePath(image, strings, (uint)origin.getFile());
+	if (path.length != 0)
+	{
+		appendWirAotDetail(text, length, { .elements = (const char*)path.elements, .length = path.length });
+		WirSectionView lines;
+		if (!data && image.findSection(DEBUG_LINES, out lines))
+		{
+			// The line at the start of a function without code is the one that declares it.
+			const byte[] rows = lines.payload();
+			for (uint line = 0; line < lines.entryCount(); line++)
+			{
+				nuint at = (nuint)line * WIR_DEBUG_LINE_RECORD_SIZE;
+				if (readAotU32(rows, at) != entity)
+					continue;
+				fixed char[10] digits = default;
+				appendWirAotDetail(text, length, "(");
+				appendWirAotDetail(text, length, digits[..writeWirAotDigits(digits[..], readAotU32(rows, at + 12))]);
+				appendWirAotDetail(text, length, ",");
+				appendWirAotDetail(text, length, digits[..writeWirAotDigits(digits[..], readAotU32(rows, at + 16))]);
+				appendWirAotDetail(text, length, ")");
+				break;
+			}
+		}
+	}
+	TargetAotText module = wirAotNativeImportString(strings, (uint)origin.getModule());
+	if (module.length != 0)
+	{
+		appendWirAotDetail(text, length, path.length != 0 ? " in module '" : "module '");
+		appendWirAotDetail(text, length, { .elements = (unsafe char*)module.bytes, .length = module.length });
+		appendWirAotDetail(text, length, "'");
+	}
+}
+
 // MSVC x86 decorates a 12-byte struct return with one int as @4, though the callee pops eight bytes.
 // The decoration counts declared arguments, excluding the hidden result pointer.
 internal bool readWirAotImportAbi(WirImageView image, TargetContext* target, const WirAotStringTable* strings,
@@ -330,6 +467,11 @@ internal TargetAotStatus prepareWirAotNativeImports(WirAotNativeImports* set, Wi
 		if (!image.findSection(IMPORTS, out imports))
 			continue;
 		const byte[] records = imports.payload();
+		// The position of the first import of each symbol that the C view declares.
+		uint[] declared = new uint[(nuint)imports.entryCount() + 1] finally delete;
+		uint declaredCount = 0;
+		if (declared.elements == null)
+			return RESOURCE_LIMIT;
 		for (uint index = 0; index < imports.entryCount(); index++)
 		{
 			nuint offset = (nuint)index * WIR_IMPORT_RECORD_SIZE;
@@ -345,6 +487,17 @@ internal TargetAotStatus prepareWirAotNativeImports(WirAotNativeImports* set, Wi
 			TargetAotText symbol = wirAotNativeImportString(strings, readAotU32(records, offset + 28));
 			if (!data && isWirAotAtomicSymbol(symbol))
 				continue;
+			if (data || classifyWirAotNativeSymbol(strings, readAotU32(records, offset + 28)) == SYMBOL)
+			{
+				uint first = 0;
+				while (first < declaredCount && !sameAotText(symbol, wirAotNativeImportString(strings,
+					readAotU32(records, (nuint)declared[first] * WIR_IMPORT_RECORD_SIZE + 28))))
+					first++;
+				if (first == declaredCount)
+					declared[declaredCount++] = index;
+				else if (!sameWirAotNativeDeclaration(image, records, declared[first], index))
+					return refuseWirAotNativeDeclarations(publication, image, strings, records, declared[first], index);
+			}
 			TargetAotText library = wirAotNativeImportString(strings, readAotU32(records, offset + 20));
 			ToolchainImportAbi abi = default;
 			abi.data = data;
