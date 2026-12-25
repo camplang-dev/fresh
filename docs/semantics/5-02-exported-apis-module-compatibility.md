@@ -48,6 +48,8 @@ A saved interface supplied for an existing native library passes through both st
 
 A shared library’s types are separate from the types of the programs that use it. To use an absorbed dependency’s type in its API, the library must publish the type with an [export projection](#export-projections). To a client the published type belongs to the library. If the client also references the dependency directly, it sees two distinct types. A value of one is not accepted where the other is expected, even if their names and layouts match.
 
+A program cannot reference a shared library if one of the library’s exported declarations conflicts with a declaration of the program or of a module it links statically. The rules are those for two declarations in one module. Two types with the same qualified name conflict, for example, but members of one overload family do not. The error is reported at the reference to the library.
+
 A type from another shared library still belongs to that library. A signature can refer to it without publishing it again.
 
 **Rationale (non-normative).** Why have two surfaces? Several modules can cooperate to implement a library. Publishing every name they use to talk to one another would also commit clients to the library’s choice of dependencies.
