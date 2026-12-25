@@ -24,6 +24,8 @@ internal struct WirAotSignatures
 	WirImageView image;
 	WirSectionView functionTypes;
 	const WirAotStringTable* names;
+	// The functions that take each structure parameter by its address, by ID; none when empty.
+	const bool[] byAddress;
 }
 
 internal struct WirAotSignature
@@ -35,6 +37,8 @@ internal struct WirAotSignature
 	uint flags;
 	uint parameterFirst;
 	uint functionType;
+	// The function takes each structure parameter by its address.
+	bool byAddress;
 }
 
 internal struct WirAotConventionTargets
@@ -178,7 +182,8 @@ internal WirAotSignature findWirAotSignature(const WirAotSignatures* signatures,
 		return { .function = function };
 	nuint record = (nuint)(signatures.records[function] - 1) * WIR_FUNCTION_SIGNATURE_RECORD_SIZE;
 	const byte[] bytes = signatures.section.payload();
-	WirAotSignature signature = { .function = function, .recorded = true, .functionType = readAotU32(bytes, record + 4) };
+	WirAotSignature signature = { .function = function, .recorded = true, .functionType = readAotU32(bytes, record + 4),
+		.byAddress = function < signatures.byAddress.length && signatures.byAddress[function] };
 	WirFunctionTypeView type;
 	if (!findWirFunctionType(signatures.image, (WirTypeId)signature.functionType, out type)
 		|| type.getParameterCount() > 127)
@@ -189,6 +194,47 @@ internal WirAotSignature findWirAotSignature(const WirAotSignatures* signatures,
 	signature.parameterFirst = type.getFirstParameter();
 	return signature;
 }
+
+// Marks in [marks] the functions that take each structure parameter by its address: those whose C signature only their own
+// tree sees. Exports and functions whose address the image takes keep the platform's calling convention. A structure
+// passed by value would meet a defect of MSVC 14.52 (Visual Studio 2026) at /O2 with stack protection, which can read a
+// copy of the parameter that it never wrote.
+internal void markWirAotAddressParameters(WirImageView image, WirSectionView functions, uint functionCount,
+	WirSectionView code, const WirAotPortableLayouts* layouts, bool[] marks)
+{
+	// This sets the mark of each export, so the marks start inverted.
+	markWirAotExports(image, marks, (uint)marks.length);
+	WirSectionView expressions;
+	uint expressionCount = image.findSection(CONST_EXPR, out expressions) ? expressions.entryCount() : 0;
+	for (uint expression = 1; expression <= expressionCount; expression++)
+	{
+		WirAotPortableConstant step = readWirAotPortableConstant(layouts, expression);
+		if (step.kind == INIT_FUNCTION_ADDRESS && step.data < marks.length)
+			marks[step.data] = true;
+	}
+	// An image without functions may have no code section either.
+	WirCodeView instructions = functionCount != 0 ? image.codeView(code) : default;
+	for (uint index = 0; index < functionCount; index++)
+	{
+		WirAotFunctionInfo function = readAotFunctionInfo(functions, index);
+		// Only what the image defines has a signature that the tree chooses.
+		if (function.codeCount == 0 && function.id.raw() < marks.length)
+			marks[function.id.raw()] = true;
+		for (uint pc = 0; pc < function.codeCount; pc++)
+		{
+			if ((WirOpcode)instructions.instructionAt(function.codeFirst + pc).opcode() != ADDR_FUNC)
+				continue;
+			uint named = (uint)decodeAotOperation(code, instructions, function, pc).instruction.bx();
+			if (named < marks.length)
+				marks[named] = true;
+		}
+	}
+	for (nuint index = 0; index < marks.length; index++)
+		marks[index] = !marks[index];
+}
+
+// Whether a parameter of class [kind] is the address of its structure.
+internal bool isWirAotAddressParameter(const WirAotSignature* signature, WirAotAbiClass kind) => signature.byAddress && kind == AGGREGATE;
 
 // The declared type of parameter [index], or zero, the slot, for a function without a record.
 internal uint readWirAotParameterType(const WirAotSignatures* signatures, const WirAotSignature* signature, byte index)
@@ -341,10 +387,15 @@ internal void writeWirAotParameterList(WirAotTextOutput* output, const WirAotPor
 			writeAotText(output, ", ");
 		uint type = readWirAotParameterType(&layouts.signatures, signature, parameter);
 		bool erase = sharedNativeSymbol && isWirAotNativeObjectPointer(output, type);
+		bool address = isWirAotAddressParameter(signature, classifyWirAotAbi(layouts.types, type));
+		if (address)
+			writeAotText(output, "const ");
 		if (erase)
 			writeAotText(output, "void *");
 		else
 			writeWirAotTypeStart(output, type);
+		if (address)
+			writeAotText(output, " *");
 		if (named)
 		{
 			writeAotText(output, " ");
@@ -359,7 +410,8 @@ internal void writeWirAotParameterList(WirAotTextOutput* output, const WirAotPor
 }
 
 // Declares the register of each parameter with the parameter's value. An aggregate parameter's register holds the address
-// of the parameter. A parameter whose register the body does not name is only marked as used.
+// of the parameter, or of the function's own copy of one that it takes by address. A parameter whose register the body
+// does not name is only marked as used.
 internal void writeWirAotPortableParameters(WirAotTextOutput* output, const WirAotPortableLayouts* layouts,
 	const WirAotPortableMemory* memory, const byte[] use)
 {
@@ -374,8 +426,20 @@ internal void writeWirAotPortableParameters(WirAotTextOutput* output, const WirA
 			writeAotText(output, ";\n");
 			continue;
 		}
-		WirAotAbiClass kind = classifyWirAotAbi(layouts.types, readWirAotParameterType(&layouts.signatures, &signature, parameter));
+		uint type = readWirAotParameterType(&layouts.signatures, &signature, parameter);
+		WirAotAbiClass kind = classifyWirAotAbi(layouts.types, type);
 		bool slot = kind == SLOT && isWirAotFloatRegister(memory, layouts.types, parameter);
+		bool copied = isWirAotAddressParameter(&signature, kind);
+		if (copied)
+		{
+			writeAotText(output, "    ");
+			writeWirAotLayoutTypeName(output, type);
+			writeAotText(output, " ");
+			writeWirAotParameterCopy(output, parameter);
+			writeAotText(output, " = *");
+			writeWirAotParameterName(output, &layouts.signatures, function.id.raw(), parameter);
+			writeAotText(output, ";\n");
+		}
 		writeAotText(output, "    ");
 		writeWirAotRegisterType(output, layouts.types, readWirAotMemoryType(memory, parameter));
 		writeAotText(output, " ");
@@ -396,11 +460,23 @@ internal void writeWirAotPortableParameters(WirAotTextOutput* output, const WirA
 		{
 			writeWirAotFloatValueHelper(output, memory, layouts.types, parameter);
 		}
-		writeWirAotParameterName(output, &layouts.signatures, function.id.raw(), parameter);
+		if (copied)
+			writeWirAotParameterCopy(output, parameter);
+		else
+			writeWirAotParameterName(output, &layouts.signatures, function.id.raw(), parameter);
 		writeAotText(output, slot ? ");\n" : ";\n");
 		if ((use[parameter] & WIR_AOT_LOCAL_READ) == 0)
 			writeWirAotRegisterUse(output, parameter);
 	}
+}
+
+// Writes the address in register [reg] as the argument for a structure parameter of [type] that is taken by address.
+internal void writeWirAotAddressArgument(WirAotTextOutput* output, const WirAotPortableMemory* memory, WirSectionView types,
+	uint type, uint reg)
+{
+	writeAotText(output, "(const ");
+	writeWirAotLayoutTypeName(output, type);
+	writeWirAotPointer(output, memory, types, " *)", reg);
 }
 
 // Writes the value of register [reg] as the C value of [type].
