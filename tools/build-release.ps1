@@ -1,8 +1,8 @@
 # The PowerShell twin of build-release.sh: promotes the working tree to the installed release. It builds the Release
-# `campc` with the pinned compiler and the standard library image with it, checks that nothing is newly broken, and
+# `campc` with the build compiler and the standard library image with it, checks that nothing is newly broken, and
 # only then replaces bin\campc.exe, bin\campc.stamp, the Camp and Waystone runtime libraries, lib\std\std.wir, the language server bin\camp-lsp.exe and the debug adapter bin\camp-dap.exe below the
 # repository root. The Release camp-lsp must pass tools\smoke-lsp.ps1 over real pipes before it is installed. It refuses a tree
-# with uncommitted changes under projects/ or tools/. The pinned compiler (TESTING.md section 7) is the first of CAMP_BOOTSTRAP_TOOL, the first line
+# with uncommitted changes under projects/ or tools/. The build compiler (TESTING.md section 7) is the first of CAMP_BOOTSTRAP_TOOL, the first line
 # of local/bootstrap-tool, and campc on the path.
 $ErrorActionPreference = 'Stop'
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
@@ -20,7 +20,7 @@ $tool = $env:CAMP_BOOTSTRAP_TOOL
 $localTool = Join-Path $repoRoot 'local/bootstrap-tool'
 if (-not $tool -and (Test-Path $localTool)) { $tool = (Get-Content $localTool -TotalCount 1) }
 if (-not $tool) { $found = Get-Command campc -ErrorAction SilentlyContinue; if ($found) { $tool = $found.Source } }
-if (-not $tool -or -not (Test-Path -LiteralPath $tool -PathType Leaf)) { throw 'build-release: no pinned compiler (set CAMP_BOOTSTRAP_TOOL, or write its path in local/bootstrap-tool; TESTING.md section 7)' }
+if (-not $tool -or -not (Test-Path -LiteralPath $tool -PathType Leaf)) { throw 'build-release: no build compiler (set CAMP_BOOTSTRAP_TOOL, or write its path in local/bootstrap-tool; TESTING.md section 7)' }
 . (Join-Path $PSScriptRoot 'native-target.ps1')
 $target = @(Get-NativeTargetOptions $tool)
 $modules = Join-Path $repoRoot 'projects/camp-compiler/modules'

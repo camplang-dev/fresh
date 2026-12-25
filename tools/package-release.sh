@@ -8,7 +8,7 @@
 #   tools/package-release.sh --checksums DIR
 #
 # --skip-build packages the tools that build-release.sh has installed from this commit. --checksums only rewrites
-# DIR/checksums.txt, for a folder that gathers the archives of several hosts. The pinned compiler is found as
+# DIR/checksums.txt, for a folder that gathers the archives of several hosts. The build compiler is found as
 # build-release.sh finds it. tools/test-release-archive.sh checks an archive.
 set -euo pipefail
 repo_root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"

@@ -10,7 +10,7 @@ Fixture runners build copies under their own `tmp/` directory. See
 | Tool | Who runs it and when | Why it needs a tool | When to revisit |
 | --- | --- | --- | --- |
 | `cross-compile-check.sh` | Compiler maintainers check that Bootstrap, the earlier Camp compiler for .NET, still builds Camp and the standard library. The test scripts call it. | Builds a scratch copy of the committed tree with a separate compiler installation. A library test cannot run another compiler's build. | At Bootstrap's end of life. |
-| `native-target.sh`, `native-target.ps1` | The build and test scripts add `--target host` for a compiler that needs it. | Asks the compiler's own help, so one script works with the pinned compiler and with Bootstrap. | At Bootstrap's end of life. |
+| `native-target.sh`, `native-target.ps1` | The build and test scripts add `--target host` for a compiler that needs it. | Asks the compiler's own help, so one script works with the build compiler and with Bootstrap. | At Bootstrap's end of life. |
 | `../install.sh`, `../install.ps1` | Users install a published release; the publish workflow runs them on each platform. | Downloads a release's archive, checks its SHA-256, installs it and adds it to the path. No Camp program is there to do it before the install. | When a system package manager owns installing Camp. |
 | `build-debug.sh`, `build-debug.ps1` | Compiler maintainers build modules in dependency order for local development. | Orchestrates several builds and configures the Debug compiler's library lookup. A single compiler invocation builds only its selected projects. | When a build entry point handles both the project graph and Debug installation. |
 | `build-release.sh`, `build-release.ps1` | Compiler maintainers promote a committed tree to an installation. | Builds, stages and smoke-tests the compiler, library and servers before replacing installed artifacts. The build command alone has no promotion step. | When the release orchestrator can stage and verify the complete installation. |
@@ -48,7 +48,7 @@ Fixture runners build copies under their own `tmp/` directory. See
 `changed`, `cross` or `gate`. They print the selected test command and
 one line per group and keep the run log in `tmp/run-tests/`. Language goldens
 and scenarios in `camp-scenarios` use the installed compiler. Builds and
-other unit tests use the pinned compiler
+other unit tests use the build compiler
 ([TESTING.md section 7](../TESTING.md#7-running-tests)): `CAMP_BOOTSTRAP_TOOL`,
 the first line of the ignored `local/bootstrap-tool` and then `PATH`.
 

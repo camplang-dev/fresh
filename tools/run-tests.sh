@@ -14,7 +14,7 @@
 #
 # The golden suite, camp-scenarios, language-server, standard-library and test-support tests use the installed Fresh
 # compiler.
-# Other unit tests use the pinned compiler (TESTING.md section 7) from CAMP_BOOTSTRAP_TOOL, the first line of
+# Other unit tests use the build compiler (TESTING.md section 7) from CAMP_BOOTSTRAP_TOOL, the first line of
 # local/bootstrap-tool, or campc on the path. The log of a run is
 # tmp/run-tests/LAST.log; `gate` keeps its own log, so a first full run is never repeated for more detail.
 set -uo pipefail
@@ -32,7 +32,7 @@ passed_lines=()
 
 usage() { sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 source "$repo_root/tools/native-target.sh"
-need_tool() { [ -x "$tool" ] || { echo "run-tests: no pinned compiler (set CAMP_BOOTSTRAP_TOOL, or write its path in local/bootstrap-tool; TESTING.md section 7)" >&2; exit 2; }; }
+need_tool() { [ -x "$tool" ] || { echo "run-tests: no build compiler (set CAMP_BOOTSTRAP_TOOL, or write its path in local/bootstrap-tool; TESTING.md section 7)" >&2; exit 2; }; }
 
 # ensure_target_fixtures DIR: the target-catalog tests load shared libraries built from wstn-target's fixture source, which
 # no build step makes. Builds them for the host architecture when they are missing or older than their source, so a
@@ -60,7 +60,7 @@ campc_test() {
 	ensure_target_fixtures "$dir"
 	# The library's `std-beta.campbuild` uses the beta's own options, and only the beta compiler ever builds the test
 	# support module (through camp-scenarios and camp-lsp), so the installed beta campc runs both suites.
-	local pinned="$tool"
+	local builder="$tool"
 	local tool="$tool"
 	case "$build" in
 		std-lib.campbuild|camp-test-support.campbuild) [ -x "$repo_root/bin/campc" ] && tool="$repo_root/bin/campc" ;;
@@ -88,8 +88,8 @@ campc_test() {
 		fi
 	else
 		need_tool
-		# The pinned compiler builds WIR by default; unit tests run as native programs.
-		[ "$tool" != "$pinned" ] || set -- $(native_target_options "$tool") "$@"
+		# The build compiler builds WIR by default; unit tests run as native programs.
+		[ "$tool" != "$builder" ] || set -- $(native_target_options "$tool") "$@"
 	fi
 	local out="$logdir/run.$$.txt"
 	if [ -n "$scenario_compiler" ]; then

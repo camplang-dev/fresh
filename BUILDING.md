@@ -1,12 +1,9 @@
 # Building Camp from source
 
-Camp is written in Camp, so building it from a clone needs a `campc` to start with. **To build `master` you need the
-pinned compiler or a later one:** tag `pin/2026-12-23` (Fresh `cb8988b0f`), built as `TESTING.md` section 7 says. From
-Camp's first release on, you need that release or a later one, or its C release built with a C compiler. This line moves
-whenever the pin does.
-
-If `master`'s compiler can't build itself, start again from the last release, with the `campc` in its archive for your
-platform or one built from its C release as below.
+Camp is written in Camp, so building it from a clone needs a `campc` to start with. **To build `master` you need Camp
+v0.16.1 or a later release:** install it with the script in the `README.md`, unpack its archive for your platform, or
+build its C release with a C compiler as below. When `master` needs a compiler newer than the latest release, this
+paragraph names the commit to build first.
 
 Each release carries, beside its platform archives, the same release as generated C: `camp-TAG-c99.tar.gz`. It has the
 layout of the others, with `src/` in place of `bin/`, and only a C compiler is needed to build it.

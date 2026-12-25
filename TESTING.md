@@ -361,11 +361,11 @@ line) and the expected transcript. The debug adapter is tested by
 run; `tools/build-release.sh` installs a committed tree's tools in `bin/` and
 `lib/` (`tools/README.md`, "Builds"). The goldens, the scenarios, and the
 language-server and standard-library tests use those installed tools, so run
-`build-release` before them. Builds and the other unit tests use the pinned
+`build-release` before them. Builds and the other unit tests use the build
 compiler (below).
 
 **Without the script.** Run these commands from the repository root. The module
-example uses `CAMP_BOOTSTRAP_TOOL` set to the pinned compiler.
+example uses `CAMP_BOOTSTRAP_TOOL` set to the build compiler.
 
 ```sh
 # one golden group (parents are testsuite01Structure ... testsuite24Attributes)
@@ -405,41 +405,31 @@ tools/run-tests.sh gate                   # everything this host runs
 - Results are one line per group, plus a summary to paste into a commit or
   pull request.
 
-### The pinned compiler
+### The build compiler
 
-Camp is built by a **pinned compiler**: a Release build of the tag
-`pin/2026-12-23`. The build and test scripts take it from
-`CAMP_BOOTSTRAP_TOOL`, else from the first line of the ignored file
-`local/bootstrap-tool`, else from `campc` on your path.
+Camp is built by a released Camp, the **build compiler**: the latest release, or
+a later compiler when `BUILDING.md` names one. The build and test scripts take it
+from `CAMP_BOOTSTRAP_TOOL`, else from the first line of the ignored file
+`local/bootstrap-tool`, else from `campc` on your path. So with Camp installed as
+the `README.md` says, there is nothing to set up.
 
-Build it once per machine, from your clone, in a worktree of its own.
-Bootstrap, the earlier Camp compiler written for .NET, builds the tag, then the
-result builds the tag again:
+To keep a release for building only, unpack its archive anywhere outside the
+clone and name its `campc`:
 
 ```sh
-git fetch --tags
-git worktree add --detach ../pin pin/2026-12-23
-CAMP_BOOTSTRAP_TOOL="$HOME/.camp/bin/campc" ../pin/tools/build-release.sh
-CAMP_BOOTSTRAP_TOOL="$(cd ../pin && pwd)/bin/campc" ../pin/tools/build-release.sh
-printf '%s\n' "$(cd ../pin && pwd)/bin/campc" > local/bootstrap-tool
+mkdir -p local
+printf '%s\n' "$HOME/camp-v0.16.1-osx-x64/bin/campc" > local/bootstrap-tool
 ```
 
 ```powershell
-git fetch --tags
-git worktree add --detach ..\pin pin/2026-12-23
-$env:CAMP_BOOTSTRAP_TOOL = "$HOME\.camp\bin\campc.exe"; ..\pin\tools\build-release.ps1
-$env:CAMP_BOOTSTRAP_TOOL = (Resolve-Path ..\pin\bin\campc.exe).Path; ..\pin\tools\build-release.ps1
-Set-Content local\bootstrap-tool $env:CAMP_BOOTSTRAP_TOOL
-Remove-Item Env:CAMP_BOOTSTRAP_TOOL
+New-Item -ItemType Directory -Force local | Out-Null
+Set-Content local\bootstrap-tool "$HOME\camp-v0.16.1-win-x64\bin\campc.exe"
 ```
 
-The first command of each pair names a Bootstrap release, here the one its
-installer puts in `.camp`; any Bootstrap `v0.15.0-preview.1` or later does.
-
-- The pin compiles Camp with its own standard library. Source that needs a
-  newer compiler or library waits for a new pin.
-- Never update the pin worktree in place. A new pin is a new tag, named in
-  this section, and each machine builds it again.
+- The build compiler compiles Camp with its own standard library. Source that
+  needs a newer compiler or library waits for the next release.
+- Don't use the `campc` that you build in this clone as its build compiler: when
+  a change breaks it, it can't build the repair.
 
 ### The cross-compile check
 
@@ -452,8 +442,10 @@ tools/run-tests.sh cross [BOOTSTRAP_CAMPC]
 
 It builds the committed tree in a scratch copy: `campc`, `camp-lsp`,
 `camp-dap` and the shared library sources. The Bootstrap compiler is the
-argument, else `CAMP_CROSS_TOOL`, else `~/.camp/bin/campc`. It checks only that
-the build succeeds, not that both compilers behave the same.
+argument, else `CAMP_CROSS_TOOL`, else `~/.camp/bin/campc`. Camp's own installer
+uses that last folder too, so once you install Camp there, keep Bootstrap
+elsewhere and name it. The check says so when it finds the wrong compiler. It
+checks only that the build succeeds, not that both compilers behave the same.
 
 **Keeping rebuilds down:**
 - `camp-testsuite` and `camp-scenarios` link the distributed Camp and

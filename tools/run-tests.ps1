@@ -82,7 +82,7 @@ function Invoke-CampcTest([string]$Dir, [string]$Build, [string[]]$Options = @()
 		# support module (through camp-scenarios and camp-lsp), so the installed beta campc runs both suites.
 		$compiler = $installed
 	} elseif (-not $compiler -or -not (Test-Path -LiteralPath $compiler -PathType Leaf)) {
-		Write-Error "run-tests: no pinned compiler at $compiler (set CAMP_BOOTSTRAP_TOOL; TESTING.md section 7)"
+		Write-Error "run-tests: no build compiler at $compiler (set CAMP_BOOTSTRAP_TOOL; TESTING.md section 7)"
 		exit 2
 	}
 	# Some wstn-toolchain tests run the Visual Studio tools, and are skipped without them.
@@ -90,7 +90,7 @@ function Invoke-CampcTest([string]$Dir, [string]$Build, [string[]]$Options = @()
 		if (Get-Command cl.exe -ErrorAction SilentlyContinue) { $Options = @('--configure', 'MSVC_AVAILABLE=true') + $Options }
 		else { Write-Output 'run-tests: cl.exe is not on PATH (no Visual Studio environment); the MSVC tests are skipped' }
 	}
-	# The pinned compiler builds WIR by default; unit tests run as native programs.
+	# The build compiler builds WIR by default; unit tests run as native programs.
 	if ($compiler -eq $tool) { $Options = @(Get-NativeTargetOptions $compiler) + $Options }
 	Write-Output "+ (cd $Dir; $compiler test $Build $($Options -join ' '))"
 	$hadHome = Test-Path Env:CAMP_HOME
@@ -124,7 +124,7 @@ function Write-Summary {
 	if ($script:failed -eq 0) { Write-Output 'result: passed' } else { Write-Output "result: $($script:failed) group(s) failed"; exit 1 }
 }
 
-if ($Command -notin @('cross', 'golden', 'scenario', 'module') -and (-not $tool -or -not (Test-Path -LiteralPath $tool -PathType Leaf))) { Write-Error "run-tests: no pinned compiler at $tool (set CAMP_BOOTSTRAP_TOOL; TESTING.md section 7)"; exit 2 }
+if ($Command -notin @('cross', 'golden', 'scenario', 'module') -and (-not $tool -or -not (Test-Path -LiteralPath $tool -PathType Leaf))) { Write-Error "run-tests: no build compiler at $tool (set CAMP_BOOTSTRAP_TOOL; TESTING.md section 7)"; exit 2 }
 $suite = "$modules/camp-testsuite"
 $scenarios = "$modules/camp-scenarios"
 $lsp = "$modules/camp-lsp"

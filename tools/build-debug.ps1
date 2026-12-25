@@ -19,7 +19,7 @@ $tool = $env:CAMP_BOOTSTRAP_TOOL
 $localTool = Join-Path $repoRoot 'local/bootstrap-tool'
 if (-not $tool -and (Test-Path $localTool)) { $tool = (Get-Content $localTool -TotalCount 1) }
 if (-not $tool) { $found = Get-Command campc -ErrorAction SilentlyContinue; if ($found) { $tool = $found.Source } }
-if (-not $tool -or -not (Test-Path -LiteralPath $tool -PathType Leaf)) { throw 'build-debug: no pinned compiler (set CAMP_BOOTSTRAP_TOOL, or write its path in local/bootstrap-tool; TESTING.md section 7)' }
+if (-not $tool -or -not (Test-Path -LiteralPath $tool -PathType Leaf)) { throw 'build-debug: no build compiler (set CAMP_BOOTSTRAP_TOOL, or write its path in local/bootstrap-tool; TESTING.md section 7)' }
 . (Join-Path $PSScriptRoot 'native-target.ps1')
 $target = @(Get-NativeTargetOptions $tool)
 $modulesRoot = Join-Path $repoRoot 'projects/camp-compiler/modules'

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Promotes the working tree to the installed release: builds the Release `campc` with the pinned compiler, builds the
+# Promotes the working tree to the installed release: builds the Release `campc` with the build compiler, builds the
 # standard library image with it, checks that nothing is newly broken, and only then replaces bin/campc,
 # bin/campc.stamp, the Camp and Waystone runtime libraries, lib/std/std.wir, the language server bin/camp-lsp and the debug adapter bin/camp-dap below the repository root. Afterwards
 # `bin/campc` needs no environment variable: it
@@ -11,9 +11,9 @@
 # release has a new compiler, so everything rebuilds; there is no cache. The checks are the standard library image, Hello
 # World and a `List<int>` program built and run by the staged compiler with no CAMP_HOME, and the build and tests of
 # ext-json, ext-argparser and ext-ansiterm with it (nothing of them is copied). The Release `camp-lsp` is built with the
-# same compiler and must pass tools/smoke-lsp.sh over real pipes before it is installed; the Release `camp-dap` likewise passes tools/smoke-dap.sh. The pinned
+# same compiler and must pass tools/smoke-lsp.sh over real pipes before it is installed; the Release `camp-dap` likewise passes tools/smoke-dap.sh. The build
 # compiler (TESTING.md section 7) is the first of: CAMP_BOOTSTRAP_TOOL, the first line of local/bootstrap-tool, campc on
-# the path. A Bootstrap compiler works too; that is how the pin itself is first built.
+# the path.
 set -euo pipefail
 repo_root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 
@@ -31,7 +31,7 @@ fi
 tool="${CAMP_BOOTSTRAP_TOOL:-}"
 [ -n "$tool" ] || { [ -f "$repo_root/local/bootstrap-tool" ] && tool="$(head -n 1 "$repo_root/local/bootstrap-tool")"; }
 [ -n "$tool" ] || tool="$(command -v campc 2> /dev/null || true)"
-[ -x "$tool" ] && [ ! -d "$tool" ] || { echo "build-release: no pinned compiler (set CAMP_BOOTSTRAP_TOOL, or write its path in local/bootstrap-tool; TESTING.md section 7)" >&2; exit 2; }
+[ -x "$tool" ] && [ ! -d "$tool" ] || { echo "build-release: no build compiler (set CAMP_BOOTSTRAP_TOOL, or write its path in local/bootstrap-tool; TESTING.md section 7)" >&2; exit 2; }
 
 modules="$repo_root/projects/camp-compiler/modules"
 compiler_bin="$repo_root/projects/camp-compiler/bin"
