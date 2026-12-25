@@ -272,7 +272,9 @@ Changing the first call to `pack(low: 5, high: 3)` gives `47` for the program.
 
 In a method call the expression before the dot supplies the receiver. The first positional argument inside the parentheses fills the first remaining ordinary parameter. A [range][range-aware-parameters] can fill two consecutive parameters. Neither can then be supplied again by name.
 
-An output needs a positional `out` argument. The name in `out int n` declares the caller’s local. It does not select a parameter named `n`. Earlier parameters must therefore be supplied positionally as well.
+An output needs an `out` argument, by position or by name. In `read(result: out n)` the name before the colon selects the parameter and `out` marks the argument. The name in `out int n` declares the caller’s local. It does not select a parameter named `n`.
+
+**INVALID:** `read(out result: n)` writes `out` before the name of the parameter.
 
 An argument list can contain at most one [`catch` argument][catch-arguments], before or after named arguments. It selects the `thrown` parameter. Ordinary positional arguments skip that parameter, and naming it with `name: expression` is an error. Omitting `catch` follows the [error propagation rules][implicit-error-propagation].
 
@@ -312,7 +314,7 @@ An omitted argument can take its value from a declared default or from the calli
 
 A parameter followed by `=` and a default expression can be omitted. An ordinary default must be a [constant expression][constant-expressions] compatible with the parameter’s type even when all calls supply the argument. [Caller information and source capture](#caller-information-source-capture) and [receiver-relative indices][index-aware-parameters] have special rules.
 
-An ordinary parameter with a default may precede a required ordinary parameter. Positional arguments never skip a parameter. To omit the earlier argument, supply the later one [by name](#positional-named-arguments). If the later argument must be positional, as with [`out`](#special-call-arguments), the caller must supply both.
+An ordinary parameter with a default may precede a required ordinary parameter. Positional arguments never skip a parameter. To omit the earlier argument, supply the later one [by name](#positional-named-arguments). This includes an [`out` argument](#special-call-arguments).
 
 In an [overload declaration](#overload-family-shape), only parameters **after** the selector may have defaults. A [prepared buffer][prepared-result-declarations] cannot precede a required ordinary parameter. [Compiler-supplied parameters](#parameter-declarations) keep their own ordering rules.
 
