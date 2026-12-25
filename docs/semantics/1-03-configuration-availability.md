@@ -612,7 +612,7 @@ If `Drawing` configures the flag from `Images`, the choice applies throughout th
 
 Each shared library or executable has its own static dependency graph. Target, profile and variant choices pass through shared references. Application selections for library flags stop at the shared boundary. In the [static dependency example](#configuration-static-dependencies), if `Editor` becomes a shared library, its copy of `Images` can use different values from the one linked into `App`.
 
-At a binary boundary Camp substitutes the final library flag values into requirements, aliases, constants and attribute arguments. It removes declarations with false requirements and drops guards that become true. The consumer receives no library flags from inside the binary. Remaining target conditions, including variant flags, stay symbolic in the [Camp API][configuration-dependent-apis].
+At a binary boundary Camp substitutes the final library flag values into requirements, aliases, constants and attribute arguments. It removes declarations with false requirements and drops guards that become true. The consumer receives no library flags from inside the binary. Remaining target conditions, including variant flags, stay symbolic in the [Camp API][configuration-dependent-apis]. Those left in the module requirement are checked against the platform. The consumer does not state or prove them, even in explicit mode.
 
 <a id="configuration-published-requirements"></a>
 

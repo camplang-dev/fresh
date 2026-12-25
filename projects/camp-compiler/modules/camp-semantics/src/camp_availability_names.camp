@@ -4,7 +4,7 @@ namespace Camp;
 /// by namespaces with `::`. Returns zero when the name denotes no single visible declaration.
 /// @remarks The scopes are searched as for any other name: the enclosing namespaces outward, then the root, the
 /// imports and `Std`. An overloaded name is not found, because this check does not select an overload.
-internal SymbolId availabilityLookupName(AvailabilityProofState* state, TextSpan path)
+internal SymbolId availabilityLookupName(AvailabilityProofState* state, TextSpan path, within Allocator* allocator)
 {
 	SyntaxNodeDescriptor written = default;
 	written.span = path;
@@ -35,49 +35,104 @@ internal SymbolId availabilityLookupName(AvailabilityProofState* state, TextSpan
 
 /// Reports whether some declaration named [name] outside a type can be unavailable somewhere.
 /// @remarks Most names in a body are locals and members, so this saves looking them up scope by scope.
-bool availabilityNameMayBeGuarded(AvailabilityProofState* state, const char[] name)
+bool availabilityNameMayBeGuarded(AvailabilityProofState* state, const char[] name, within Allocator* allocator)
 {
 	for (SymbolId id = state.symbols.nextNamed(name); (uint)id != 0; id = state.symbols.nextNamed(name, id))
 	{
 		SymbolDescriptor candidate = state.symbols.getSymbol((uint)id - 1);
 		if ((uint)candidate.owner != 0
-			&& (state.symbols.getSymbol((uint)candidate.owner - 1).kind != SymbolKind.NAMESPACE
-				|| availabilityStatesModuleRequirement(state, candidate.document)))
+			&& state.symbols.getSymbol((uint)candidate.owner - 1).kind != SymbolKind.NAMESPACE)
 			continue;
-		if (candidate.kind == SymbolKind.ALIAS || candidate.getContract().getAvailability() != 0
-			|| availabilityModuleRequirementOf(state, candidate).length != 0
+		if (candidate.kind == SymbolKind.ALIAS
+			|| candidate.getContract().getAvailability() != state.symbols.getSharedRequirement(candidate.document)
+			|| availabilityModuleRequirement(state, candidate.document) != 0
 			|| availabilitySymbolHasTestMarker(state.inputs, candidate))
 			return true;
 	}
 	return false;
 }
 
-/// Returns what a use of [declaration] needs beyond its own requirement, because the build file of the referenced
-/// module that declares it requires that. Empty for a declaration of the root module.
-/// @remarks Only a declaration outside every namespace needs it so far; a namespace member is held to its own
-/// requirement alone.
-internal scoped(state) const char[] availabilityModuleRequirementOf(
+/// Builds what a use of [declaration] has to prove: its own requirement, and that of the referenced module it is in.
+/// @remarks The requirement of a shared library is a condition on the platform. It is checked against the platform
+/// that is built for or run on, so a use proves only what the declaration requires beyond it.
+/// @returns A formula of the symbol index, zero when there is nothing to prove, or `uint.MAX` on failure.
+internal uint availabilityUseRequirement(
 	AvailabilityProofState* state,
-	SymbolDescriptor declaration) =>
-	(uint)declaration.owner != 0 ? default : availabilityModuleRequirementText(state, declaration.document);
-
-/// Reports whether [document] is the interface of a module built apart. It prints the requirement of the module on each
-/// declaration, where it cannot be told from the declaration's own.
-internal bool availabilityStatesModuleRequirement(AvailabilityProofState* state, DocumentId document)
+	SymbolDescriptor declaration,
+	within Allocator* allocator)
 {
-	for (nuint index = 0; index < state.inputs.length; index++)
-		if (state.inputs[index].document == document)
-			return state.inputs[index].declarationOnly;
-	return false;
+	uint required = declaration.getContract().getAvailability();
+	uint shared = state.symbols.getSharedRequirement(declaration.document);
+	return shared != 0 ? availabilityBeyond(state, required, shared)
+		: state.symbols.conjoinAvailability(required, availabilityModuleRequirement(state, declaration.document));
 }
 
-/// Returns what the build file of the referenced module that holds [document] requires, or empty for the root's own.
-internal scoped(state) const char[] availabilityModuleRequirementText(AvailabilityProofState* state, DocumentId document)
+/// Returns the terms of the conjunction [formula] that [known] does not imply, zero when it implies them all.
+uint availabilityBeyond(AvailabilityProofState* state, uint formula, uint known)
 {
-	for (nuint index = 0; index < state.inputs.length; index++)
-		if (state.inputs[index].document == document)
-			return state.inputs[index].referencedRequirement;
-	return default;
+	if (formula == uint.MAX || availabilityFormulaImplies(state, known, formula))
+		return formula == uint.MAX ? formula : 0;
+	ConditionalAvailabilityFormulaDescriptor node = state.symbols.getAvailabilityFormula(formula);
+	return node.getKind() != ConditionalFormulaKind.AND ? formula
+		: state.symbols.conjoinAvailability(availabilityBeyond(state, node.getFirst(), known),
+			availabilityBeyond(state, node.getSecond(), known));
+}
+
+/// Returns what the build file of the referenced module that holds [document] requires beyond what the module being
+/// built requires itself, or zero. The answer is kept for each module, because most names of a body ask for it.
+internal uint availabilityModuleRequirement(
+	AvailabilityProofState* state,
+	DocumentId document,
+	within Allocator* allocator)
+{
+	ModuleId module = state.symbols.getDocumentModule(document);
+	AvailabilityModuleRequirements* known = state.modules;
+	for (uint index = 0; index < known.count; index++)
+		if (known.modules[index] == module)
+			return known.formulas[index];
+	const char[] required = default;
+	for (nuint index = 0; index < state.inputs.length && required.length == 0; index++)
+		if (state.inputs[index].module == module)
+			required = state.inputs[index].referencedRequirement;
+	uint result = 0;
+	if (required.length != 0)
+	{
+		char[] source = new char[required.length + 14] finally delete;
+		if (source.elements == null)
+			return uint.MAX;
+		appendAvailabilityModuleRequirement(source, 0, required);
+		ConditionalProjectionCreateResult projected = projectConditionalAvailabilitySource(source);
+		if (!projected.succeeded())
+			return uint.MAX;
+		result = state.symbols.importConfiguredFormula(projected.projection, source,
+			availabilityModuleFormula(projected.projection, 0));
+		releaseConditionalProjection(projected.projection);
+		if (result != uint.MAX && availabilityFormulaImplies(state, state.symbols.getModuleRequirementFormula(), result))
+			result = 0;
+	}
+	if (known.count < known.modules.length)
+	{
+		known.modules[known.count] = module;
+		known.formulas[known.count++] = result;
+	}
+	return result;
+}
+
+/// Reports whether the formula [left] of the symbol index surely implies the formula [right].
+bool availabilityFormulaImplies(AvailabilityProofState* state, uint left, uint right)
+{
+	fixed SyntaxConfigurationValue[SEMANTIC_AVAILABILITY_MAX_ATOMS] local = default;
+	uint localCount = 0;
+	if (!availabilityCollectIndexAtoms(state.symbols, left, local[..], &localCount)
+		|| !availabilityCollectIndexAtoms(state.symbols, right, local[..], &localCount))
+		return false;
+	AvailabilityProofState narrowed = (*state);
+	narrowed.atoms = local[..localCount];
+	for (uint assignment = 0; assignment < (uint)1 << localCount; assignment++)
+		if (availabilityEvaluateIndexFormula(&narrowed, left, assignment)
+			&& !availabilityEvaluateIndexFormula(&narrowed, right, assignment))
+			return false;
+	return true;
 }
 
 /// Finds the namespace that the declaration around [span] is in, or zero for the root.
