@@ -206,11 +206,14 @@ build file carries `--name`, which is the module name of its `.wir`.
   reference kind:
   - **source**: each helper is a project reference, built to its own `.wir`
     in memory;
-  - **wir**: each helper is built first and passed with `-r`.
+  - **wir**: each helper is built first and passed with `-r`. The build doesn't
+    see the helper's build file, so the helper's flags come from its `.wir`.
 
   Either way the program is linked as separate modules, the way `campc run`
   loads it. Both runs must match the one expected file, and a difference
   names the kind.
+- **Positions in another module.** A diagnostic in a helper's interface prints as
+  `campc` prints it: `<interface of lib>(3,19): error: ...`.
 - **The reference kinds.** A header line `# //!references source wir`
   limits them; both kinds is the default.
 - **One ID covers both kinds.** Never write twin IDs per kind.
