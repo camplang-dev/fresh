@@ -274,7 +274,7 @@ This returns `3`. The call supplies evidence for `Item`. The pointer passed to `
 | Unbound interface table entry | An explicit pointer to the declaring interface |
 | Unbound witness entry | An explicit pointer to the implementing type |
 
-Neither unbound entry accepts the other kind of receiver. A raw cast cannot establish the missing relationship. The witness retains both type identities through copies, forwarding and erased storage, even when different type parameters use the same representation. A witness can outlive an instance. It supplies neither an instance nor [size evidence][size-capabilities].
+A witness entry whose method takes [`const this`][receiver-constness] accepts a `const T*` receiver. Neither unbound entry accepts the other kind of receiver. A raw cast cannot establish the missing relationship. The witness retains both type identities through copies, forwarding and erased storage, even when different type parameters use the same representation. A witness can outlive an instance. It supplies neither an instance nor [size evidence][size-capabilities].
 
 Prefer the concrete implementation when the receiver already matches. A default method needs an interface view. Adapt a class through its object slot or a struct through a temporary that lasts only for the call. The default cannot retain or return that temporary. See [generic interface capabilities][interface-witness-capabilities].
 
@@ -346,6 +346,7 @@ This returns `8`. Here the implementing method itself is virtual. Only `Base.rea
 [interface-witness-capabilities]: 4-01-generics-representations-capabilities.md#interface-witness-capabilities
 [native-dispatch-names]: 5-03-native-interoperability.md#native-dispatch-names
 [overload-families]: 3-01-functions-parameters-calls.md#overload-families
+[receiver-constness]: 3-03-constness-signature-compatibility.md#receiver-constness
 [requirements-dispatch]: 1-03-configuration-availability.md#requirements-dispatch
 [retained-allocators]: 3-06-construction-allocation-destruction.md#retained-allocators
 [shadow-classes]: 3-05-structs-classes-inheritance.md#shadow-classes
