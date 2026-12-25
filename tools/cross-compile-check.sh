@@ -4,13 +4,14 @@
 #
 #   tools/cross-compile-check.sh [BOOTSTRAP_CAMPC]
 #
-# The Bootstrap compiler is the argument, then CAMP_CROSS_TOOL, then the installed release at ~/.camp/bin/campc.
-# It must be v0.15.0-preview.1 or later. The shared library is its sources built with Bootstrap's own build inputs
-# (std-bootstrap.campbuild and native/), taken from that installation; the library's tests are not built.
+# The Bootstrap compiler is the argument, else CAMP_CROSS_TOOL. There is no default: Camp installs into the folder that
+# Bootstrap used. It must be v0.15.0-preview.1 or later. The shared library is its sources built with Bootstrap's own
+# build inputs (std-bootstrap.campbuild and native/), taken from that installation; the library's tests are not built.
 set -euo pipefail
 repo_root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 source "$repo_root/tools/native-target.sh"
-tool="${1:-${CAMP_CROSS_TOOL:-$HOME/.camp/bin/campc}}"
+tool="${1:-${CAMP_CROSS_TOOL:-}}"
+[ -n "$tool" ] || { echo "cross-compile-check: name the Bootstrap compiler: pass its path, or set CAMP_CROSS_TOOL" >&2; exit 2; }
 tool="${tool//\\//}" # a Windows path
 [ -x "$tool" ] || [ ! -x "$tool.exe" ] || tool="$tool.exe"
 [ -x "$tool" ] && [ ! -d "$tool" ] || { echo "cross-compile-check: no Bootstrap compiler at $tool (pass its path, or set CAMP_CROSS_TOOL)" >&2; exit 2; }

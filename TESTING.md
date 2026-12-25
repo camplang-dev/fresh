@@ -442,10 +442,11 @@ tools/run-tests.sh cross [BOOTSTRAP_CAMPC]
 
 It builds the committed tree in a scratch copy: `campc`, `camp-lsp`,
 `camp-dap` and the shared library sources. The Bootstrap compiler is the
-argument, else `CAMP_CROSS_TOOL`, else `~/.camp/bin/campc`. Camp's own installer
-uses that last folder too, so once you install Camp there, keep Bootstrap
-elsewhere and name it. The check says so when it finds the wrong compiler. It
-checks only that the build succeeds, not that both compilers behave the same.
+argument, else `CAMP_CROSS_TOOL`; without either, the check stops and says so.
+Set the variable for `gate`, which runs this check too. Camp's installer uses
+the folder that Bootstrap's did (`~/.camp`), so keep Bootstrap somewhere else.
+The check covers only that the build succeeds, not that both compilers behave
+the same.
 
 **Keeping rebuilds down:**
 - `camp-testsuite` and `camp-scenarios` link the distributed Camp and
