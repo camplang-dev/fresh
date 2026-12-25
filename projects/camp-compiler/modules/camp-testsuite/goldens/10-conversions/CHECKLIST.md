@@ -11,8 +11,8 @@ Sources: [S03] in full; [S12] — Conversion Policy Tables. Each entry tests the
 - [x] **10-1-05-unsafeConversionAccepted** (O, PASSING) — Explicit unsafe syntax permits the documented related conversion on valid storage.
 - [x] **10-1-06-rawFenceRequired** (E, PASSING) — An unrelated pointer-family conversion is rejected even with a direct unsafe cast where a fence is required.
 - [x] **10-1-07-rawFenceRecovery** (O, PASSING) — Matching-depth raw erasure and recovery permit the documented reinterpretation.
-- [x] **10-1-08-reconstructionRequired** (E, PASSING) — A whole-value cast cannot change a multi-component shape.
-- [x] **10-1-09-expandedReconstruction** (O, PASSING) — Explicitly rebuilding the documented components preserves target and context/payload.
+- [x] **10-1-08-reconstructionRequired** (E, PASSING) — A whole-value cast cannot change a multi-component shape. An array view does not cast to its element pointer, `void*` or a number, and an optional of a newtype converts to and from one of its representation only by cast (10-1-09).
+- [x] **10-1-09-expandedReconstruction** (O, PASSING) — Explicitly rebuilding the documented components preserves target and context/payload. A cast between `int?` and an optional of `newtype Count: int` converts the payload both ways and keeps the flag, set or clear.
 - [x] **10-1-10-forbiddenTargetConversion** (E, PASSING) — Neither unsafe syntax nor an inadequate raw fence bypasses a target-forbidden conversion.
 - [x] **10-1-11-conversionNoTypeRewrite** (E, PASSING) — A direct carrier conversion does not tunnel through arrays, optionals, callable parameters, or constructed generic arguments, and an integer carrier does not convert to or from its carried type behind a pointer, array or generic argument. Activated for BETA-016 Phase 1; its callable-mismatch hints still describe the trailing-`out` rule and are re-blessed in Phase 3.
 - [x] **10-1-12-unnecessaryUnsafeWarning** (W, PASSING) — An accepted ordinary explicit conversion retains the documented unnecessary-unsafe warning where applicable. Warnings precede a fixed `OUTPUT` line in the transcript of an `output` golden.
