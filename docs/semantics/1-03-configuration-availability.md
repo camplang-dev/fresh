@@ -78,7 +78,7 @@ Who owns a flag determines who can select its value.
 | Module | The declaring module or a module that can see the flag through a static dependency can configure it once for the entire [static dependency graph](#requirements-across-module-boundaries). |
 | Compiler | `TEST_MODULE` tracks participation in tests and coverage. Manually selecting a flag cannot supply the test declarations, harness, discovery or coverage behavior of a test build. |
 
-The compiler collects declarations and selections from the target, profile and module build inputs before analyzing the source. A build directive after the first source token is an error. Flag names follow the [identifier restrictions][tokens-identifiers-keywords], including reserved names.
+The compiler collects declarations and selections from the target, profile and module build inputs before analyzing the source. A build directive after the first source token is an error. Flag names follow the [identifier restrictions][tokens-identifiers-keywords], including reserved names. A declared flag’s name is written in `UPPER_SNAKE_CASE`: it starts with a capital letter and contains only capital letters, digits and underscores.
 
 Defaults must be Boolean literals. A selection can also be a formula over visible flags. For example, given the flags `TRACE`, `DEBUG` and `QUIET`, selecting `TRACE` with the formula `DEBUG && !QUIET` makes it true exactly when `DEBUG` is true and `QUIET` is false. The order of declarations does not matter. The compiler resolves dependencies before applying the selections. An unknown flag, invalid formula or dependency cycle is an error even if a short circuit would skip it.
 
