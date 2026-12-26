@@ -338,6 +338,8 @@ Evaluate the target once. A null pointer requires no destructor, dispatch lookup
 | Local object or proven instance allocated on this activation’s stack | Destroy only. Subsequent uses cannot treat the object as constructed. |
 | Borrowed pointer, address of a local, or pointer of unresolved ownership | Deletion is an error. |
 
+A call of the generated `destroy` follows the same origins. On a struct or class object held by value, or through a pointer proven to name this activation’s `stackalloc` storage, it runs the destructor and releases nothing. On the address of a local, written with `&` or held by a pointer, it is an error. Through any other pointer it releases the object. No cleanup already registered with `finally` is withdrawn.
+
 A function result is never proof of this activation’s own stack allocation, even if the caller passed such a pointer. A field or copy that loses the origin cannot justify destructor-only deletion either. A returned pointer needs an escaped result contract for deletion. A known stack array is never freed.
 
 An extern class requires an explicit destructor for deletion. An interface uses its [destruction contract][interface-constructors-destructors]. Keep the required allocator alive through destruction. Registering [`finally delete`][finally-statements-blocks] also commits the cleanup path to deleting the captured value once.
