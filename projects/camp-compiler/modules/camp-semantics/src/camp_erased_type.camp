@@ -1333,49 +1333,178 @@ internal uint semanticContractParameters(SemanticSignatureSet* signatures,
 	return count;
 }
 
-/// How an interface implementation departs from its member beyond the shape of its types.
+/// How an implementation departs from the member it implements or overrides beyond the shape of its types.
 internal enum SemanticConformanceCause: uint
 {
 	NONE,
 	/// The receiver is const on one side only.
 	RECEIVER,
-	/// A parameter or the result writes another lifetime than the member does.
-	LIFETIME,
+	/// The result can depend on an input that the member's result can't.
+	RESULT_LIFETIME,
+	/// An out value can depend on an input that the member's can't.
+	OUTPUT_LIFETIME,
+	/// A parameter is kept where the member doesn't say so.
+	KEPT_INPUT,
 }
 
-/// Reports whether two written lifetimes demand the same thing. A scoped lifetime, written or not,
-/// is the default; every other lifetime must agree in kind and anchors.
-internal bool semanticLifetimesAgree(SemanticLifetimeAnnotation left, SemanticLifetimeAnnotation right)
+/// Returns the contract position that [anchor] of [signature] names: 0 for the receiver, else 1 plus the number of
+/// contract parameters written before the named one.
+uint semanticContractAnchor(SemanticSignatureSet* signatures, SemanticSignatureDescriptor* signature, uint anchor)
 {
-	bool leftDefault = left.getKind() == SemanticLifetimeKind.NONE
-		|| left.getKind() == SemanticLifetimeKind.SCOPED;
-	bool rightDefault = right.getKind() == SemanticLifetimeKind.NONE
-		|| right.getKind() == SemanticLifetimeKind.SCOPED;
-	if (leftDefault || rightDefault)
-		return leftDefault && rightDefault;
-	if (left.getKind() != right.getKind() || left.getAnchorCount() != right.getAnchorCount())
-		return false;
-	for (uint index = 0; index < left.getAnchorCount(); index++)
-		if (left.getAnchor(index) != right.getAnchor(index))
-			return false;
-	return true;
+	if (anchor == SEMANTIC_CONSTOF_THIS_ANCHOR || anchor == 0 || anchor > signature.parameterCount)
+		return 0;
+	uint position = 0;
+	for (uint ordinal = 0; ordinal < anchor; ordinal++)
+	{
+		SemanticParameterDescriptor parameter = signatures.getParameter(signature.id, ordinal);
+		if (((uint)parameter.flags & (uint)SemanticParameterFlags.THROWN) != 0
+			|| parameter.kind == SemanticParameterKind.THIS)
+		{
+			if (ordinal + 1 == anchor)
+				return 0;
+			continue;
+		}
+		position++;
+	}
+	return position;
 }
 
-/// Compares the receiver constness and the written lifetimes of [implementation] and the interface
-/// member [required]: an implementation may neither flip the receiver nor weaken a lifetime the
-/// member promises or demands. [span] receives the offending parameter type or result type.
+/// Reports whether [lifetime], written by [signature], already lets an output depend on [input], a contract
+/// position: on the input's own storage where [storage] is true, else only on what it holds.
+bool semanticOutputAllows(SemanticSignatureSet* signatures, SemanticSignatureDescriptor* signature,
+	SemanticLifetimeAnnotation lifetime, uint input, bool storage)
+{
+	SemanticLifetimeKind kind = lifetime.getKind();
+	uint anchors = lifetime.getAnchorCount();
+	if (kind == SemanticLifetimeKind.ESCAPED)
+		return false;
+	// A method's default output covers what its receiver holds, and nothing else (3-04 4.6).
+	if (kind == SemanticLifetimeKind.NONE)
+		return input == 0 && !storage;
+	// A bare `unscoped` output can depend on what any input holds.
+	if (kind == SemanticLifetimeKind.UNSCOPED && anchors == 0)
+		return !storage;
+	// A bare `scoped` output is limited by every input.
+	if (kind == SemanticLifetimeKind.SCOPED && anchors == 0)
+		return true;
+	if (storage && kind != SemanticLifetimeKind.SCOPED)
+		return false;
+	for (uint index = 0; index < anchors; index++)
+		if (semanticContractAnchor(signatures, signature, lifetime.getAnchor(index)) == input)
+			return true;
+	return false;
+}
+
+/// Returns the first contract position that an output written [lifetime] on [implementation] can depend on and one
+/// written [promised] on [required] can't: 0 for the receiver, or uint.MAX when there is none.
+uint semanticExtraDependency(SemanticSignatureSet* signatures,
+	SemanticSignatureDescriptor* implementation, SemanticLifetimeAnnotation lifetime,
+	SemanticSignatureDescriptor* required, SemanticLifetimeAnnotation promised, uint inputCount)
+{
+	SemanticLifetimeKind kind = lifetime.getKind();
+	uint anchors = lifetime.getAnchorCount();
+	if (kind == SemanticLifetimeKind.ESCAPED)
+		return uint.MAX;
+	if (kind == SemanticLifetimeKind.NONE)
+		return semanticOutputAllows(signatures, required, promised, 0, false) ? uint.MAX : 0;
+	if (anchors == 0)
+	{
+		bool storage = kind == SemanticLifetimeKind.SCOPED;
+		for (uint input = 1; input <= inputCount; input++)
+			if (!semanticOutputAllows(signatures, required, promised, input, storage))
+				return input;
+		return semanticOutputAllows(signatures, required, promised, 0, storage) ? uint.MAX : 0;
+	}
+	for (uint index = 0; index < anchors; index++)
+	{
+		uint input = semanticContractAnchor(signatures, implementation, lifetime.getAnchor(index));
+		if (!semanticOutputAllows(signatures, required, promised, input,
+			kind == SemanticLifetimeKind.SCOPED))
+			return input;
+	}
+	return uint.MAX;
+}
+
+/// Reports whether an input written [lifetime] asks more of a caller than one written [stated] does. A `scoped`
+/// lifetime without anchors, written or not, asks nothing.
+bool semanticInputAsksMore(SemanticSignatureSet* signatures,
+	SemanticSignatureDescriptor* implementation, SemanticLifetimeAnnotation lifetime,
+	SemanticSignatureDescriptor* required, SemanticLifetimeAnnotation stated)
+{
+	SemanticLifetimeKind kind = lifetime.getKind();
+	uint anchors = lifetime.getAnchorCount();
+	if (kind == SemanticLifetimeKind.NONE || (kind == SemanticLifetimeKind.SCOPED && anchors == 0)
+		|| stated.getKind() == SemanticLifetimeKind.ESCAPED)
+		return false;
+	if (kind == SemanticLifetimeKind.ESCAPED)
+		return true;
+	// A bare `unscoped` asks to outlive the receiver.
+	for (uint index = 0; index < (anchors == 0 ? 1 : anchors); index++)
+	{
+		uint destination = anchors == 0 ? 0
+			: semanticContractAnchor(signatures, implementation, lifetime.getAnchor(index));
+		bool listed = stated.getKind() == kind && stated.getAnchorCount() == 0 && destination == 0
+			&& kind == SemanticLifetimeKind.UNSCOPED;
+		for (uint other = 0; !listed && stated.getKind() == kind && other < stated.getAnchorCount(); other++)
+			listed = semanticContractAnchor(signatures, required, stated.getAnchor(other)) == destination;
+		if (!listed)
+			return true;
+	}
+	return false;
+}
+
+/// Returns the ordinal in [signature] of the parameter at contract position [position], or uint.MAX for the receiver.
+uint semanticContractOrdinal(SemanticSignatureSet* signatures, SemanticSignatureDescriptor* signature,
+	uint position)
+{
+	uint seen = 0;
+	for (uint ordinal = 0; ordinal < signature.parameterCount; ordinal++)
+	{
+		SemanticParameterDescriptor parameter = signatures.getParameter(signature.id, ordinal);
+		if (((uint)parameter.flags & (uint)SemanticParameterFlags.THROWN) != 0
+			|| parameter.kind == SemanticParameterKind.THIS)
+			continue;
+		if (++seen == position)
+			return ordinal;
+	}
+	return uint.MAX;
+}
+
+/// Packs the two parameters a lifetime cause names as 1 plus their ordinals, 0 for the result and for the receiver:
+/// [subject] in the low half, [input] in the high half.
+uint semanticConformanceNames(uint subject, uint input) =>
+	(subject == uint.MAX ? 0 : subject + 1) | ((input == uint.MAX ? 0 : input + 1) << 16);
+
+/// Compares the receiver constness and the written lifetimes of [implementation] and the member [required] it
+/// implements: an implementation may neither flip the receiver nor promise its caller less than the member does.
+/// [span] receives the offending parameter type or result type, and [names] the parameters the cause names.
 internal SemanticConformanceCause semanticInterfaceConformanceCause(
 	SemanticSignatureSet* signatures,
 	SemanticSignatureDescriptor* implementation,
 	SemanticSignatureDescriptor* required,
-	out TextSpan span)
+	out TextSpan span,
+	out uint names)
 {
 	span = default;
+	names = 0;
 	if (required.kind != SemanticCallableKind.METHOD || implementation.kind != SemanticCallableKind.METHOD)
 		return SemanticConformanceCause.NONE;
 	if (semanticContractConstReceiver(signatures, implementation)
 		!= semanticContractConstReceiver(signatures, required))
 		return SemanticConformanceCause.RECEIVER;
+	return semanticLifetimeConformanceCause(signatures, implementation, required, out span, out names);
+}
+
+/// The lifetime half of [semanticInterfaceConformanceCause], which an `override` is held to as well.
+internal SemanticConformanceCause semanticLifetimeConformanceCause(
+	SemanticSignatureSet* signatures,
+	SemanticSignatureDescriptor* implementation,
+	SemanticSignatureDescriptor* required,
+	out TextSpan span,
+	out uint names)
+{
+	span = default;
+	names = 0;
 	SemanticParameterDescriptor[] left = stackalloc SemanticParameterDescriptor[implementation.getParameterCount()] {};
 	SemanticParameterDescriptor[] right = stackalloc SemanticParameterDescriptor[required.getParameterCount()] {};
 	uint leftCount = semanticContractParameters(signatures, implementation, left[..]);
@@ -1383,15 +1512,36 @@ internal SemanticConformanceCause semanticInterfaceConformanceCause(
 	if (leftCount == uint.MAX || rightCount == uint.MAX || leftCount != rightCount)
 		return SemanticConformanceCause.NONE;
 	for (uint index = 0; index < leftCount; index++)
-		if (!semanticLifetimesAgree(left[index].getLifetime(), right[index].getLifetime()))
+	{
+		bool written = ((uint)left[index].flags & (uint)SemanticParameterFlags.OUT) == 0;
+		if (written && semanticInputAsksMore(signatures, implementation, left[index].getLifetime(),
+			required, right[index].getLifetime()))
 		{
 			span = left[index].typeSpan;
-			return SemanticConformanceCause.LIFETIME;
+			names = semanticConformanceNames(semanticContractOrdinal(signatures, implementation, index + 1),
+				uint.MAX);
+			return SemanticConformanceCause.KEPT_INPUT;
 		}
-	if (!semanticLifetimesAgree(implementation.getResultLifetime(), required.getResultLifetime()))
+		// An `out` value carries a lifetime back to the caller.
+		if (written)
+			continue;
+		uint extra = semanticExtraDependency(signatures, implementation, left[index].getLifetime(),
+			required, right[index].getLifetime(), leftCount);
+		if (extra != uint.MAX)
+		{
+			span = left[index].typeSpan;
+			names = semanticConformanceNames(semanticContractOrdinal(signatures, implementation, index + 1),
+				semanticContractOrdinal(signatures, implementation, extra));
+			return SemanticConformanceCause.OUTPUT_LIFETIME;
+		}
+	}
+	uint result = semanticExtraDependency(signatures, implementation, implementation.getResultLifetime(),
+		required, required.getResultLifetime(), leftCount);
+	if (result != uint.MAX)
 	{
 		span = implementation.resultSpan;
-		return SemanticConformanceCause.LIFETIME;
+		names = semanticConformanceNames(uint.MAX, semanticContractOrdinal(signatures, implementation, result));
+		return SemanticConformanceCause.RESULT_LIFETIME;
 	}
 	return SemanticConformanceCause.NONE;
 }

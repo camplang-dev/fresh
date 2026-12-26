@@ -346,7 +346,7 @@ Use `override` to replace an inherited virtual implementation or fill an abstrac
 
 The declaration that introduces the slot determines visibility for the entire chain. Writing `internal`, `public` or `export` on an override or sealed implementation is an error. A derived class can call an override body directly with `base` only within the same module, and only in the same file for a file-private slot.
 
-Match the [signature exactly][override-compatibility], including receiver, parameter modes, result, lifetimes, constness dependencies, calling convention and [overload family shape][overload-family-shape]. The variance allowed for callable conversions does not apply here.
+Match the [signature exactly][override-compatibility], including receiver, parameter modes, result, constness dependencies, calling convention and [overload family shape][overload-family-shape]. An override can [promise more about lifetimes][override-compatibility]. The variance allowed for callable conversions does not apply here.
 
 Defaults can be omitted or repeated with text identical to the inherited defaults. Calls through the base use its declaration. An override must cover the [availability of the slot][requirements-dispatch]. A broader implementation fills only the existing slot and cannot be used as an independent method outside it.
 

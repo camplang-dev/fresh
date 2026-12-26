@@ -370,6 +370,17 @@ Compare what the target declaration requires with what the candidate implementat
 
 Compare dependencies by corresponding parameter position. The receiver has a separate identity. Renaming or reordering the anchor list makes no difference. Equivalent inferred and written relations agree. Keep these relations in [published signatures][public-exported-surfaces] even when a native call erases them. Camp API headers spell the resolved qualifier for both returns and `out` parameters. An unqualified scoped result in a header promises writable access. Readers of the header do not repeat inference.
 
+A method that implements an interface member or overrides a virtual method can promise its caller more about lifetimes than that declaration does, never less. Its result and each `out` value can depend on fewer of the inputs, or be `escaped`. They cannot depend on an input that the declaration leaves out. The method can keep a parameter only where the declaration says so. A [bare `scoped` result][lifetime-relationships-at-calls] depends on every input, so it does not satisfy a method that writes no lifetime, whose result covers only what the receiver holds.
+
+**INVALID EXAMPLE:** A caller of `keep` reads its result as data that the receiver holds. `C.keep` hands back the argument.
+
+```camp
+interface I { int* keep(int* v); }
+class C: I { scoped(v) int* keep(int* v): I => v; }
+
+export int main() => 0;
+```
+
 After generic substitution apply the [annotation rules][annotated-storage-conversions] recursively. For a nonexpanding argument type `V`, `void<V>` matches `V` in input-reference, output, pointer and array positions. A `void<V>` result retains its distinction at every depth. Reading that call as `V` does not let a trailing output replace the result. An expandable annotation stays intact. An integer carrier retains its nominal identity in a signature.
 
 <a id="input-output-variance"></a>
