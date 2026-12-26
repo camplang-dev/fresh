@@ -31,9 +31,10 @@ sha256=<64 lowercase or uppercase hexadecimal digits>
 
 A program can load only one version of a `:shared` package, on every platform.
 The program, each of its shared libraries and each of its static modules has a
-lock of its own. When two of them lock different versions, the build is refused.
-It doesn't choose a version or change a lock. Lock the same version in both, then
-run `campc restore`. A package that a module links statically isn't affected,
+lock of its own. When two of them lock different versions, or one version with
+different contents, the build is refused. It doesn't choose a version or change a
+lock. Lock the same version from the same source in both, then run
+`campc restore`. A package that a module links statically isn't affected,
 because its code belongs to that module's own binary.
 
 Ordinary build and editor operations are read-only. They do not discover,
