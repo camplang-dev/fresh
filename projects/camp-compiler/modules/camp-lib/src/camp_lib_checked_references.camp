@@ -1,0 +1,311 @@
+namespace Camp;
+
+// A build leaves out a reference whose condition is false in it, but code under the same condition still names what the
+// reference declares. The build reads those declarations only to check the names. They are available under the
+// reference's condition, as in a portable build, and nothing else of the reference takes part.
+
+/// A project that is left out, captured as source. Its interface is compiled only when a name is missing without it.
+internal struct ProjectCheckedSource
+{
+	escaped Project* project;
+	escaped string path;
+	escaped string condition;
+	bool exportedView;
+}
+
+/// A reference that is left out and can't be read either, as its build file names it.
+internal struct ProjectUnreadReference
+{
+	escaped string reference;
+	escaped string condition;
+	SourceLocation location;
+}
+
+/// The references that a build leaves out.
+internal escaped class ProjectCheckedReferences
+{
+	ProjectProviderSet* images;
+	Table<ProjectCheckedSource> sources;
+	Table<ProjectUnreadReference> unread;
+
+	internal ProjectCheckedReferences(within this.allocator) { this.images = new ProjectProviderSet(); }
+
+	internal ~ProjectCheckedReferences()
+	{
+		within (this.allocator)
+		{
+			delete this.images;
+			for (uint index = 0; index < this.sources.count; index++)
+			{
+				delete this.sources.at(index).project;
+				delete this.sources.at(index).path;
+				delete this.sources.at(index).condition;
+			}
+			this.sources.release();
+			for (uint index = 0; index < this.unread.count; index++)
+			{
+				delete this.unread.at(index).reference;
+				delete this.unread.at(index).condition;
+			}
+			this.unread.release();
+		}
+	}
+
+	internal bool keepSource(escaped ProjectCheckedSource source) => within (this.allocator) this.sources.append(source);
+
+	internal bool keepUnread(const char[] reference, const char[] condition, SourceLocation location)
+	{
+		within (this.allocator)
+		{
+			ProjectUnreadReference unread = { new $"{reference}", new $"{condition}", location };
+			if (unread.reference != null && unread.condition != null && this.unread.append((escaped)unread))
+				return true;
+			delete unread.reference;
+			delete unread.condition;
+			return false;
+		}
+	}
+
+	/// When [diagnostics] holds a name that doesn't resolve, names each reference that might declare it.
+	internal void explain(CompilerDiagnosticSet* diagnostics)
+	{
+		bool missing = false;
+		for (uint index = 0; index < diagnostics.count() && !missing; index++)
+		{
+			CompilerDiagnostic diagnostic;
+			missing = diagnostics.read(index, out diagnostic) && (diagnostic.code == CompilerDiagnosticCode.SEMANTIC_UNRESOLVED_NAME
+				|| diagnostic.code == CompilerDiagnosticCode.SEMANTIC_UNRESOLVED_TYPE);
+		}
+		for (uint index = 0; index < this.unread.count && missing; index++)
+		{
+			ProjectUnreadReference* unread = this.unread.at(index);
+			appendCompilerCatalogDiagnostic(&diagnostics.store, CompilerDiagnosticCode.BUILD_REFERENCE_NAMES_UNREADABLE, unread.location,
+				firstArgument: compilationTextArgument(unread.reference), secondArgument: compilationTextArgument(unread.condition));
+		}
+	}
+
+	/// Compiles the interface of each project among them, and drops every module that [taking], the references that take
+	/// part, or [graph] has too.
+	internal OperationStatus complete(ProjectProviderSet* taking, BuildGraph* graph, within allocator)
+	{
+		for (uint index = 0; index < this.sources.count; index++)
+		{
+			OperationStatus status = this.compileSource(this.sources.at(index));
+			if (status == RESOURCE_LIMIT || status == CANCELLED)
+				return status;
+		}
+		// No source is compiled twice.
+		for (uint index = 0; index < this.sources.count; index++)
+		{
+			delete this.sources.at(index).project;
+			delete this.sources.at(index).path;
+			delete this.sources.at(index).condition;
+		}
+		this.sources.count = 0;
+		uint kept = 0;
+		for (uint index = 0; index < this.images.entries.count; index++)
+		{
+			ProjectProvider* provider = this.images.entries.at(index);
+			bool taken = taking.findVisible(provider.name) != null
+				|| taking.visibleCount() + this.images.exposed.count + kept >= 64;
+			for (uint module = 0; module < graph.getModuleCount() && !taken; module++)
+				taken = buildDeclaredModuleName(graph, module).compareTo(provider.name) == 0;
+			if (taken)
+				provider.release();
+			else if (kept++ != index)
+				*this.images.entries.at(kept - 1) = *provider;
+		}
+		this.images.entries.count = kept;
+		return OK;
+	}
+
+	OperationStatus compileSource(ProjectCheckedSource* source, within allocator)
+	{
+		OperationStatus status;
+		CompilerDiagnosticSet* diagnostics;
+		Compilation* compilation = compileCapturedProject(source.project, out status, out diagnostics,
+			{ .artifact = BuildArtifact.STATIC_LIBRARY, .interfaceOnly = true }) finally delete;
+		delete diagnostics;
+		if (compilation == null || compilation.metadata == null)
+			return status == OK ? NOT_FOUND : status;
+		nuint length;
+		const byte* bytes = compilation.metadata.getImage().getBytes(out length);
+		ProjectProvider provider = { .path = source.path, .condition = source.condition };
+		source.path = null;
+		source.condition = null;
+		provider.image = Wstn::openWirImage(bytes, length);
+		status = provider.image == null ? RESOURCE_LIMIT
+			: describeProjectProvider(&provider, compilation.metadata.metadataReader(), exportedView: source.exportedView);
+		if (status == OK)
+			status = this.images.keep((escaped)provider);
+		if (status != OK)
+			provider.release();
+		return status;
+	}
+}
+
+/// Reads the references of the project's modules that [facts] leave out. A file that is missing or can't be read stays out.
+internal OperationStatus collectProjectCheckedReferences(const Project* project, ProjectProviderSet** providers, bool verify,
+	ConfigurationAtomValueInput[] facts, within allocator)
+{
+	BuildGraph* graph = project.graph;
+	if (project.physicalRoot.physicalInitialDirectory == null)
+		return OK;
+	ProjectCheckedReferences* found = null;
+	bool kept = false;
+	finally if (!kept) delete found;
+	for (uint module = 0; module < graph.getModuleCount(); module++)
+	{
+		string manifest = project.physicalPath(graph.getModule(module).buildPath) finally delete;
+		if (manifest == null)
+			continue;
+		const char[] directory = Path.directoryNameSpan(manifest);
+		for (uint index = 0; index < graph.getDirectiveCount(module); index++)
+		{
+			BuildDirectiveDescriptor directive = graph.getDirective(module, index);
+			if ((directive.kind != WIR_REFERENCE && directive.kind != PACKAGE_REFERENCE)
+				|| !projectReferenceLeftOut(project.configuration, directive.condition, facts))
+				continue;
+			if (found == null)
+				found = new ProjectCheckedReferences();
+			if (found == null || found.images == null)
+				return RESOURCE_LIMIT;
+			OperationStatus status = directive.kind == WIR_REFERENCE
+				? appendCheckedImage(found.images, directory, directive.value, directive.condition, verify)
+				: appendCheckedPackage(found.images, directory, directive.value, directive.condition, verify);
+			if (status == RESOURCE_LIMIT
+				|| (status != OK && !found.keepUnread(directive.value, directive.condition, directive.location)))
+				return RESOURCE_LIMIT;
+		}
+		for (uint edge = 0; edge < graph.getReferenceCount(module); edge++)
+		{
+			const char[] condition = graph.getReferenceCondition(module, edge);
+			if (!projectReferenceLeftOut(project.configuration, condition, facts))
+				continue;
+			if (found == null)
+				found = new ProjectCheckedReferences();
+			if (found == null || found.images == null)
+				return RESOURCE_LIMIT;
+			OperationStatus status = appendCheckedSource(found, project, graph.getReference(module, edge), condition,
+				graph.getReferenceMode(module, edge) == DependencyLinkMode.SHARED);
+			if (status == RESOURCE_LIMIT)
+				return status;
+			if (status == OK)
+				continue;
+			string path = project.physicalPath(graph.getReference(module, edge)) finally delete;
+			if (path == null || !found.keepUnread(projectBuildPathRelativeTo(path, project.physicalRoot.physicalInitialDirectory),
+				condition, graph.getReferenceLocation(module, edge)))
+				return RESOURCE_LIMIT;
+		}
+	}
+	if (found == null)
+		return OK;
+	const char[] path;
+	const char[] problem;
+	if (completeProjectPackageScopes(found.images, null, false, verify, out path, out problem) == RESOURCE_LIMIT)
+		return RESOURCE_LIMIT;
+	if (*providers == null)
+		*providers = new ProjectProviderSet();
+	if (*providers == null)
+		return RESOURCE_LIMIT;
+	(*providers).checked = (escaped ProjectCheckedReferences*)found;
+	kept = true;
+	return OK;
+}
+
+bool projectReferenceLeftOut(ResolvedConfiguration* configuration, const char[] condition, ConfigurationAtomValueInput[] facts)
+{
+	bool active;
+	return condition.length != 0 && selectProjectReference(configuration, condition, facts, out active) && !active;
+}
+
+OperationStatus appendCheckedImage(ProjectProviderSet* images, const char[] directory, const char[] reference,
+	const char[] condition, bool verify, within allocator)
+{
+	const char[] written = default;
+	DependencyLinkMode link = default;
+	splitDependencyLinkMode(reference, out written, out link);
+	string path = lexicalBuildFilePath(directory, written);
+	if (path == null)
+		return INVALID_ARGUMENT;
+	OperationStatus status = images.append(path, verify, shared: link == DependencyLinkMode.SHARED);
+	if (status != OK)
+		return status;
+	ProjectProvider* provider = images.entries.at(images.entries.count - 1);
+	provider.condition = new $"({condition})";
+	return provider.condition == null ? RESOURCE_LIMIT : OK;
+}
+
+OperationStatus appendCheckedPackage(ProjectProviderSet* images, const char[] directory, const char[] reference,
+	const char[] condition, bool verify, within allocator)
+{
+	string path = joinBuildFilePath(directory, "packages.ini") finally delete;
+	string guard = new $"({condition})" finally delete;
+	if (path == null || guard == null)
+		return RESOURCE_LIMIT;
+	BuildBinaryReadResult lock = readBuildBinaryFile(path);
+	finally { delete lock.bytes; }
+	if (lock.status != OK)
+		return lock.status;
+	const char[] text = { .elements = (const char*)lock.bytes.elements, .length = lock.bytes.length };
+	LockedProjectPackages locked = { directory, text, null, verify, true, guard };
+	const char[] problem;
+	string duplicate;
+	OperationStatus status = appendLockedProjectPackage(&locked, images, reference, out problem, out duplicate);
+	delete duplicate;
+	return status;
+}
+
+OperationStatus appendCheckedSource(ProjectCheckedReferences* found, const Project* project, const char[] reference,
+	const char[] condition, bool exported, within allocator)
+{
+	ProjectCheckedSource source = { .exportedView = exported };
+	bool kept = false;
+	finally if (!kept)
+	{
+		delete source.project;
+		delete source.path;
+		delete source.condition;
+	}
+	source.path = project.physicalPath(reference);
+	source.condition = new $"({condition})";
+	if (source.path == null || source.condition == null)
+		return RESOURCE_LIMIT;
+	OperationStatus status;
+	CompilerDiagnosticSet* diagnostics;
+	source.project = openPhysicalProject(project.core, source.path, default, null, out status, out diagnostics);
+	delete diagnostics;
+	if (source.project == null)
+		return status == OK ? NOT_FOUND : status;
+	kept = found.keepSource((escaped)source);
+	return kept ? OK : RESOURCE_LIMIT;
+}
+
+/// Adds what a compile can read of the references left out to the key of a build.
+internal bool appendProjectCheckedReferences(Wstn::Sha256* digest, const ProjectProviderSet* providers)
+{
+	ProjectCheckedReferences* checked = providers == null ? null : providers.checked;
+	if (checked == null)
+		return true;
+	appendProjectBuildText(digest, "references read for their names");
+	for (uint index = 0; index < checked.images.entries.count; index++)
+	{
+		ProjectProvider* provider = checked.images.entries.at(index);
+		Wstn::PublishedWirImageIdentity identity;
+		appendProjectBuildText(digest, provider.path);
+		if (!readProjectBuildImageIdentity(provider.image, out identity))
+			return false;
+		digest.append(identity.storedHash[..].elements, identity.storedHash.length);
+	}
+	for (uint index = 0; index < checked.sources.count; index++)
+	{
+		ProjectCheckedSource* source = checked.sources.at(index);
+		appendProjectBuildText(digest, source.path);
+		foreach (BuildModelInput input in source.project.inputs)
+		{
+			appendProjectBuildText(digest, input.path);
+			appendProjectBuildText(digest, input.text);
+		}
+	}
+	return true;
+}
