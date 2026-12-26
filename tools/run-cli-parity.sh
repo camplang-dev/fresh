@@ -64,7 +64,7 @@ check_golden() {
 		cp "$root" "$work/$source_name"
 		# The harness builds every golden with these flags (testsuiteGlobalFlags), so availability goldens need none of their own.
 		# Goldens test the language without the standard library, so they opt out of the CLI's implicit `std` reference.
-		printf -- '--artifact exec\n--name golden\n--nostdlib\n-d TEST_TRUE=true\n-d TEST_TRUE_2=true\n-d TEST_FALSE=false\n-d TEST_FALSE_2=false\n%s\n' "$source_name" > "$project"
+		printf -- '--artifact exec\n--name golden\n--nostdlib\n-d TEST_TRUE=true\n--configure TEST_TRUE=true\n-d TEST_TRUE_2=true\n--configure TEST_TRUE_2=true\n-d TEST_FALSE=false\n--configure TEST_FALSE=false\n-d TEST_FALSE_2=false\n--configure TEST_FALSE_2=false\n%s\n' "$source_name" > "$project"
 	elif [ "$(basename "$(dirname "$root")")" = "$(basename "${root%.campbuild}")" ]; then
 		# A cross-module golden is a folder of projects; it runs from a copy whose build files opt out of `std`.
 		local folder_dir folder_name

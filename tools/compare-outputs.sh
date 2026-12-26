@@ -96,7 +96,8 @@ def finds_own_library():
     return (os.path.exists(os.path.join(folder, 'campc.ini'))
             or os.path.exists(os.path.join(folder, '..', 'lib', 'std', 'std.wir')))
 own_library = bool(campc) and finds_own_library()
-FLAGS = ['-d TEST_TRUE=true', '-d TEST_TRUE_2=true', '-d TEST_FALSE=false', '-d TEST_FALSE_2=false']
+FLAGS = ['-d %s\n--configure %s' % (value, value)
+	for value in ('TEST_TRUE=true', 'TEST_TRUE_2=true', 'TEST_FALSE=false', 'TEST_FALSE_2=false')]
 
 def read(path):
     with open(path, encoding='utf-8', errors='replace', newline='') as f: return f.read()
