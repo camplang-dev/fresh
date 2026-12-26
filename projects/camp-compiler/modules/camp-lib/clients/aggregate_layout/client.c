@@ -42,6 +42,11 @@ int main(void)
 		printf("a destructor-only witness table did not destroy its object\n");
 		return 5;
 	}
+	/* An enum value's own `@symbol` is its whole C name; another value is named after the enum. */
+	if (Layout_easy() != DIFFICULTY_EASY || Layout_isHard(Difficulty_HARD) != 1) {
+		printf("an enum value has the wrong C name or value\n");
+		return 6;
+	}
 	printf("ok\n");
 	return 0;
 }
