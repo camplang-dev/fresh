@@ -200,6 +200,8 @@ Every implementation must support at least the following sizes on each supported
 | Postfix chain | 1,024 links |
 | `else if` chain | 1,024 arms |
 | Chain of conditional expressions in the false operand | 1,024 arms |
+| Levels of interface inheritance | 16 levels |
+| Interfaces of one type, with those they inherit | 32 interfaces |
 
 Parentheses, call and constructor arguments, indexes, initializer lists, lambda bodies, unary prefixes and casts add expression nesting. So do the right operands of simple and compound assignments and the true operand of a conditional expression. Blocks and statement bodies add statement nesting.
 
