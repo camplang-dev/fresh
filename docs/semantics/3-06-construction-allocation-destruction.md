@@ -342,7 +342,7 @@ A call of the generated `destroy` follows the same origins. On a struct or class
 
 A function result is never proof of this activation’s own stack allocation, even if the caller passed such a pointer. A field or copy that loses the origin cannot justify destructor-only deletion either. A returned pointer needs an escaped result contract for deletion. A known stack array is never freed.
 
-An extern class requires an explicit destructor for deletion. An interface uses its [destruction contract][interface-constructors-destructors]. Keep the required allocator alive through destruction. Registering [`finally delete`][finally-statements-blocks] also commits the cleanup path to deleting the captured value once.
+An extern class requires an explicit destructor for deletion. An interface uses its [destruction contract][interface-constructors-destructors]. Keep the required allocator alive through destruction. Registering [`finally delete`][finally-statements-blocks] also commits the cleanup path to deleting the captured value once. A pointer that `delete` refuses is refused there too.
 
 <a id="inherited-lifecycle-behavior"></a>
 
