@@ -643,6 +643,145 @@ LoweringValueId scalarConstructThroughWitness(
 		LoweringValueCategory.CALL_RESULT, origin, first, count + 1, semanticIndex);
 }
 
+/// Reports whether [signature] is a constructor of a class over an extern base. No storage exists for such a class
+/// until `base(...)` creates the foreign object, so its constructor takes no storage and returns that object.
+internal bool scalarConstructorReturnsObject(ScalarLoweringState* state, SemanticSignatureDescriptor signature) =>
+	signature.getKind() == SemanticCallableKind.CONSTRUCTOR
+		&& ((uint)signature.getFlags() & (uint)SemanticCallableFlags.EXTERN) == 0
+		&& !semanticExternChildRoot(state.types, state.types.findBySymbol(signature.getOwner())).isNone();
+
+/// Finds the executable local that holds the receiver of the body being lowered.
+uint scalarReceiverLocalIndex(ScalarBodyState* state)
+{
+	for (uint index = 0; index < state.executable.getLocalCount(); index++)
+		if (state.executable.getLocal(index).isParameter()
+			&& state.executable.getLocal(index).nameText.compareTo("this") == 0)
+			return index;
+	return uint.MAX;
+}
+
+/// Returns the object from the body being lowered when it is a constructor that returns it, and reports whether
+/// it is one.
+internal bool scalarEmitObjectReturn(ScalarBodyState* state, LoweringBlockId block, LoweringOriginId origin)
+{
+	if (!scalarConstructorReturnsObject(state.shared,
+		state.shared.signatures.getSignature(state.executable.getOwner())))
+		return false;
+	uint receiver = scalarReceiverLocalIndex(state);
+	if (receiver == uint.MAX)
+	{
+		scalarFail(state.shared, INVALID_REFERENCE, state.executable.getOwner());
+		return true;
+	}
+	LoweringValueId object = scalarEmitUnmappedValue(state, block, LoweringOpcode.LOAD,
+		state.executable.getLocal(receiver).getType(), LoweringValueCategory.LOCAL, origin,
+		state.shared.builder.appendOperand(LoweringOperandKind.LOCAL, (uint)state.locals[receiver]), 1);
+	if ((uint)object == 0)
+		return true;
+	scalarEmitVoid(state, block, LoweringOpcode.RETURN, origin,
+		state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)object), 1);
+	return true;
+}
+
+/// Finds the generated `create` that constructs through the source constructor [constructor].
+SemanticSignatureId scalarCreateOfConstructor(ScalarLoweringState* state, SemanticSignatureDescriptor constructor)
+{
+	for (uint index = 0; index < state.signatures.getSignatureCount(); index++)
+	{
+		SemanticSignatureDescriptor candidate = state.signatures.getSignatureAt(index);
+		if (candidate.getOwner() != constructor.getOwner()
+			|| ((uint)candidate.getFlags() & (uint)SemanticCallableFlags.GENERATED) == 0
+			|| ((uint)candidate.getFlags() & (uint)SemanticCallableFlags.STATIC) == 0)
+			continue;
+		SymbolDescriptor symbol = scalarFindSymbol(state, candidate.getSymbol());
+		if (symbol.getName().compareTo("create") == 0
+			&& symbol.getContract().getSourceOrigin() == constructor.getSymbol())
+			return candidate.getId();
+	}
+	return (SemanticSignatureId)0;
+}
+
+/// Lowers `base(...)`, written or implied, in a constructor of a class over an extern base: the extern base's
+/// `create`, or the constructor of a class between, makes the foreign object, which becomes the receiver. A null
+/// object ends the construction at once, so no constructor body runs.
+LoweringValueId scalarLowerExternChildBase(
+	ScalarBodyState* state,
+	SemanticExecutableValueDescriptor value,
+	LoweringBlockId block,
+	LoweringOriginId origin,
+	uint semanticIndex)
+{
+	ScalarLoweringState* shared = state.shared;
+	uint receiver = scalarReceiverLocalIndex(state);
+	if (receiver == uint.MAX || value.getSelectedSignature().isNone() || value.getArgumentCount() > 127)
+	{
+		scalarFail(shared, INVALID_REFERENCE, state.executable.getOwner());
+		return (LoweringValueId)0;
+	}
+	SemanticTypeId objectType = state.executable.getLocal(receiver).getType();
+	SemanticSignatureDescriptor selected = shared.signatures.getSignature(value.getSelectedSignature());
+	SemanticSignatureId target = value.getSelectedSignature();
+	bool native = scalarSignatureIsNative(shared, target);
+	if (native)
+		target = scalarCreateOfConstructor(shared, selected);
+	if (target.isNone())
+	{
+		scalarFail(shared, UNSUPPORTED_OPERATION, state.executable.getOwner());
+		return (LoweringValueId)0;
+	}
+	fixed LoweringValueId[128] arguments = default;
+	uint argumentCount = 0;
+	for (uint argumentIndex = 0; argumentIndex < state.executable.getArgumentCount(); argumentIndex++)
+	{
+		SemanticExecutableArgumentDescriptor argument = state.executable.getArgument(argumentIndex);
+		if (argument.getCall() != value.getId()) continue;
+		if (!scalarAppendExpandedConstructionArgument(state, value, selected, argument, block, origin,
+			arguments[..], &argumentCount))
+			return (LoweringValueId)0;
+	}
+	argumentCount = scalarAppendCallCapabilities(state, value, selected, block, arguments[..], argumentCount);
+	if (shared.failed)
+		return (LoweringValueId)0;
+	// A constructor of a class between takes a receiver it replaces; the native `create` takes none.
+	LoweringValueId unmade = scalarEmitUnmappedValue(state, block, LoweringOpcode.CONSTANT, objectType,
+		LoweringValueCategory.DEFAULT_VALUE, origin, (LoweringOperandId)0, 0);
+	LoweringOperandId first = shared.builder.appendOperand(LoweringOperandKind.SYMBOL,
+		(uint)shared.signatures.getSignature(target).getSymbol());
+	uint operandCount = 1;
+	if (!native)
+	{
+		shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)unmade);
+		operandCount++;
+	}
+	for (uint index = 0; index < argumentCount; index++)
+	{
+		shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)arguments[index]);
+		operandCount++;
+	}
+	LoweringValueId object = scalarEmitUnmappedValue(state, block,
+		native ? LoweringOpcode.CALL_EXTERN : LoweringOpcode.CALL_DIRECT, objectType,
+		LoweringValueCategory.CALL_RESULT, origin, first, operandCount);
+	if (native && (uint)object != 0)
+		scalarAttachNativeImport(state, shared.builder.getValue((uint)object - 1).getDefinition(),
+			shared.signatures.getSignature(target).getSymbol(), target,
+			shared.signatures.getSignature(target).getCallSpec());
+	if ((uint)object == 0 || shared.failed)
+		return (LoweringValueId)0;
+	LoweringOperandId store = shared.builder.appendOperand(LoweringOperandKind.LOCAL, (uint)state.locals[receiver]);
+	shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)object);
+	scalarEmitVoid(state, block, LoweringOpcode.STORE, origin, store, 2);
+	LoweringBlockId made = default;
+	LoweringBlockId failed = default;
+	LoweringBlockId done = default;
+	if (!scalarBranchOnNonNull(state, block, origin, object, objectType, out made, out failed, out done))
+		return (LoweringValueId)0;
+	scalarEmitVoid(state, failed, LoweringOpcode.RETURN, origin,
+		shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)unmade), 1);
+	scalarEmitBranch(state, made, done, origin);
+	state.values[semanticIndex] = object;
+	return object;
+}
+
 internal LoweringValueId scalarLowerConstruction(
 	ScalarBodyState* state,
 	SemanticExecutableValueDescriptor value,
@@ -656,10 +795,16 @@ internal LoweringValueId scalarLowerConstruction(
 		scalarFail(state.shared, INVALID_REFERENCE, state.executable.getOwner());
 		return (LoweringValueId)0;
 	}
+	if (value.getCallMode() == SemanticExecutableCallMode.BASE_INITIALIZER
+		&& scalarConstructorReturnsObject(state.shared,
+			state.shared.signatures.getSignature(state.executable.getOwner())))
+		return scalarLowerExternChildBase(state, value, block, origin, semanticIndex);
+	// A class over an extern base has no storage of its own to allocate, within a context or not.
+	bool externChild = !semanticExternChildRoot(state.shared.types, storageType).isNone();
 	if (scalarConstructionUsesExpandedCreate(state.shared, value)
 		&& !scalarStackConstructionWithoutConstructor(state, value)
 		&& (!scalarConstructsDefaultInContext(state, value)
-			|| scalarConstructsHeapShadow(state, value)))
+			|| scalarConstructsHeapShadow(state, value) || externChild))
 	{
 		fixed LoweringValueId[128] arguments = default;
 		uint argumentCount = 0;
@@ -671,7 +816,7 @@ internal LoweringValueId scalarLowerConstruction(
 			return (LoweringValueId)0;
 		}
 		if (value.getStorageDuration() == SemanticExecutableStorageDuration.HEAP
-			&& !value.getWithinContext().isNone() && !scalarConstructsHeapShadow(state, value))
+			&& !value.getWithinContext().isNone() && !scalarConstructsHeapShadow(state, value) && !externChild)
 		{
 			SymbolId constructor = scalarFindSymbol(state.shared, selectedSignature.getSymbol())
 				.getContract().getSourceOrigin();

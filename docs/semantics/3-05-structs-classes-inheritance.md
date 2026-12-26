@@ -423,6 +423,8 @@ Within one module, a non-extern class can extend an extern base without shadow d
 - Declare the derived class `escaped`, whether or not the extern base explicitly says `escaped`.
 - Do not declare the derived class virtual or abstract, add virtual members, implement interfaces, add instance fields or declare a destructor.
 
+Creating such an object uses the extern base’s creation operation. `new` calls it once, with the arguments of `base(...)`, and uses the object it returns; Camp allocates nothing of its own. The constructor bodies then run, base first. If the operation returns null, the result is null and no constructor body runs. `delete` calls the extern base’s destructor, and is an error when that base declares none.
+
 This permits methods on the existing representation without requiring space in the foreign object. Across a module boundary only a [shadow class](#shadow-classes) can extend a class. Ordinary derivation would need access to the base’s private layout and initialization and destruction helpers. Consumers use the published [creation and destruction contract][native-lifecycle-boundaries].
 
 <a id="shadow-classes"></a>

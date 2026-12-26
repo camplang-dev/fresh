@@ -139,6 +139,19 @@ def check_native_abi(root, campc, env):
     print("C99 delegate and aggregate layout, native delegate imports, and the Camp aggregate client passed.")
 
 
+def check_foreign_class(root, campc, env):
+    project = root / "foreign_class"
+    subprocess.run([os.environ.get("CC", "cc"), "-std=c99", "-pedantic-errors", "-Wall", "-Wextra", "-c", "foreign.c"],
+                   cwd=project, env=env, check=True)
+    subprocess.run(["ar", "rcs", "libforeign.a", "foreign.o"], cwd=project, env=env, check=True)
+    result = subprocess.run([campc, "run", "app.campbuild", "--target", "host"], cwd=project, env=env, check=True,
+                            capture_output=True, text=True)
+    expected = (project / "expected.txt").read_text().splitlines()
+    if result.stdout.splitlines() != expected:
+        raise RuntimeError(f"Unexpected output of the classes over a C class: {result.stdout!r}")
+    print("Classes over a C class are created and destroyed through its native operations.")
+
+
 def check_test_suite(root, dist, campc, env):
     project = root / "test_suite"
     project_dist = project / "dist"
@@ -172,7 +185,7 @@ def main():
         shutil.copy2(stdlib, std / "std.wir")
         env = {**os.environ, "CAMP_HOME": str(root)}
         for folder in ("debug_test", "debug_expression", "native_cache", "project_run",
-                       "c_abi_delegates", "aggregate_layout", "test_suite"):
+                       "c_abi_delegates", "aggregate_layout", "test_suite", "foreign_class"):
             shutil.copytree(fixtures / folder, root / folder)
         for name, path in (("camp", args.camp_artifacts), ("waystone", args.waystone_artifacts)):
             for file in (f"{name}.h", f"{name}.shared.wir", f"{name}.shared.manifest", f"lib{name}{suffix}"):
@@ -183,6 +196,7 @@ def main():
         check_debugger(root, dist, rpath_flag, env)
         check_native_cache(root, dist, rpath_flag, campc, env)
         check_native_abi(root, campc, env)
+        check_foreign_class(root, campc, env)
         check_test_suite(root, dist, campc, env)
 
 
