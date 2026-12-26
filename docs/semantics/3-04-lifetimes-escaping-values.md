@@ -105,6 +105,8 @@ Resolve each name at the annotation. Missing names, invalid sources and cycles a
 | Delegate or single-use callable result or output | May depend on the callable context. |
 | Global, static field or pointer-bearing field of an escaped class | Requires an escaped value. |
 
+A [function that can suspend][state-storage-across-suspension] differs for [parameters and receivers](#parameters-receivers): one with no written lifetime is `escaped`, apart from an `in` parameter.
+
 A declaration makes the same promise without a body or across a module boundary. Local lifetimes follow assignments. An explicit lifetime on an ordinary local, `auto` local, loop variable, output declaration in a call or `catch` local is an error. Use a [lifetime assertion](#explicit-lifetime-overrides) when one is required.
 
 <a id="assignment-retention"></a>

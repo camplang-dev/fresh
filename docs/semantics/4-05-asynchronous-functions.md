@@ -332,6 +332,8 @@ A frame retains the receiver, required inputs, locals and temporaries, saved con
 | Heap-backed pointer, including annotated erased storage | Preserve the allocation lifetime and cleanup contract. |
 | [Prepared result][temporary-prepared-storage] or [interpolation][evaluation-lifetime-interpolated-values] | A scoped temporary cannot cross suspension. Allocated storage needs a safe allocator and cleanup. |
 
+A function that can suspend keeps its parameters and receiver for later, so one with no written lifetime is `escaped`. An `in` parameter stays scoped. Write `scoped` to accept borrowed storage. It can then be read only before the first suspension.
+
 The next two examples use `Loop` and `addOneAsync` from [Suspension and resumption](#suspension-resumption).
 
 **INVALID EXAMPLE:** The address in `scratch` belongs to the activation that ends at the await.
