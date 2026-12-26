@@ -814,7 +814,27 @@ internal bool scalarClassifyParameter(ScalarLoweringState* state, SemanticParame
 	else if (parameter.getKind() == SemanticParameterKind.THIS
 		&& ((uint)parameter.getFlags() & (uint)SemanticParameterFlags.CONST_RECEIVER) != 0)
 		result = scalarConstReceiverType(state, result);
+	else
+		result = scalarConstErasedPointer(state, parameter.getType(), result);
 	return !state.failed;
+}
+
+/// Returns the representation of a parameter of [type], which is [scalar] unless [type] is a `const T*` of an open `T`:
+/// that one is `const void*`, as its C declaration says.
+internal LoweringScalarType scalarConstErasedPointer(ScalarLoweringState* state, SemanticTypeId type,
+	LoweringScalarType scalar)
+{
+	SemanticTypeDescriptor pointer = state.types.getType(scalarUnqualifiedType(state, type));
+	if (pointer.getKind() != SemanticTypeKind.POINTER || scalar.getPointeeKey() != 0
+		|| !scalarIsErasedGenericType(state, pointer.relatedType) || !scalarPointeeIsConst(state, pointer.relatedType))
+		return scalar;
+	LoweringPointeeDescriptor opaque = default;
+	opaque.cSpelling = LoweringCPointerSpelling.CONST_POINTEE;
+	uint key = scalarClassifyType(state, state.types.getVoid(), out opaque.scalar) ? state.builder.internPointee(opaque) : 0;
+	if (key != 0)
+		return makeLoweringDataPointer(key);
+	scalarFail(state, CAPACITY_EXCEEDED, (SemanticSignatureId)0);
+	return scalar;
 }
 
 /// Returns [receiver], a pointer to an aggregate, with the `const` of a `const this` written on its pointee so a C
@@ -844,8 +864,14 @@ internal bool scalarIsArrayValueParameter(ScalarLoweringState* state, SemanticTy
 
 /// The first ABI slot of a by-value array is its element pointer. The length stays in the companion slot.
 internal bool scalarClassifyArrayDataParameter(ScalarLoweringState* state, SemanticTypeId type,
-	out LoweringScalarType result) =>
-	scalarClassifyType(state, semanticExpandedLeafType(state.types, type, 0), out result);
+	out LoweringScalarType result)
+{
+	SemanticTypeId data = semanticExpandedLeafType(state.types, type, 0);
+	if (!scalarClassifyType(state, data, out result))
+		return false;
+	result = scalarConstErasedPointer(state, data, result);
+	return !state.failed;
+}
 
 /// Returns the representation of the address of the caller's storage for a scalar `in` or `out` slot of [type]:
 /// a pointer to that type where it has a written pointer shape, so a C header and definition declare it, and else an
@@ -1814,9 +1840,20 @@ internal void scalarAttachNamedNativeImport(ScalarLoweringState* shared, Semanti
 			SemanticParameterDescriptor parameter = shared.signatures.getParameter(signature, parameterIndex);
 			SemanticTypeId parameterType = scalarUnqualifiedType(shared, parameter.getType());
 			SemanticTypeKind kind = shared.types.getType(parameterType).getKind();
+			bool output = ((uint)parameter.getFlags() & (uint)SemanticParameterFlags.OUT) != 0;
+			if (output && scalarHasCompanion(shared, parameter.getType()))
+			{
+				// An output of several parts passes the address of each.
+				uint leaves = semanticExpandedLeafCount(shared.types, parameter.getType());
+				for (uint leaf = 0; leaf < leaves; leaf++)
+					scalarTypeImportedSlot(shared, instruction, position + leaf,
+						semanticExpandedLeafType(shared.types, parameter.getType(), leaf));
+				position += leaves;
+				continue;
+			}
 			if (kind == SemanticTypeKind.ARRAY)
 			{
-				// Array inputs pass data and length; output arrays pass both slots by erased address.
+				// Array inputs pass data and length.
 				shared.builder.setInstructionErasedArgument(instruction, position);
 				if (scalarIsArrayValueParameter(shared, parameter.getType(), parameter.getFlags()))
 				{
@@ -1824,7 +1861,7 @@ internal void scalarAttachNamedNativeImport(ScalarLoweringState* shared, Semanti
 					if (scalarClassifyArrayDataParameter(shared, parameter.getType(), out data) && data.getPointeeKey() != 0)
 						shared.builder.setInstructionImportArgumentPointee(instruction, position, data.getPointeeKey());
 				}
-				else if (((uint)parameter.getFlags() & scalarOutFlags()) != 0)
+				else if (((uint)parameter.getFlags() & (uint)SemanticParameterFlags.THROWN) != 0)
 					shared.builder.setInstructionErasedArgument(instruction, position + 1);
 			}
 			bool declaredPointer = kind == SemanticTypeKind.POINTER && parameter.getKind() == SemanticParameterKind.VALUE
@@ -1836,12 +1873,21 @@ internal void scalarAttachNamedNativeImport(ScalarLoweringState* shared, Semanti
 				if (slot.getPointeeKey() != 0)
 					shared.builder.setInstructionImportArgumentPointee(instruction, position, slot.getPointeeKey());
 			}
+			else if (parameter.getKind() == SemanticParameterKind.VTABLEOF)
+			{
+				LoweringScalarType witness = default;
+				if (scalarClassifyCapability(shared, parameter, parameter.getCapabilityType(), out witness)
+					&& witness.getPointeeKey() != 0)
+					shared.builder.setInstructionImportArgumentPointee(instruction, position, witness.getPointeeKey());
+			}
 			else if (declaredPointer || scalarIsContextCallable(shared, parameterType))
 			{
 				// A field's array-data carrier may be untyped; imports still use the declared pointee.
 				SemanticTypeId physicalType = declaredPointer ? parameterType : semanticExpandedLeafType(shared.types, parameterType, 0);
 				LoweringScalarType scalar = default;
-				if (scalarClassifyType(shared, physicalType, out scalar) && scalar.getPointeeKey() != 0)
+				if (scalarClassifyType(shared, physicalType, out scalar))
+					scalar = scalarConstErasedPointer(shared, physicalType, scalar);
+				if (scalar.getPointeeKey() != 0)
 					shared.builder.setInstructionImportArgumentPointee(instruction, position, scalar.getPointeeKey());
 			}
 			position += kind == SemanticTypeKind.ARRAY ? 2 : scalarNativeParameterWidth(shared, parameter);
@@ -1854,6 +1900,8 @@ internal void scalarAttachNamedNativeImport(ScalarLoweringState* shared, Semanti
 				shared.builder.setInstructionImportReceiverScalar(instruction, receiver);
 		}
 	}
+	if (moduleName.length != 0)
+		scalarTypeImportedResultParts(shared, instruction, selected);
 	// A struct argument is held as the address of its bytes; the import's declared parameters say
 	// which arguments the native function takes by value. An argument value is not enough: the
 	// address of a struct that a pointer parameter takes has the struct's type as well. A function of a module
@@ -1886,6 +1934,31 @@ internal void scalarAttachNamedNativeImport(ScalarLoweringState* shared, Semanti
 			shared.builder.getValue((uint)callResult - 1).getType());
 }
 
+// Declares the addresses of the parts of an imported result, a call's last arguments, as the provider does: pointers to
+// the parts.
+void scalarTypeImportedResultParts(ScalarLoweringState* shared, LoweringInstructionId instruction,
+	SemanticSignatureDescriptor selected)
+{
+	if (!scalarSignatureReturnsCompanion(shared, selected))
+		return;
+	SemanticTypeId result = scalarSignatureCompanionResult(shared, selected);
+	uint leaves = semanticExpandedLeafCount(shared.types, result);
+	uint operands = shared.builder.getInstruction((uint)instruction - 1).getOperandCount();
+	for (uint leaf = 1; leaf < leaves && operands >= leaves; leaf++)
+		scalarTypeImportedSlot(shared, instruction, operands - 1 - leaves + leaf,
+			semanticExpandedLeafType(shared.types, result, leaf));
+}
+
+// Declares argument [position] of an imported call, the address of the caller's storage for a part of type [part], as a
+// pointer to that part.
+void scalarTypeImportedSlot(ScalarLoweringState* shared, LoweringInstructionId instruction, uint position,
+	SemanticTypeId part)
+{
+	LoweringScalarType slot = scalarReferenceSlotType(shared, part);
+	if (slot.getPointeeKey() != 0)
+		shared.builder.setInstructionImportArgumentPointee(instruction, position, slot.getPointeeKey());
+}
+
 /// Returns how many call operands a declared parameter takes: the leaves of its expanded shape, or one for a
 /// reference slot, an array being the exception.
 uint scalarNativeParameterWidth(ScalarLoweringState* shared, SemanticParameterDescriptor parameter)
@@ -1894,7 +1967,7 @@ uint scalarNativeParameterWidth(ScalarLoweringState* shared, SemanticParameterDe
 		| (uint)SemanticParameterFlags.OUT)) != 0;
 	// An explicit receiver can expand too: an interface carries its value and context slots.
 	if ((parameter.getKind() != SemanticParameterKind.VALUE && parameter.getKind() != SemanticParameterKind.THIS)
-		|| (reference && !scalarIsOrdinaryArray(shared, parameter.getType())))
+		|| (reference && !scalarHasCompanion(shared, parameter.getType())))
 		return 1;
 	uint leaves = semanticExpandedLeafCount(shared.types, parameter.getType());
 	return leaves == 0 ? 1 : leaves;
