@@ -1692,11 +1692,13 @@ SemanticLifetimeFact lifetimeEvaluateValue(
 /// Gives each parameter the fact its written lifetime, or the default scoped relation, implies.
 void lifetimeSeedLocals(SemanticBodyBindState* state)
 {
+	state.joinCount = 0;
 	for (uint index = 0; index < state.locals.count; index++)
 	{
 		uint storage = state.locals.at(index).lifetimeFact.origin & SEMANTIC_CALLABLE_STORAGE_MASK;
 		state.locals.at(index).lifetimeFact = default;
 		state.locals.at(index).lifetimeFact.origin = storage;
+		state.locals.at(index).lifetimeUnset = false;
 	}
 	for (uint index = 0; index < state.locals.count; index++)
 	{
@@ -2050,6 +2052,8 @@ void lifetimeDeclare(SemanticBodyBindState* state, SyntaxNodeDescriptor declarat
 			value = semanticLifetimeMake(SemanticLifetimeKind.ESCAPED);
 	}
 	local.lifetimeFact = value;
+	local.lifetimeUnset = !stackStorage && !fixedStorage
+		&& bodyDirectNode(state.tree, declaration, SyntaxNodeKind.ASSIGNMENT, 0).id == (SyntaxId)0;
 	SyntaxNodeDescriptor copied = bodyDirectNode(state.tree, declaration, SyntaxNodeKind.ASSIGNMENT, 0);
 	lifetimeRecordCopy(state, found, (uint)copied.id != 0
 		? bodyFirstExpressionDescendant(state.tree, copied) : default, value, false);
@@ -2407,7 +2411,7 @@ TextSpan lifetimeArrayAssignmentRegion(SemanticBodyBindState* state, SyntaxNodeD
 	return default;
 }
 
-void lifetimeRecordLocalAssignment(
+internal void lifetimeRecordLocalAssignment(
 	SemanticBodyBindState* state,
 	SemanticLocalRecord* local,
 	SyntaxNodeDescriptor target,
@@ -2418,8 +2422,259 @@ void lifetimeRecordLocalAssignment(
 	else if (local.lifetimeArrayRegion.length != 0 || fact.arrayParameter != local.lifetimeFact.arrayParameter)
 		local.lifetimeArrayRegion = lifetimeArrayAssignmentRegion(state, target);
 	uint storage = local.lifetimeFact.origin & SEMANTIC_CALLABLE_STORAGE_MASK;
+	// An assignment that may not run leaves the local holding either value.
+	if (!local.lifetimeUnset && local.lifetimeFact.present() && lifetimeConditionalAssignment(state, local, target))
+	{
+		SemanticLifetimeFact joined = lifetimeEitherFact(state, local.lifetimeFact, fact);
+		if (joined.present())
+			fact = joined;
+	}
 	fact.origin = (fact.origin & ~SEMANTIC_CALLABLE_FACT_MASK) | storage;
 	local.lifetimeFact = fact;
+	local.lifetimeUnset = false;
+	for (uint join = 0; join < state.joinCount; join++)
+		if (state.joins[join].every && state.locals.at(state.joins[join].local) == local)
+		{
+			SemanticLifetimeFact kept = lifetimeEitherFact(state, state.joins[join].entry, fact);
+			if (kept.present())
+				state.joins[join].entry = kept;
+		}
+}
+
+/// Reports whether [first] and [second] name the same anchors.
+bool lifetimeSameAnchors(SemanticBodyBindState* state, SemanticLifetimeFact first, SemanticLifetimeFact second)
+{
+	if (first.anchorCount != second.anchorCount)
+		return false;
+	for (uint index = 0; index < first.anchorCount; index++)
+		if (!second.hasAnchor(first.anchorAt(index, &state.anchorPool), &state.anchorPool))
+			return false;
+	return true;
+}
+
+/// The fact of a local that may hold either value, with [second] the one assigned later. Values tied to different
+/// anchors follow them all, so the local is promised to outlive none of them.
+SemanticLifetimeFact lifetimeEitherFact(SemanticBodyBindState* state, SemanticLifetimeFact first,
+	SemanticLifetimeFact second)
+{
+	fixed SemanticLifetimeFact[2] either = { first, second };
+	SemanticLifetimeFact joined = semanticLifetimeCombineRetained(either[..], 2, &state.anchorPool);
+	if (first.kind == SemanticLifetimeKind.UNSCOPED && second.kind == SemanticLifetimeKind.UNSCOPED
+		&& first.anchorCount != 0 && second.anchorCount != 0 && !lifetimeSameAnchors(state, first, second))
+		joined.kind = SemanticLifetimeKind.SCOPED;
+	// `delete` judges such a local by the later assignment, as it does where no branch holds it: what a flag
+	// guards, as in `if (heap) delete buffer;`, is not known not to be on the heap.
+	uint later = (uint)SemanticLifetimeOrigin.LATER_DELETABLE;
+	bool deletable = !second.present() || second.kind == SemanticLifetimeKind.ESCAPED
+		|| second.kind == SemanticLifetimeKind.NULL_VALUE || second.kind == SemanticLifetimeKind.DEFAULT_VALUE
+		|| (second.origin & later) != 0;
+	joined.origin = deletable ? joined.origin | later : joined.origin & ~later;
+	return joined;
+}
+
+/// Notes that [target] is assigned inside each part that may not run and does not also hold the declaration of
+/// [local]: a branch, a loop, a `try` or `catch`, an arm of `?:` or the right of `&&` or `||`. What the local held
+/// on entry is joined back where that part ends. Returns true where it must be joined at once: while gathering what
+/// a loop assigns, and when the notes run out.
+bool lifetimeConditionalAssignment(SemanticBodyBindState* state, SemanticLocalRecord* local,
+	SyntaxNodeDescriptor target)
+{
+	uint index = 0;
+	while (index < state.locals.count && state.locals.at(index) != local)
+		index++;
+	// What a loop assigns joins at once, and the loop keeps what the local held before it.
+	if (state.gatherEnd != 0)
+	{
+		if (local.declarationSpan.start < state.gatherStart || local.declarationSpan.start >= state.gatherEnd)
+			lifetimeNoteJoin(state, { index, state.gatherEnd, local.lifetimeFact, false, state.gatherEvery });
+		return true;
+	}
+	bool now = false;
+	SyntaxNodeDescriptor child = target;
+	SyntaxNodeDescriptor walk = state.tree.getParent(target.id);
+	for (uint depth = 0; depth < 128 && (uint)walk.id != 0 && walk.id != state.body.id; depth++)
+	{
+		bool cases = walk.kind == SyntaxNodeKind.KEYWORD_STATEMENT && bodyKeywordEquals(state.tree, walk, "switch");
+		bool every = false;
+		SyntaxNodeDescriptor part = default;
+		if (walk.kind == SyntaxNodeKind.KEYWORD_STATEMENT)
+		{
+			if (cases || bodyKeywordEquals(state.tree, walk, "if") || bodyKeywordEquals(state.tree, walk, "else")
+				|| lifetimeLoopStatement(state, walk) || bodyKeywordEquals(state.tree, walk, "try")
+				|| bodyKeywordEquals(state.tree, walk, "catch"))
+				part = walk;
+			every = (uint)part.id != 0 && lifetimeLeavesEarly(state, walk);
+		}
+		else if (walk.kind == SyntaxNodeKind.CONDITIONAL_EXPRESSION)
+		{
+			if (child.id != expressionNthChildExpression(state.tree, walk, 0).id)
+				part = child;
+		}
+		else if (walk.kind == SyntaxNodeKind.BINARY_EXPRESSION_PART)
+		{
+			SyntaxOperator written = expressionNodeOperator(state.tree, walk);
+			if (written == SyntaxOperator.LOGICAL_AND || written == SyntaxOperator.LOGICAL_OR)
+				part = walk;
+		}
+		if ((uint)part.id != 0 && (local.declarationSpan.start < part.span.start
+			|| local.declarationSpan.start >= part.span.start + part.span.length))
+		{
+			if (!lifetimeNoteJoin(state, { index, part.span.start + part.span.length, local.lifetimeFact, cases, every }))
+				now = true;
+		}
+		child = walk;
+		walk = state.tree.getParent(walk.id);
+	}
+	return now;
+}
+
+/// Notes [join] unless its part already has one for the local, and returns false when there is no room for it.
+bool lifetimeNoteJoin(SemanticBodyBindState* state, SemanticLifetimeJoin join)
+{
+	for (uint index = 0; index < state.joinCount; index++)
+		if (state.joins[index].local == join.local && state.joins[index].end == join.end)
+			return true;
+	if (state.joinCount >= state.joins.length)
+		return false;
+	state.joins[state.joinCount++] = join;
+	return true;
+}
+
+/// Reports whether control can leave [statement] between two assignments in it and go on in this body: a `try` by
+/// a throw, a loop by `break` or `continue`, and a `switch` by a `break` that another statement holds.
+bool lifetimeLeavesEarly(SemanticBodyBindState* state, SyntaxNodeDescriptor statement)
+{
+	if (bodyKeywordEquals(state.tree, statement, "try"))
+		return true;
+	bool cases = bodyKeywordEquals(state.tree, statement, "switch");
+	if (!cases && !lifetimeLoopStatement(state, statement))
+		return false;
+	uint first = 0;
+	uint end = 0;
+	state.tree.nodeIndexWindow(statement.span, out first, out end);
+	for (uint index = first; index < end; index++)
+	{
+		SyntaxNodeDescriptor node = default;
+		if (!state.tree.getNode(index, out node) || node.kind != SyntaxNodeKind.KEYWORD_STATEMENT
+			|| !bodySpanContains(statement.span, node.span)
+			|| !bodyKeywordEquals(state.tree, node, "break") && !bodyKeywordEquals(state.tree, node, "continue"))
+			continue;
+		if (!cases)
+			return true;
+		SyntaxNodeDescriptor walk = state.tree.getParent(node.id);
+		for (uint depth = 0; depth < 128 && (uint)walk.id != 0 && walk.id != statement.id; depth++)
+		{
+			if (walk.kind == SyntaxNodeKind.KEYWORD_STATEMENT)
+				return true;
+			walk = state.tree.getParent(walk.id);
+		}
+	}
+	return false;
+}
+
+bool lifetimeLoopStatement(SemanticBodyBindState* state, SyntaxNodeDescriptor node) =>
+	node.kind == SyntaxNodeKind.KEYWORD_STATEMENT && (bodyKeywordEquals(state.tree, node, "for")
+		|| bodyKeywordEquals(state.tree, node, "foreach") || bodyKeywordEquals(state.tree, node, "while")
+		|| bodyKeywordEquals(state.tree, node, "do"));
+
+/// A use earlier in a loop body than an assignment can see what an earlier pass assigned, so what [loop] assigns
+/// is joined into each local at its start. A local that the body declares takes its initializer's fact first, so
+/// that a local assigned from it gathers that.
+void lifetimeJoinLoopStart(SemanticBodyBindState* state, SyntaxNodeDescriptor loop)
+{
+	uint first = 0;
+	uint end = 0;
+	state.tree.nodeIndexWindow(loop.span, out first, out end);
+	state.gatherStart = loop.span.start;
+	state.gatherEnd = loop.span.start + loop.span.length;
+	state.gatherEvery = lifetimeLeavesEarly(state, loop);
+	finally { state.gatherEnd = 0; }
+	// Twice, so that a value passed on through a second local arrives too.
+	for (uint pass = 0; pass < 2; pass++)
+		for (uint index = first; index < end; index++)
+		{
+			SyntaxNodeDescriptor node = default;
+			if (!state.tree.getNode(index, out node) || !bodySpanContains(loop.span, node.span))
+				continue;
+			if (node.kind == SyntaxNodeKind.DECLARATION_STATEMENT)
+				lifetimeForeseeDeclaration(state, node);
+			if (node.kind != SyntaxNodeKind.ASSIGNMENT_EXPRESSION || bodyAssignmentIsCompound(state, node))
+				continue;
+			SyntaxNodeDescriptor left = bodyFirstDirectNode(state.tree, node);
+			SyntaxNodeDescriptor right = bodyNthDirectExpression(state.tree, node, 1);
+			if ((uint)left.id == 0 || (uint)right.id == 0)
+				continue;
+			SemanticTypeId type = lifetimeDescribe(state, left).type;
+			left = lifetimeStorageTarget(state, left);
+			lifetimeRecordAssignment(state, left, lifetimeEvaluate(state, right, type, 0));
+		}
+}
+
+/// Gives a local declared later in a loop body the fact of its initializer, which its declaration then replaces.
+void lifetimeForeseeDeclaration(SemanticBodyBindState* state, SyntaxNodeDescriptor declaration)
+{
+	SyntaxNodeDescriptor target = bodyDirectNode(state.tree, declaration, SyntaxNodeKind.DECLARATION_TARGET, 0);
+	SyntaxNodeDescriptor assignment = bodyDirectNode(state.tree, declaration, SyntaxNodeKind.ASSIGNMENT, 0);
+	if ((uint)target.id == 0 || (uint)assignment.id == 0)
+		return;
+	SyntaxNodeDescriptor initializer = bodyFirstExpressionDescendant(state.tree, assignment);
+	for (uint index = 0; (uint)initializer.id != 0 && index < state.locals.count; index++)
+	{
+		SemanticLocalRecord* local = state.locals.at(index);
+		if (local.declarationSpan.start != target.span.start || !lifetimeTracked(state, local.type))
+			continue;
+		SemanticLifetimeFact fact = lifetimeEvaluate(state, initializer, local.type, 0);
+		if (!fact.present())
+			return;
+		fact.origin = (fact.origin & ~SEMANTIC_CALLABLE_FACT_MASK)
+			| (local.lifetimeFact.origin & SEMANTIC_CALLABLE_STORAGE_MASK);
+		local.lifetimeFact = fact;
+		return;
+	}
+}
+
+/// At the start of a `case`, a local that the `switch` assigns holds what it held on entry or what an earlier `case`
+/// left, which control may have fallen through from.
+void lifetimeJoinCase(SemanticBodyBindState* state)
+{
+	for (uint index = 0; index < state.joinCount; index++)
+	{
+		if (!state.joins[index].cases)
+			continue;
+		SemanticLocalRecord* local = state.locals.at(state.joins[index].local);
+		SemanticLifetimeFact joined = lifetimeEitherFact(state, state.joins[index].entry, local.lifetimeFact);
+		if (!joined.present())
+			continue;
+		state.joins[index].entry = joined;
+		joined.origin = (joined.origin & ~SEMANTIC_CALLABLE_FACT_MASK)
+			| (local.lifetimeFact.origin & SEMANTIC_CALLABLE_STORAGE_MASK);
+		local.lifetimeFact = joined;
+	}
+}
+
+/// Joins what each local held on entering a branch or loop that ends by [position] with what it holds now,
+/// the innermost statement first.
+void lifetimeJoinEnded(SemanticBodyBindState* state, uint position)
+{
+	while (true)
+	{
+		uint found = uint.MAX;
+		for (uint index = 0; index < state.joinCount; index++)
+			if (state.joins[index].end <= position
+				&& (found == uint.MAX || state.joins[index].end < state.joins[found].end))
+				found = index;
+		if (found == uint.MAX)
+			return;
+		SemanticLifetimeJoin join = state.joins[found];
+		state.joins[found] = state.joins[--state.joinCount];
+		SemanticLocalRecord* local = state.locals.at(join.local);
+		SemanticLifetimeFact joined = lifetimeEitherFact(state, join.entry, local.lifetimeFact);
+		if (!joined.present())
+			continue;
+		joined.origin = (joined.origin & ~SEMANTIC_CALLABLE_FACT_MASK)
+			| (local.lifetimeFact.origin & SEMANTIC_CALLABLE_STORAGE_MASK);
+		local.lifetimeFact = joined;
+	}
 }
 
 /// The fact of an aggregate that holds [held] and then has [stored] put in one of its fields or elements.
@@ -3449,6 +3704,12 @@ internal void bindSemanticLifetimes(SemanticBodyBindState* state)
 		if (!state.tree.getNode(index, out node) || node.id == state.body.id
 			|| !bodySpanContains(state.body.span, node.span))
 			continue;
+		if (state.joinCount != 0)
+		{
+			lifetimeJoinEnded(state, node.span.start);
+			if (node.kind == SyntaxNodeKind.CASE_STATEMENT || node.kind == SyntaxNodeKind.DEFAULT_STATEMENT)
+				lifetimeJoinCase(state);
+		}
 		// A lambda body is its own scope, with its own locals and its own results.
 		bool inLambda = state.frames.count != 0 && lifetimeInsideLambda(state, node);
 		if (node.kind == SyntaxNodeKind.CAST_EXPRESSION)
@@ -3462,8 +3723,16 @@ internal void bindSemanticLifetimes(SemanticBodyBindState* state)
 			lifetimeCheckPostpone(state, node);
 		if ((classIterator || suspendingAsync) && !inLambda)
 			lifetimeCheckClassIteratorNode(state, node, suspendingAsync);
+		if (lifetimeLoopStatement(state, node))
+			lifetimeJoinLoopStart(state, node);
 		if (node.kind == SyntaxNodeKind.DECLARATION_STATEMENT)
+		{
 			lifetimeDeclare(state, node);
+			// What a loop header declares is gathered once it has its fact.
+			SyntaxNodeDescriptor holder = state.tree.getParent(node.id);
+			if (lifetimeLoopStatement(state, holder))
+				lifetimeJoinLoopStart(state, holder);
+		}
 		else if (node.kind == SyntaxNodeKind.ITERATION_CONDITION || node.kind == SyntaxNodeKind.CLAUSE_CONDITION
 			|| node.kind == SyntaxNodeKind.ARGUMENT)
 		{
