@@ -60,7 +60,7 @@ profile, and fragment root. An exact cache hit returns the stored provenance.
 ## Extension-author example
 
 Extensions are trusted host libraries. An author exports the v1
-entrypoint described in `target-extension-abi-v1.md`, then checks aggregation:
+entrypoint described in `extension-abi.md`, then checks aggregation:
 
 ```sh
 waystone targets --extension ./my-target-extension.dylib

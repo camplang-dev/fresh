@@ -1,36 +1,51 @@
 # Target specifications, conversions, and FFI plans
 
-Type specifications, call specifications, qualifiers, and conversions belong to
-the extension that declares them. A source compiler enumerates spellings from a
+A specification is declared once. What it does on a target is said by an entry,
+which any extension can add. A source compiler enumerates spellings from a
 frozen `TargetCatalog`; it asks a selected `TargetContext` for concrete behavior
 and does not reproduce a target rule table.
 
 ## Declaration and selection model
 
-Each type or call specification has a declaration record containing its atom,
-compatibility key, prerequisite fact, and use-shape flags. A known spelling can
-therefore be inapplicable on a selected target without becoming unknown.
-Behavior records carry an extension-owned plan key and a selector fact. A
-specific matching record wins over a record marked `TARGET_BEHAVIOR_FALLBACK`.
+A type or call specification is an entity with its spelling and the places where
+it can be written, such as pointers only. Two extensions can both declare a
+spelling when the declarations agree. When they don't, loading the second one
+fails and names both.
 
-Conversion availability is separate from selected representation. Its record
-names source and destination specs, value-or-pointer operand shape,
-prerequisite fact, and classification. A conversion-behavior record supplies
-its runtime plan and whether it is a no-op. A query whose operand shape differs
-from the declaration is malformed rather than silently reclassified.
-This separation lets `_near` to `_far` require only `OS_WINDOWS` while selecting
-a distinct Windows X16 plan and a representation-preserving x86/x64 plan.
+A `TargetSpecEntryDeclaration` says what a specification does. It has:
 
-Qualifier records independently require or forbid const and volatile pointer
-qualification. Queries report exact statuses for unknown, inapplicable,
-malformed, const-required, volatile-required, const-forbidden, and
-volatile-forbidden uses.
+- the specification, or the two of a conversion;
+- one target, or none for every target;
+- a guard: an expression over facts with `!`, `^`, `&&`, `||` and parentheses,
+  which bind in that order, `!` the tightest. It sees the facts of a target
+  itself, not those of its variants;
+- the behavior: a width and the const and volatile qualifiers that a type
+  requires or forbids, the convention, stack cleanup and symbol decoration of a
+  call, or the classification of a conversion;
+- a plan key for the extension's runtime hook; and
+- the C spelling.
+
+A target can have one entry for each specification and conversion. Registration
+fails, and takes back everything it added, when two entries hold for one target,
+when a guard is malformed, or when it names a fact that no extension declares.
+
+A known spelling without an entry for the selected target is inapplicable, not
+unknown. Queries also report malformed, const-required, volatile-required,
+const-forbidden, and volatile-forbidden uses. A conversion query whose operand
+shape differs from the entry is malformed rather than silently reclassified.
+
+An extension that supports `_cdecl` on its own target only adds an entry:
+
+```camp
+TargetSpecEntryDeclaration[] entries = {
+	{ .kind = CALL, .spec = "_cdecl", .guard = "OS_ANDROID && ARCH_X86", .flags = (uint)TargetCallingConvention.CDECL },
+};
+```
 
 ## Built-in Windows specifications
 
 The built-in extension declares `_near`, `_far`, and `_huge`, plus `_cdecl`,
-`_stdcall`, and `_pascal`. Every declaration has `OS_WINDOWS` as its sole
-availability prerequisite.
+`_stdcall`, and `_pascal`. All their entries are for `OS_WINDOWS`.
 
 - The pointer specs have distinct representation keys on Windows X16.
 - The same specs and all their conversion plans are no-ops on Windows x86/x64.
@@ -41,8 +56,7 @@ availability prerequisite.
   decoration, and an opaque runtime invocation key.
 
 These classifications are target data rather than Camp language rules. An
-extension may declare different specs and classifications using the same record
-model.
+extension may declare different specs and classifications with the same records.
 
 ## Runtime hooks
 

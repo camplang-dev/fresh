@@ -1,4 +1,4 @@
-# Target extension ABI revision 1
+# Target extension ABI revision 2
 
 Waystone target extensions are trusted libraries built for the compiler host.
 They export the natural Camp ABI symbol `Wstn_registerTargetExtension`. There is
@@ -7,17 +7,17 @@ transport layout when they conform exactly to this revision.
 
 ## Handshake
 
-The host opens the image, resolves the entrypoint, and passes ABI revision 1 and
+The host opens the image, resolves the entrypoint, and passes ABI revision 2 and
 its `TargetExtensionHostArchitecture`. The entrypoint fills one
 `TargetExtensionAbiDescriptor`. Before invoking any target callback, the host
 checks, in order:
 
-1. entrypoint success and descriptor byte size;
-2. exact ABI revision and host architecture;
-3. bounded entity count and non-null pointer/count pairs;
+1. entrypoint success, exact ABI revision and descriptor byte size;
+2. host architecture;
+3. bounded entity and specification entry counts and non-null pointer/count pairs;
 4. all mandatory callback pointers;
 5. bounded nonempty extension identity; and
-6. fixed entity-record sizes and pointer/count pairs.
+6. fixed record sizes and pointer/count pairs.
 
 The descriptor and entity records contain only `uint32` values, native callback
 or data pointers, and explicit `uint32` byte lengths. They contain no Camp class,
@@ -35,14 +35,15 @@ objects. Native compile/link requests use the same bounded transport shape when
 those services are implemented.
 
 Entity kinds 1–6 declare facts, specs, targets, variants, and target facts.
-Kinds 7–11 declare type-spec behavior, call-spec behavior, conversion
-availability, conversion behavior, and pointer qualifier requirements. They use
-the same atom/subject/dimension/key/flags transport record; no additional ABI
-pointer graph is introduced.
+What a specification or conversion does on a target is not an entity: the
+descriptor has a second array for it, of `TargetExtensionAbiSpecEntry` records.
+[Target specifications](specs-and-conversions.md) describes them. Revision 1 had
+entity kinds for this instead, and an extension built for it is refused with
+the ABI mismatch status.
 
 ## Native artifact planning
 
-Entity kind 12 declares a target data layout. Kind 13, `AOT_PLANNER`, names
+Entity kind 7 declares a target data layout. Kind 8, `AOT_PLANNER`, names
 the target served by the extension's compile/link slot. Its semantic key is
 the provider's dispatch key, and its flags carry `TARGET_AOT_PLANNING_ABI`.
 One provider can register a planner for each target. Hosts invoke the slot

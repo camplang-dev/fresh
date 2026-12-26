@@ -1,0 +1,340 @@
+namespace Wstn;
+
+/// Bounds the length of a guard and of a C spelling in one specification entry.
+public inline uint TARGET_SPEC_TEXT_CAPACITY = 128;
+
+/// Bounds the nesting of parentheses and `!` in one guard.
+inline uint TARGET_GUARD_DEPTH_CAPACITY = 32;
+
+/// Identifies what a specification entry describes.
+public enum TargetSpecEntryKind: uint
+{
+	TYPE = 1,
+	CALL = 2,
+	CONVERSION = 3,
+}
+
+/// Declares what one type or call specification, or one conversion between two type specifications, does on the
+/// targets that its guard selects.
+/// @remarks The specification itself is declared once, as a `TargetExtensionEntityKind.TYPE_SPEC` or
+/// `TargetExtensionEntityKind.CALL_SPEC` entity, by any extension. An extension that supports an existing
+/// specification on its own target only adds an entry.
+/// - spec: The spelling of the specification, or of the source of a conversion.
+/// - destination: The destination of a conversion, empty otherwise.
+/// - target: The only target that the entry is for, or empty for every target.
+/// - guard: An expression over facts with `!`, `^`, `&&`, `||` and parentheses, or empty for no condition. It sees
+/// the facts of a target itself, not those of its variants.
+/// - planKey: The key that the extension's runtime conversion or FFI hook receives.
+/// - flags: For a type, its width, `TARGET_BEHAVIOR_NO_OP` and `TARGET_QUALIFIER_*`. For a call, its convention and
+/// `TARGET_CALL_*`. For a conversion, its `TargetConversionKind`, `TARGET_CONVERSION_*` and `TARGET_BEHAVIOR_NO_OP`.
+/// - spelling: The C spelling of the specification, or empty when C needs none.
+public struct TargetSpecEntryDeclaration
+{
+	TargetSpecEntryKind kind;
+	const char[] spec;
+	const char[] destination;
+	const char[] target;
+	const char[] guard;
+	uint planKey;
+	uint flags;
+	const char[] spelling;
+}
+
+internal struct TargetCatalogText
+{
+	fixed char[TARGET_SPEC_TEXT_CAPACITY] characters;
+	uint length;
+}
+
+/// A set of the targets of one catalog, by their index.
+internal struct TargetMask
+{
+	ulong low;
+	ulong high;
+
+	internal bool contains(const this, uint index) => ((index < 64 ? this.low >> (int)index : this.high >> (int)(index - 64)) & 1) != 0;
+
+	internal void add(uint index)
+	{
+		if (index < 64)
+			this.low |= (ulong)1 << (int)index;
+		else
+			this.high |= (ulong)1 << (int)(index - 64);
+	}
+}
+
+internal struct TargetCatalogSpecEntry
+{
+	TargetSpecEntryKind kind;
+	TargetCatalogName spec;
+	TargetCatalogName destination;
+	TargetCatalogName target;
+	TargetCatalogText guard;
+	TargetCatalogText spelling;
+	TargetCatalogName provider;
+	uint planKey;
+	uint flags;
+	// The targets that the entry applies to, by their index in the catalog that holds it.
+	TargetMask targets;
+}
+
+/// Reads one guard and finds the targets it holds for.
+struct TargetGuardReader
+{
+	const char[] text;
+	nuint at;
+	uint depth;
+	bool invalid;
+	const TargetCatalogEntity[] targets;
+	const TargetCatalogEntity[] facts;
+	const TargetCatalogEntity[] assignments;
+
+	void skipSpaces()
+	{
+		while (this.at < this.text.length && this.text[this.at] == ' ')
+			this.at++;
+	}
+
+	bool take(const char[] token)
+	{
+		this.skipSpaces();
+		if (this.text.length - this.at < token.length || this.text[this.at..this.at + token.length].compareTo(token) != 0)
+			return false;
+		this.at += token.length;
+		return true;
+	}
+
+	TargetMask readAny()
+	{
+		TargetMask value = this.readAll();
+		while (!this.invalid && this.take("||"))
+		{
+			TargetMask right = this.readAll();
+			value = { value.low | right.low, value.high | right.high };
+		}
+		return value;
+	}
+
+	TargetMask readAll()
+	{
+		TargetMask value = this.readDifferent();
+		while (!this.invalid && this.take("&&"))
+		{
+			TargetMask right = this.readDifferent();
+			value = { value.low & right.low, value.high & right.high };
+		}
+		return value;
+	}
+
+	TargetMask readDifferent()
+	{
+		TargetMask value = this.readOne();
+		while (!this.invalid && this.take("^"))
+		{
+			TargetMask right = this.readOne();
+			value = { value.low ^ right.low, value.high ^ right.high };
+		}
+		return value;
+	}
+
+	TargetMask readOne()
+	{
+		TargetMask value = default;
+		if (this.depth == TARGET_GUARD_DEPTH_CAPACITY)
+		{
+			this.invalid = true;
+			return value;
+		}
+		this.depth++;
+		if (this.take("!"))
+		{
+			value = this.readOne();
+			value = { ~value.low, ~value.high };
+		}
+		else if (this.take("("))
+		{
+			value = this.readAny();
+			if (!this.take(")"))
+				this.invalid = true;
+		}
+		else
+			value = this.readFact();
+		this.depth--;
+		return value;
+	}
+
+	TargetMask readFact()
+	{
+		TargetMask value = default;
+		nuint start = this.at;
+		while (this.at < this.text.length && targetGuardNameCharacter(this.text[this.at]))
+			this.at++;
+		const char[] name = this.text[start..this.at];
+		bool known = false;
+		for (nuint index = 0; index < this.facts.length && !known; index++)
+			known = targetCatalogNameEquals(&this.facts[index].name, name);
+		if (!known)
+		{
+			this.invalid = true;
+			return value;
+		}
+		for (nuint index = 0; index < this.assignments.length; index++)
+		{
+			const TargetCatalogEntity* assignment = &this.assignments[index];
+			if ((assignment.flags & 1) == 0 || assignment.dimension.length != 0
+				|| !targetCatalogNameEquals(&assignment.name, name))
+				continue;
+			for (nuint target = 0; target < this.targets.length; target++)
+				if (compareTargetCatalogNames(&assignment.subject, &this.targets[target].name) == 0)
+					value.add((uint)target);
+		}
+		return value;
+	}
+}
+
+bool targetGuardNameCharacter(char value) => value >= 'A' && value <= 'Z' || value >= 'a' && value <= 'z'
+	|| value >= '0' && value <= '9' || value == '_' || value == '.';
+
+/// Finds the targets that [entry] applies to.
+/// @returns False when its guard is malformed or names a fact that is not declared, or its target is not declared.
+internal bool resolveTargetSpecEntry(TargetCatalogSpecEntry* entry, const TargetCatalogEntity[] targets,
+	const TargetCatalogEntity[] facts, const TargetCatalogEntity[] assignments)
+{
+	TargetMask all = default;
+	bool found = entry.target.length == 0;
+	for (nuint index = 0; index < targets.length; index++)
+		if (entry.target.length == 0 || compareTargetCatalogNames(&entry.target, &targets[index].name) == 0)
+		{
+			all.add((uint)index);
+			found = true;
+		}
+	if (entry.guard.length != 0)
+	{
+		TargetGuardReader reader = {
+			.text = entry.guard.characters[..entry.guard.length],
+			.targets = targets, .facts = facts, .assignments = assignments,
+		};
+		TargetMask selected = reader.readAny();
+		reader.skipSpaces();
+		if (reader.invalid || reader.at != reader.text.length)
+			return false;
+		all = { all.low & selected.low, all.high & selected.high };
+	}
+	entry.targets = all;
+	return found;
+}
+
+internal bool sameTargetSpecEntrySubject(const TargetCatalogSpecEntry* left, const TargetCatalogSpecEntry* right)
+	=> left.kind == right.kind && compareTargetCatalogNames(&left.spec, &right.spec) == 0
+		&& compareTargetCatalogNames(&left.destination, &right.destination) == 0;
+
+/// Resolves [entries] and checks that no target has two for one specification or conversion.
+/// - first, second: Receive the providers of the entries that are at fault.
+internal TargetCatalogStatus resolveTargetSpecEntries(TargetCatalogSpecEntry[] entries, const TargetCatalogEntity[] targets,
+	const TargetCatalogEntity[] facts, const TargetCatalogEntity[] assignments, out TargetCatalogName first,
+	out TargetCatalogName second)
+{
+	first = default;
+	second = default;
+	for (nuint index = 0; index < entries.length; index++)
+	{
+		first = entries[index].provider;
+		if (!resolveTargetSpecEntry(&entries[index], targets, facts, assignments))
+			return EXTENSION_GUARD_INVALID;
+		for (nuint prior = 0; prior < index; prior++)
+			if (((entries[prior].targets.low & entries[index].targets.low) != 0
+					|| (entries[prior].targets.high & entries[index].targets.high) != 0)
+				&& sameTargetSpecEntrySubject(&entries[prior], &entries[index]))
+			{
+				second = entries[prior].provider;
+				return EXTENSION_BEHAVIOR_CONFLICT;
+			}
+	}
+	return OK;
+}
+
+internal bool validTargetSpecEntry(const TargetSpecEntryDeclaration* entry)
+{
+	bool conversion = entry.kind == CONVERSION;
+	if (entry.kind != TYPE && entry.kind != CALL && !conversion)
+		return false;
+	return validTargetCatalogName(entry.spec) && !targetSpecNameIsLanguageDefined(entry.spec)
+		&& (conversion ? validTargetCatalogName(entry.destination) && !targetSpecNameIsLanguageDefined(entry.destination)
+			: entry.destination.length == 0)
+		&& entry.target.length < TARGET_CATALOG_NAME_CAPACITY && entry.guard.length < TARGET_SPEC_TEXT_CAPACITY
+		&& entry.spelling.length < TARGET_SPEC_TEXT_CAPACITY;
+}
+
+internal TargetCatalogSpecEntry makeTargetSpecEntry(const TargetSpecEntryDeclaration* source, const char[] provider)
+{
+	TargetCatalogSpecEntry entry = { .kind = source.kind, .planKey = source.planKey, .flags = source.flags };
+	storeTargetCatalogName(&entry.spec, source.spec);
+	storeTargetCatalogName(&entry.destination, source.destination);
+	storeTargetCatalogName(&entry.target, source.target);
+	storeTargetCatalogText(&entry.guard, source.guard);
+	storeTargetCatalogText(&entry.spelling, source.spelling);
+	storeTargetCatalogName(&entry.provider, provider);
+	return entry;
+}
+
+void storeTargetCatalogText(TargetCatalogText* destination, const char[] source)
+{
+	destination.length = (uint)source.length;
+	for (nuint index = 0; index < source.length; index++)
+		destination.characters[index] = source[index];
+}
+
+internal int compareTargetCatalogTexts(const TargetCatalogText* left, const TargetCatalogText* right)
+{
+	const char[] first = left.characters[..left.length];
+	const char[] second = right.characters[..right.length];
+	return (int)first.compareTo(second);
+}
+
+internal void sortTargetSpecEntries(TargetCatalogSpecEntry[] entries)
+{
+	for (nuint index = 1; index < entries.length; index++)
+	{
+		TargetCatalogSpecEntry value = entries[index];
+		nuint destination = index;
+		while (destination > 0 && compareTargetSpecEntries(&value, &entries[destination - 1]) < 0)
+		{
+			entries[destination] = entries[destination - 1];
+			destination--;
+		}
+		entries[destination] = value;
+	}
+}
+
+int compareTargetSpecEntries(const TargetCatalogSpecEntry* left, const TargetCatalogSpecEntry* right)
+{
+	if (left.kind != right.kind)
+		return (uint)left.kind < (uint)right.kind ? -1 : 1;
+	int order = compareTargetCatalogNames(&left.spec, &right.spec);
+	if (order == 0)
+		order = compareTargetCatalogNames(&left.destination, &right.destination);
+	if (order == 0)
+		order = compareTargetCatalogNames(&left.target, &right.target);
+	if (order == 0)
+		order = compareTargetCatalogTexts(&left.guard, &right.guard);
+	return order != 0 ? order : compareTargetCatalogNames(&left.provider, &right.provider);
+}
+
+/// Finds the entry of [kind] for [spec], and [destination] for a conversion, on the target at [target].
+/// - known: Receives whether any target has one.
+internal scoped(entries) const TargetCatalogSpecEntry* findTargetSpecEntry(const TargetCatalogSpecEntry[] entries,
+	uint target, TargetSpecEntryKind kind, const char[] spec, const char[] destination, out bool known)
+{
+	known = false;
+	for (nuint index = 0; index < entries.length; index++)
+	{
+		const TargetCatalogSpecEntry* entry = &entries[index];
+		if (entry.kind != kind || !targetCatalogNameEquals(&entry.spec, spec)
+			|| !targetCatalogNameEquals(&entry.destination, destination))
+			continue;
+		known = true;
+		if (entry.targets.contains(target))
+			return entry;
+	}
+	return null;
+}
