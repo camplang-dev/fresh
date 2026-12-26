@@ -142,6 +142,10 @@ A plain input lends a value for the call. Keeping it in the receiver, an allocat
 
 A receiver declared `unscoped(destination) this` must outlive the named input `destination`. This lets the method place an interior view of the receiver there. Verify the relationship using the actual receiver and argument at the call.
 
+Where there is a receiver, a bare `unscoped` on an input means exactly `unscoped(this)`. The argument must outlive the receiver, and the callable can keep it there. It asks nothing about the other inputs, so the value cannot be stored in what another parameter points at. This holds for instance methods, constructors, extension methods and interface methods, and for delegate and single-use callable types, whose context is the receiver. The two spellings are one contract, so either matches the other.
+
+Without a receiver, as in a function or static method, a bare `unscoped` input must outlive the other pointer-bearing arguments of the call, and the function can store it in what they reach. Such a function converts to a delegate type only when that input is its only pointer-bearing parameter.
+
 An [escaped class][escaped-class-receivers] gives its instance methods an escaped receiver by default. An escaped interface requires escaped receivers throughout. An individual method or ascribed callable can require `escaped this` even on an ordinary type. The requirement applies to a direct call too.
 
 <a id="returned-values-output-parameters"></a>
