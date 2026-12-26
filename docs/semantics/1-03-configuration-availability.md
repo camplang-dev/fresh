@@ -491,7 +491,7 @@ The call to `compute` needs no further guard. Its first arm can select `fast` on
 
 ### 3.9.2 When more than one type remains possible
 
-Camp substitutes build configuration formulas before classifying the alternatives, with a special rule for floating-point types below. A resolved choice follows ordinary alias rules. A type that still depends on the configuration is called a *bound type*. Its possible arms must belong to one row of this table.
+Camp substitutes the flags that the module itself configures before classifying the alternatives, with a special rule for floating-point types below. A resolved choice follows ordinary alias rules. A flag that the module declares but doesn’t configure stays open, like a target fact, because a later build or run can still change its value. This applies to every kind of output. A type that still depends on the configuration is called a *bound type*. Its possible arms must belong to one row of this table.
 
 | Family | Alternatives |
 |---|---|
