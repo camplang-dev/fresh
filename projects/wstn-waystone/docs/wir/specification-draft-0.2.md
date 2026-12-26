@@ -3991,7 +3991,7 @@ Format 0.14 lets an image define a fact: the second operand of a `FACT` predicat
 
 Format 0.15 gives two more bits of the `flags` column of the Camp compiler's `camp.flags` metadata a meaning: 2 for a flag the module's code holds the value of, and 4 for a flag only its declaring module configures (see the Camp compiler's `camp-metadata-v1.md`). Both readers accept exactly 0.15; old images must be rebuilt, without a compatibility path. An image whose flags have neither differs only in the version.
 
-Format 0.16 changes the interface tables that the Camp compiler writes, not a record of the format. A witness no longer starts with the size of the implementing type, the slot of a constructor allocates the object as well as constructing it and returns its address, and the slot of a destructor releases the object as well. Code of an older image would call such a slot in the old way, so the minor moved and older images are refused.
+Format 0.16 changes the interface tables that the Camp compiler writes, not a record of the format. A witness no longer starts with the size of the implementing type, the slot of a constructor allocates the object as well as constructing it and returns its address, and the slot of a destructor releases the object as well. Code of an older image would call such a slot in the old way, so the minor moved and older images are refused. It also adds the `PUBLIC_DECLARATIONS` section (kind 42) of [container-v1.md](container-v1.md#public-declarations).
 
 ## 48.2 Feature declarations
 

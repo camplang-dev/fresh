@@ -389,6 +389,8 @@ The native representation must preserve the [primitive type][primitive-types] co
 
 A C interface uses an integer typedef and value constants for an enum so a native compiler’s enum-width choice cannot change the carrier. A value’s name derives from the effective enum symbol unless individually overridden.
 
+The header publishes every exported enum, newtype, interface table and inline constant, whether or not a function uses it. An inline constant that holds a `wstring` or a pointer to `wchar` or `uchar` text has no macro, because C99 has no literal for it. A declaration that isn’t exported stays out.
+
 An [expanded value][expanded-values] can occupy several independent locations. There is no general adjacency guarantee. An address of a view carries the addresses of the elements slot and the length slot. A pointer to the first component alone cannot identify both. Adding element constness keeps the same two addresses. It does not add another pointer level. [Erased whole storage][erased-storage-void-v] instead holds one complete value.
 
 For example, a pointer to a view of integers needs the address of a pointer and the address of a count. A pointer to one [whole view in erased storage][converting-whole-storage] needs only the address of that object. Converting the latter to the former locates the two components within the object. Passing its address twice would make both arguments refer to the same bytes.

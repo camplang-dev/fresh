@@ -502,9 +502,9 @@ without reserving an address for it.
 export inline uint MAX_IMAGE_PLANES = 4;
 ```
 
-A Camp caller can use `MAX_IMAGE_PLANES`. Check the header before
-assuming a corresponding macro exists. The header for this build
-doesn't publish one.
+A Camp caller can use `MAX_IMAGE_PLANES`, and so can a C caller. The
+header has a macro with that name and the constant's type and value,
+even if no function uses it.
 
 Use UPPER_SNAKE_CASE for inline constants and enum values. That keeps Camp
 source and generated C surfaces aligned.

@@ -192,6 +192,21 @@ ordinary fixed default meaning. A fixed-only image omits kind 39 and feature 7.
 constant name StringId (4) and signed 64-bit value (8). A `NAMED` type selects its run with `firstField` (the zero-based
 index of its first record) and `fieldCount`.
 
+### Public declarations
+
+`PUBLIC_DECLARATIONS` (kind 42) is a required semantic section of format 0.16, present only when it has records, that lists what a
+module publishes to C besides its exported functions, globals and named types, whether or not one of those uses it. Each
+record is 16 bytes, four-byte-aligned: kind (4), name StringId (4), item (4) and availability PredicateId (4, zero for
+always).
+
+| Kind | Name | Item |
+| --- | --- | --- |
+| 1, type | zero | the TypeId of a struct type, an interface table included, or of a named type |
+| 2, constant | the constant's C name | the ConstExprId of its value |
+| 3, text constant | the constant's C name | the StringId of its UTF-8 text |
+
+Only a public header writer reads it. The verifier reports `PUBLIC_DECLARATION_INVALID` for any other kind, name or item.
+
 ### Physical parameters
 
 `PARAMETERS` (kind 40) is a required semantic section in every format 0.9, 0.10 and 0.11
