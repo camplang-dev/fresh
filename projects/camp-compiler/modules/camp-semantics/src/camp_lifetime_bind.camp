@@ -2422,6 +2422,14 @@ bool lifetimeAnchoredTarget(
 	if (root.kind != SyntaxNodeKind.THIS_EXPRESSION)
 	{
 		SemanticLifetimeFact rootFact = lifetimeEvaluate(state, root, (SemanticTypeId)0, 0);
+		// A local pointer to its own stack storage stays one, whatever has been stored there.
+		SyntaxNodeDescriptor holder = root;
+		while (lifetimeFieldReference(state, holder))
+			holder = lifetimeStrip(state, bodyFirstDirectNode(state.tree, holder));
+		nuint own = lifetimeFindLocal(state, holder);
+		if (lifetimeDeclaredLocal(state, (uint)own)
+			&& rootFact.hasAnchor(semanticLifetimeLocalAnchor((uint)own), &state.anchorPool))
+			return false;
 		if (rootFact.anchorCount == 1)
 			anchor = rootFact.anchorAt(0, &state.anchorPool);
 		if (semanticLifetimeAnchorIsLocal(anchor)
@@ -2652,7 +2660,8 @@ void lifetimeJoinLoopStart(SemanticBodyBindState* state, SyntaxNodeDescriptor lo
 				continue;
 			if (node.kind == SyntaxNodeKind.DECLARATION_STATEMENT)
 				lifetimeForeseeDeclaration(state, node);
-			if (node.kind == SyntaxNodeKind.POSTFIX_EXPRESSION && lifetimeCallFillsLocal(state, node))
+			if (node.kind == SyntaxNodeKind.POSTFIX_EXPRESSION
+				&& (lifetimeCallFillsLocal(state, node) || lifetimeCallKeeps(state, node)))
 			{
 				// The call gives what it puts in the local. What it would report is reported when the walk gets there.
 				uint reported = state.analysis.diagnosticCount;
@@ -2679,6 +2688,25 @@ void lifetimeJoinLoopStart(SemanticBodyBindState* state, SyntaxNodeDescriptor lo
 			changed = now.kind != was.kind || now.origin != was.origin || !semanticLifetimeSameAnchors(now, was, &state.anchorPool);
 		}
 	}
+}
+
+/// Reports whether [node] is a call that may keep one of its inputs in another: one of a function with an
+/// `unscoped` input, or of a callable value.
+bool lifetimeCallKeeps(SemanticBodyBindState* state, SyntaxNodeDescriptor node)
+{
+	if (bodyDirectNode(state.tree, node, SyntaxNodeKind.CALL_POSTFIX, 0).id == (SyntaxId)0)
+		return false;
+	SemanticBoundExpressionDescriptor bound = lifetimeDescribe(state, node);
+	if (bound.getSelectedSignature().isNone() || !bound.witnessSlotType.isNone())
+		return true;
+	SemanticSignatureDescriptor* callee = state.signatures.signatureRef(bound.getSelectedSignature());
+	for (uint ordinal = 0; ordinal < callee.getParameterCount(); ordinal++)
+	{
+		SemanticLifetimeAnnotation relation = state.signatures.getParameter(callee.getId(), ordinal).getLifetime();
+		if (relation.written() && relation.getKind() == SemanticLifetimeKind.UNSCOPED)
+			return true;
+	}
+	return false;
 }
 
 /// Reports whether [node] is a call with an `out` argument that is a local.
@@ -2891,6 +2919,55 @@ internal void lifetimeRecordAssignment(
 	if (aggregate < state.locals.count && lifetimeTracked(state, state.locals.at((uint)aggregate).type))
 		lifetimeRecordLocalAssignment(state, state.locals.at((uint)aggregate), left,
 			lifetimeAddStored(state, state.locals.at((uint)aggregate).lifetimeFact, fact));
+	// A store through a pointer to a local changes what that local holds.
+	SyntaxNodeDescriptor address = lifetimeStoreAddress(state, left);
+	if ((uint)address.id != 0)
+		lifetimeRecordThrough(state, lifetimeEvaluate(state, address, (SemanticTypeId)0, 0), fact, left);
+}
+
+/// The pointer or view that a store to [target] goes through, as `a` of `a.field`, `*a`, `a[0]` or `a.inner.field`,
+/// or none when the store stays in the storage that [target] names.
+SyntaxNodeDescriptor lifetimeStoreAddress(SemanticBodyBindState* state, SyntaxNodeDescriptor target)
+{
+	SyntaxNodeDescriptor node = lifetimeStrip(state, target);
+	for (uint depth = 0; depth < 64; depth++)
+	{
+		if (node.kind == SyntaxNodeKind.UNARY_EXPRESSION
+			&& expressionHasUnaryPrefix(state.tree, node, SyntaxOperator.MULTIPLY))
+			return lifetimeStrip(state, expressionLastChildExpression(state.tree, node));
+		bool element = node.kind == SyntaxNodeKind.POSTFIX_EXPRESSION
+			&& bodyDirectNode(state.tree, node, SyntaxNodeKind.INDEX_POSTFIX, 0).id != (SyntaxId)0
+			&& bodyDirectNode(state.tree, node, SyntaxNodeKind.CALL_POSTFIX, 0).id == (SyntaxId)0
+			&& bodyDirectNode(state.tree, node, SyntaxNodeKind.MEMBER_POSTFIX, 0).id == (SyntaxId)0;
+		if (!element && !lifetimeFieldReference(state, node))
+			return default;
+		node = lifetimeStrip(state, bodyFirstDirectNode(state.tree, node));
+		SemanticTypeId type = semanticResolveAlias(state.types,
+			semanticUnqualifiedType(state.types, lifetimeDescribe(state, node).type));
+		if (lifetimeTypeIs(state, type, SemanticTypeKind.POINTER) || element && lifetimeTypeIs(state, type, SemanticTypeKind.ARRAY))
+			return node;
+	}
+	return default;
+}
+
+/// Adds [stored] to what each declared local that [address] may point into holds. A local that [stored] is itself
+/// tied to is left as it is: a pointer to a local passed along with that local says nothing new about it.
+internal void lifetimeRecordThrough(SemanticBodyBindState* state, SemanticLifetimeFact address, SemanticLifetimeFact stored,
+	SyntaxNodeDescriptor target)
+{
+	if (stored.kind != SemanticLifetimeKind.SCOPED && stored.kind != SemanticLifetimeKind.UNSCOPED)
+		return;
+	for (uint index = 0; index < address.anchorCount; index++)
+	{
+		uint anchor = address.anchorAt(index, &state.anchorPool);
+		if (!semanticLifetimeAnchorIsLocal(anchor) || stored.hasAnchor(anchor, &state.anchorPool))
+			continue;
+		uint local = semanticLifetimeAnchorLocalIndex(anchor);
+		if (!lifetimeDeclaredLocal(state, local) || !lifetimeTracked(state, state.locals.at(local).type))
+			continue;
+		SemanticLocalRecord* held = state.locals.at(local);
+		lifetimeRecordLocalAssignment(state, held, target, lifetimeAddStored(state, held.lifetimeFact, stored));
+	}
 }
 
 /// Reports whether [fact] is tied to a local that ends before the declared local that [target] stores
