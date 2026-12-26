@@ -402,7 +402,7 @@ Adding `const` or `volatile` is implicit where the rest of the conversion permit
 
 Use `(scoped)`, `(unscoped(owner))` or `(escaped)` before a value to assert a [lifetime][explicit-lifetime-overrides]. Here `owner` identifies the lifetime anchor. A cast can combine this assertion with a type, as in `(escaped const char[])`. It changes the analysis of the value without extending the storage’s actual duration. The local itself takes its lifetime from the values stored in it. No local declaration, including loop, output and catch variables, can carry a lifetime annotation.
 
-A direct change of lifetime contract between concrete callable types requires `unsafe`. Such a contract can relate a hidden context, receiver, parameters and returned value. Passing a function pointer through `fn*` first erases that contract.
+A direct change of lifetime contract between concrete callable types requires `unsafe`. A callable newtype stands for its callable type here, whether the cast leaves it or arrives at it. Such a contract can relate a hidden context, receiver, parameters and returned value. Passing a function pointer through `fn*` first erases that contract.
 
 <a id="target-dependent-conversions"></a>
 
