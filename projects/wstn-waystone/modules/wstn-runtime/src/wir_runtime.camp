@@ -333,15 +333,10 @@ public struct WirRuntimeContext
 	bool callbackFailed;
 	// Whether the first native call has already bound every import of the module (see [bindRuntimeNativeImports]).
 	bool nativeImportsBound;
-	// The context whose interpreter lock this one uses: the first module of the linked program, or null for this
-	// context itself. The two fields below are read and written only there.
-	void* lockOwner;
-	// The interpreter lock: one host thread interprets at a time. The two words are a ticket lock (next ticket and
-	// ticket served); a thread releases it around every native call and, when another thread waits, every
-	// [instructionCheckInterval] instructions.
-	fixed nuint[2] interpreterLock;
-	// The host thread that holds the lock, or zero while no thread interprets.
-	nuint holderOsThread;
+	// The gate every thread that interprets in this context passes, which the modules of a linked program share, and
+	// the record that this context's callback trampolines name it by, made with the first one.
+	escaped WirRuntimeGate* gate;
+	escaped WirRuntimeCallbackOwner* callbackOwner;
 	// The thread that started the run, and the threads that native code started and that entered through a
 	// callback (a list, linked through `next`), and the thread whose state is live in the fields above (null: the
 	// primary thread).
@@ -1040,12 +1035,47 @@ WirRuntimeResult runWirRuntimeModuleCore(WirRuntimeModule* module, WirRuntimeOpt
 	return result;
 }
 
+/// Takes the interpreter lock for one debugger segment.
+/// @remarks While the program is paused the debugger keeps the lock, so no other thread runs Camp code then.
+/// @returns The calling thread's record, or null when memory is short or the program has ended.
+scoped(module) WirRuntimeThread* enterRuntimeDebugSegment(WirRuntimeModule* module, out WirRuntimeGateEntry entry)
+{
+	entry = NESTED;
+	return module.loaded ? enterRuntimeInterpreter(&module.context, out entry) : null;
+}
+
+/// Ends one debugger segment, and keeps the lock for the pause when the program stopped in it.
+void leaveRuntimeDebugSegment(WirRuntimeModule* module, WirRuntimeDebugController* debug, WirRuntimeThread* thread,
+	WirRuntimeGateEntry entry)
+{
+	if (entry != NESTED)
+		entry = readRuntimeDebugState(debug) == WIR_DEBUG_STATE_PAUSED ? WirRuntimeGateEntry.PAUSED : WirRuntimeGateEntry.LOCKED;
+	leaveRuntimeInterpreter(&module.context, thread, entry);
+}
+
 internal WirRuntimeDebugStatus startWirRuntimeDebugExecution(
 	WirRuntimeModule* module,
 	WirRuntimeDebugController* debug,
 	WirRuntimeOptions options,
 	WirRuntimeHost* host,
 	const string[] entryStrings = default,
+	within allocator)
+{
+	WirRuntimeGateEntry entry;
+	WirRuntimeThread* thread = enterRuntimeDebugSegment(module, out entry);
+	if (thread == null)
+		return module.loaded ? WirRuntimeDebugStatus.ALLOCATION_FAILED : WirRuntimeDebugStatus.INVALID_MODULE;
+	WirRuntimeDebugStatus status = startRuntimeDebugFrames(module, debug, options, host, entryStrings);
+	leaveRuntimeDebugSegment(module, debug, thread, entry);
+	return status;
+}
+
+WirRuntimeDebugStatus startRuntimeDebugFrames(
+	WirRuntimeModule* module,
+	WirRuntimeDebugController* debug,
+	WirRuntimeOptions options,
+	WirRuntimeHost* host,
+	const string[] entryStrings,
 	within allocator)
 {
 	if (!module.loaded || (entryStrings.length != 0 && options.argumentCount != 0))
@@ -1132,8 +1162,22 @@ internal WirRuntimeDebugStatus continueWirRuntimeDebugExecution(
 	WirRuntimeHost* host,
 	within allocator)
 {
-	if (!module.loaded)
-		return INVALID_MODULE;
+	WirRuntimeGateEntry entry;
+	WirRuntimeThread* thread = enterRuntimeDebugSegment(module, out entry);
+	if (thread == null)
+		return module.loaded ? WirRuntimeDebugStatus.ALLOCATION_FAILED : WirRuntimeDebugStatus.INVALID_MODULE;
+	WirRuntimeDebugStatus status = continueRuntimeDebugFrames(module, debug, mode, host);
+	leaveRuntimeDebugSegment(module, debug, thread, entry);
+	return status;
+}
+
+WirRuntimeDebugStatus continueRuntimeDebugFrames(
+	WirRuntimeModule* module,
+	WirRuntimeDebugController* debug,
+	WirRuntimeStepMode mode,
+	WirRuntimeHost* host,
+	within allocator)
+{
 	bool endsPostMortem = debug.postMortem;
 	if (!prepareRuntimeDebugResume(debug, mode))
 		return readRuntimeDebugState(debug) == WIR_DEBUG_STATE_RUNNING
@@ -1320,8 +1364,8 @@ long executeFunctionCore(WirRuntimeContext* context, WirImageView image, WirBoun
 		trapRuntime(result, image, RUNTIME_FRAME_LIMIT, functionId, 0);
 		return 0;
 	}
-	bool tookLock = false;
-	WirRuntimeThread* thread = enterRuntimeInterpreter(context, out tookLock);
+	WirRuntimeGateEntry entered;
+	WirRuntimeThread* thread = enterRuntimeInterpreter(context, out entered);
 	if (thread == null)
 	{
 		trapRuntime(result, image, RESOURCE_LIMIT, functionId, 0);
@@ -1334,7 +1378,7 @@ long executeFunctionCore(WirRuntimeContext* context, WirImageView image, WirBoun
 	finally
 	{
 		context.linkDepth = savedLinkDepth;
-		leaveRuntimeInterpreter(context, thread, tookLock);
+		leaveRuntimeInterpreter(context, thread, entered);
 	}
 	// The frames are not cleared: initializeRuntimeExecutionFrame writes every field of a frame it starts and
 	// only started frames are read, so a run (or a callback, which starts one of these per call) pays for the frames
@@ -2944,10 +2988,8 @@ void resetRuntimeContext(WirRuntimeContext* context)
 	context.functionValueBase = 0;
 	context.callbackBinding = null;
 	context.callbackFailed = false;
-	context.interpreterLock[0] = 0;
-	context.interpreterLock[1] = 0;
-	context.holderOsThread = 0;
-	context.lockOwner = null;
+	context.gate = null;
+	context.callbackOwner = null;
 	context.primaryThread = default;
 	context.foreignThreads = null;
 	context.liveThread = null;
@@ -3003,6 +3045,9 @@ bool prepareRuntimeContextTables(WirRuntimeContext* context, WirImageView image,
 				functionSlots = id + 1;
 		}
 	}
+	context.gate = createRuntimeGate();
+	if (context.gate == null)
+		return false;
 	bool jumpReady = within (allocator) context.jumpBuffers.reserve(16);
 	long[] globalStorage = new long[globalSlots];
 	long[] rodataStorage = new long[rodataSlots];
@@ -3010,6 +3055,7 @@ bool prepareRuntimeContextTables(WirRuntimeContext* context, WirImageView image,
 	if (!jumpReady || globalStorage.elements == null || rodataStorage.elements == null
 		|| functionStorage.elements == null)
 	{
+		leaveRuntimeGate(context);
 		if (functionStorage.elements != null)
 			delete functionStorage;
 		if (jumpReady)
@@ -3035,10 +3081,16 @@ bool prepareRuntimeContextTables(WirRuntimeContext* context, WirImageView image,
 }
 
 // Releases the tables prepareRuntimeContextTables allocated; safe to call more than once.
+/// @remarks It ends the program for every other thread first. Storage that a native call of such a thread may still
+/// write to is then never released.
 internal void releaseRuntimeContextTables(WirRuntimeContext* context)
 {
-	releaseRuntimeRegion(&context.stack);
-	releaseRuntimeRegion(&context.staticData);
+	if (endRuntimeThreads(context.gate))
+	{
+		releaseRuntimeRegion(&context.stack);
+		releaseRuntimeRegion(&context.staticData);
+	}
+	leaveRuntimeGate(context);
 	if (!context.tablesOwned)
 		return;
 	within (context.tableAllocator)
@@ -3895,7 +3947,9 @@ long invokeRuntimeNativeCall(
 	};
 	TargetFfiInvokeResult invocation = default;
 	TargetOperationStatus status = default;
-	// Other threads interpret while this one is in native code.
+	// Other threads interpret while this one is in native code. The program can end meanwhile, and then only the gate
+	// is still there.
+	WirRuntimeGate* gate = context.gate;
 	WirRuntimeThread* released = default;
 	if ((import.flags & WIR_IMPORT_FLAG_CALLSPEC) != 0)
 	{
@@ -3916,7 +3970,7 @@ long invokeRuntimeNativeCall(
 	}
 	if (released != null)
 	{
-		acquireRuntimeInterpreter(context, released);
+		acquireRuntimeInterpreter(gate, context, released);
 		applyForeignRuntimeTrap(context, released, result);
 		if (result != null && result.trapped)
 			return 0;
@@ -4211,10 +4265,10 @@ long runtimeFunctionValue(WirRuntimeContext* context, WirImageView image, WirBou
 	if (context.functionAddresses[id] != 0)
 		return context.functionAddresses[id];
 	nuint address = 0;
-	if (!wirRuntimeUseFunctionIdValues)
+	if (!wirRuntimeUseFunctionIdValues && ownRuntimeCallbacks(context))
 	{
 		fn* entry = (fn*)wirRuntimeCallbackEntry;
-		address = createTargetCallbackTrampoline((nuint)(void*)context, (ulong)id, (unsafe void*)entry,
+		address = createTargetCallbackTrampoline((nuint)(void*)context.callbackOwner, (ulong)id, (unsafe void*)entry,
 			runtimeCalleeStackBytes(image, module, function));
 	}
 	long value = address != 0 ? (long)address : (long)context.functionValueBase + (long)id;
@@ -4238,7 +4292,7 @@ bool runtimeResolveFunctionValue(WirRuntimeContext* context, long value, out Wir
 	ulong id = 0;
 	if (!findTargetCallbackTrampoline((nuint)value, out token, out id))
 		return false;
-	if (token != (nuint)(void*)context || id >= context.functionAddresses.length)
+	if (token != (nuint)(void*)context.callbackOwner || id >= context.functionAddresses.length)
 		return false;
 	function = (WirFunctionId)(uint)id;
 	return true;
@@ -4272,7 +4326,7 @@ bool runtimeResolveProgramFunctionValue(WirRuntimeContext* context, long value, 
 	for (uint index = 0; index < context.programModules.length; index++)
 	{
 		WirRuntimeModule* candidate = context.programModules[index].module;
-		if (candidate == null || token != (nuint)(void*)&candidate.context)
+		if (candidate == null || token != (nuint)(void*)candidate.context.callbackOwner)
 			continue;
 		if (id == 0 || id >= candidate.context.functionAddresses.length)
 			return false;
@@ -4339,35 +4393,45 @@ bool runtimeProgramIndirectCallCompatible(WirImageView consumer, WirBoundModule*
 void wirRuntimeCallbackEntry(ulong* block)
 {
 	TargetCallbackData* data = (TargetCallbackData*)(nuint)block[0];
-	WirRuntimeContext* context = (WirRuntimeContext*)(void*)data.token;
+	WirRuntimeCallbackOwner* owner = (WirRuntimeCallbackOwner*)(void*)data.token;
 	TargetFfiValue none = default;
-	if (context.callbackBinding == null)
+	// The thread may be one the interpreter did not start, and it may call after the program has ended. It passes the
+	// gate, which is never released, before it touches any interpreter state, and gets a zero result when it is closed.
+	WirRuntimeGateEntry entered;
+	if (!enterRuntimeGate(owner.gate, true, out entered))
 	{
 		writeTargetCallbackResult(block, &none);
 		return;
 	}
-	// The thread may be one the interpreter did not start: it waits for the interpreter lock before it touches
-	// any interpreter state.
-	bool tookLock = false;
-	WirRuntimeThread* thread = enterRuntimeInterpreter(context, out tookLock);
+	WirRuntimeContext* context = owner.context;
+	WirRuntimeThread* thread = context.callbackBinding == null ? null : joinRuntimeInterpreter(context);
 	if (thread == null)
 	{
+		leaveRuntimeGateEntry(owner.gate, entered);
 		writeTargetCallbackResult(block, &none);
 		return;
 	}
 	runRuntimeCallback(context, data, block, thread);
-	leaveRuntimeInterpreter(context, thread, tookLock);
+	leaveRuntimeInterpreter(context, thread, entered);
 }
 
 void runRuntimeCallback(WirRuntimeContext* context, TargetCallbackData* data, ulong* block, WirRuntimeThread* thread)
 {
 	TargetFfiValue none = default;
-	WirRuntimeCallbackBinding* binding = (WirRuntimeCallbackBinding*)context.callbackBinding;
-	if (binding == null || context.callbackFailed || runtimeCallbackSessionFailed(context))
+	if (context.callbackFailed || runtimeCallbackSessionFailed(context))
 	{
 		writeTargetCallbackResult(block, &none);
 		return;
 	}
+	// The run's binding and host end with the run, which another thread's callback can outlast.
+	WirRuntimeCallbackBinding held = *(WirRuntimeCallbackBinding*)context.callbackBinding;
+	WirRuntimeHost host = default;
+	if (held.host != null)
+	{
+		host = *held.host;
+		held.host = &host;
+	}
+	WirRuntimeCallbackBinding* binding = &held;
 	WirFunctionId function = (WirFunctionId)(uint)data.function;
 	WirRuntimeResult callbackResult = default;
 	WirFunctionTypeView signature;
@@ -4485,7 +4549,13 @@ long runRuntimeDebugCallback(WirRuntimeCallbackBinding* binding, WirFunctionId f
 			session.host, debug.frames, &debug.frameCount, debug.frameLimit, result, debug, callerDepth);
 		if (readRuntimeDebugState(debug) != WIR_DEBUG_STATE_PAUSED)
 			break;
+		// This thread keeps the lock while it is paused, so the program can end without waiting for it.
+		WirRuntimeGate* gate = entry.context.gate;
+		gate.callbackPaused = true;
 		debug.nativeWorker.pauseCallback();
+		if (runtimeGateEnded(gate))
+			parkRuntimeThread();
+		gate.callbackPaused = false;
 	}
 	while (debug.frameCount > callerDepth)
 	{

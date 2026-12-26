@@ -1,0 +1,195 @@
+requires (TEST_MODULE);
+
+namespace Wstn;
+
+requires (ARCH_X64 || ARCH_X86)
+{
+	// The callback of the module below, which a thread of the test's own calls, and how often it has called back.
+	fn int(int) gateTestCallback;
+	nuint gateTestTicks;
+	TargetThreadEntry gateTestEntry;
+
+	nuint readGateTestTicks() => atomicCompareExchange(&gateTestTicks, (nuint)0, (nuint)0);
+
+	void runGateTestThread(void* argument)
+	{
+		gateTestCallback(1);
+	}
+
+	int startGateTestThread(escaped fn int(int) callback)
+	{
+		gateTestCallback = callback;
+		gateTestEntry = { runGateTestThread, null };
+		return targetStartThread(&gateTestEntry) == 0 ? 0 : 1;
+	}
+
+	int tickGateTest()
+	{
+		atomicExchange(&gateTestTicks, readGateTestTicks() + 1);
+		return 1;
+	}
+
+	/// Waits until the other thread has called [tickGateTest] at least five more times.
+	int waitForGateTest()
+	{
+		nuint start = readGateTestTicks();
+		for (uint attempt = 0; attempt < 2000; attempt++)
+		{
+			if (readGateTestTicks() >= start + 5)
+				return 7;
+			targetThreadSleep(5);
+		}
+		return 0;
+	}
+
+	/// Reports whether the other thread runs Camp code during the next 60 milliseconds.
+	bool gateTestThreadRuns()
+	{
+		// The thread may be past the interpreter's lock already, in its last call.
+		targetThreadSleep(20);
+		nuint start = readGateTestTicks();
+		targetThreadSleep(60);
+		return readGateTestTicks() != start;
+	}
+
+	/// Emits `main(trap)`, which starts a thread in `spin`, waits for it and then returns 7 or traps. `spin` never returns.
+	WirEmitResult emitGateTestModule(out WirFunctionId entry, within allocator)
+	{
+		WirEmitter* emitter = new WirEmitter() finally delete;
+		emitter.beginModule({ true });
+		WirTypeId integer = emitter.addPrimitiveType(C_INT);
+		WirTypeId callback = emitter.addPointerType(emitter.internFunctionType(
+			integer, { integer }, CDECL, false, DATA, DATA));
+		WirFunctionId start = emitter.addFunctionPrototype(emitter.addString("start"), integer, 1);
+		emitter.setFunctionSignature(start, integer, { callback }, 0);
+		emitter.addNativeLibraryImport(emitter.addString("fixture"), emitter.addString("start"), start, CDECL);
+		WirFunctionId tick = emitter.addFunctionPrototype(emitter.addString("tick"), integer, 0);
+		emitter.setFunctionSignature(tick, integer, default, 0);
+		emitter.addNativeLibraryImport(emitter.addString("fixture"), emitter.addString("tick"), tick, CDECL);
+		WirFunctionId wait = emitter.addFunctionPrototype(emitter.addString("wait"), integer, 0);
+		emitter.setFunctionSignature(wait, integer, default, 0);
+		emitter.addNativeLibraryImport(emitter.addString("fixture"), emitter.addString("wait"), wait, CDECL);
+
+		WirFunctionId spin = emitter.addFunctionPrototype(emitter.addString("spin"), integer, 1);
+		emitter.setFunctionSignature(spin, integer, { integer }, 0);
+		WirCallsiteId tickCall = emitter.addCallsite(spin, 0, 0, integer);
+		emitter.beginFunction(spin, 2, 1);
+		emitter.setRegisterType(0, integer);
+		emitter.setRegisterType(1, integer);
+		emitter.emit(makeWirABC(CALL_D, 1, (byte)tick.raw(), (byte)tickCall.raw()));
+		emitter.emit(makeWirAsBx(BR_NONZERO, 1, -2));
+		emitter.emit(makeWirABC(RET, 1, 0, 0));
+		emitter.finishFunction();
+
+		entry = emitter.addFunctionPrototype(emitter.addString("main"), integer, 1);
+		emitter.setFunctionSignature(entry, integer, { integer }, 0);
+		WirCallsiteId startCall = emitter.addCallsite(entry, 1, 1, integer);
+		WirCallsiteId waitCall = emitter.addCallsite(entry, 0, 0, integer);
+		emitter.beginFunction(entry, 4, 1);
+		emitter.setRegisterType(0, integer);
+		emitter.setRegisterType(1, callback);
+		emitter.setRegisterType(2, integer);
+		emitter.setRegisterType(3, integer);
+		emitter.emit(makeWirABx(ADDR_FUNC, 1, (ushort)spin.raw()));
+		emitter.emit(makeWirABC(CALL_D, 2, (byte)start.raw(), (byte)startCall.raw()));
+		emitter.emit(makeWirABC(CALL_D, 3, (byte)wait.raw(), (byte)waitCall.raw()));
+		emitter.emit(makeWirAsBx(BR_ZERO, 0, 1));
+		emitter.emit(makeWirABC(TRAP, 0, 0, 0));
+		emitter.emit(makeWirABC(RET, 3, 0, 0));
+		emitter.finishFunction();
+		return emitter.finish();
+	}
+
+	// Purpose: a program ends while a thread that native code started is in Camp code. The thread never runs Camp code
+	// again, a callback that arrives later gets zero, and the next program in the process isn't disturbed. The program
+	// ends by returning, by a trap, after a debugger run, and while a debugger holds it paused.
+	@test
+	void wirRuntimeEndsProgramWhileNativeThreadIsInside(thrown Assertion*)
+	{
+		// What a sleeping thread keeps is never released, so the test allocator would call it a leak.
+		within (default)
+		{
+			WirFunctionId entry;
+			WirEmitResult image = emitGateTestModule(out entry);
+			finally delete image.bytes;
+			assert(image.succeeded());
+			WirRuntimeBindingIdentity identity = runtimeLinkTestIdentity();
+			TargetContext* target = createHostTargetContext();
+			WirRuntimeNativeBinding[] imports = {
+				{ (WirImportId)1, (fn*)startGateTestThread },
+				{ (WirImportId)2, (fn*)tickGateTest },
+				{ (WirImportId)3, (fn*)waitForGateTest },
+			};
+			WirRuntimeHost host = { .targetContext = target, .nativeBindings = imports, .strictNativeBindings = true };
+			for (uint mode = 0; mode < 4; mode++)
+			{
+				bool traps = (mode & 1) != 0;
+				WirRuntimeInstanceCreateResult created = WirRuntimeInstance.begin();
+				assert(created.succeeded());
+				WirRuntimeModuleInput[] inputs = { { "app", image.bytes, MAPPED, null, identity, entry.raw() } };
+				WirRuntimeLinkRequest request = { inputs, identity, default, makeWirHostTarget() };
+				WirRuntimeLinkResult linked = linkWirRuntimeModules(created.runtime, &request);
+				assert(linked.succeeded());
+				WirExecutionCreateResult execution = linked.program.createExecution(0);
+				assert(execution.succeeded());
+				WirRuntimeOptions options = { .entryFunctionId = entry.raw(), .maxCallDepth = 16, .argumentCount = 1 };
+				options.arguments[0] = traps ? 1 : 0;
+				WirRuntimeResult run;
+				bool paused = false;
+				if (mode < 2)
+					run = execution.execution.callWithHost(options, host);
+				else
+				{
+					WirRuntimeDebugResult stopped = execution.execution.startDebug(options, &host);
+					run = stopped.runtime;
+					paused = stopped.getPaused();
+				}
+				assert(run.trapped == traps);
+				assert(traps || run.returnValue == 7);
+				assert(paused == (mode == 3));
+				// Between runs the thread goes on; a debugger's pause stops it too.
+				assert(gateTestThreadRuns() == !paused);
+
+				assert(!linked.program.endThreads());
+				assert(!gateTestThreadRuns());
+				assert(gateTestCallback(1) == 0);
+				delete execution.execution;
+				delete linked.program;
+				delete created.runtime;
+				assert(gateTestCallback(1) == 0);
+				assert(!gateTestThreadRuns());
+			}
+			// The threads that sleep in the ended programs may still name the target, so it stays.
+		}
+	}
+
+	// Purpose: the gate gives its lock to one entry, keeps it for a debugger's pause, and lets nobody in after the end.
+	// Its process record is cleared before it is used again.
+	@test
+	void wirRuntimeGateAdmitsNobodyAfterTheEnd(within Allocator* allocator, thrown Assertion*)
+	{
+		WirRuntimeGate* gate = createRuntimeGate();
+		assert(gate != null);
+		WirRuntimeGateEntry entry;
+		assert(enterRuntimeGate(gate, false, out entry) && entry == LOCKED && runtimeGateHeld(gate));
+		WirRuntimeGateEntry nested;
+		assert(enterRuntimeGate(gate, true, out nested) && nested == NESTED);
+		leaveRuntimeGateEntry(gate, nested);
+		assert(runtimeGateHeld(gate));
+		// A debugger's pause keeps the lock, and a host thread that enters during it gives it back.
+		leaveRuntimeGateEntry(gate, PAUSED);
+		assert(!runtimeGateHeld(gate) && gate.paused);
+		assert(enterRuntimeGate(gate, false, out entry) && entry == PAUSED && !gate.paused);
+		leaveRuntimeGateEntry(gate, entry);
+		assert(gate.paused);
+		assert(endRuntimeThreads(gate) && endRuntimeThreads(gate));
+		assert(!enterRuntimeGate(gate, true, out entry) && !enterRuntimeGate(gate, false, out entry));
+		returnTargetProcessRecord((escaped void*)gate);
+		void* first = takeTargetProcessRecord();
+		void* second = takeTargetProcessRecord();
+		assert(first == (void*)gate && second != null && second != first);
+		assert(((WirRuntimeGate*)first).ended == 0);
+		returnTargetProcessRecord((escaped void*)first);
+		returnTargetProcessRecord((escaped void*)second);
+	}
+}

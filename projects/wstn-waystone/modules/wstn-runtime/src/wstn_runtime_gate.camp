@@ -1,0 +1,185 @@
+namespace Wstn;
+
+// The gate of a program: the interpreter lock, and the mark that ends the program for every other thread. A thread that
+// native code started may still be in a native call, or call back, when the program's owner releases it, so a gate is a
+// process record: it is never unmapped, and one that a callback trampoline names is never used again.
+
+/// Admits one host thread at a time to the interpreter of a program, until the program ends.
+internal struct WirRuntimeGate
+{
+	/// The interpreter lock: a ticket lock, the next ticket and the ticket served. A thread releases it around every
+	/// native call and, when another thread waits, every few instructions.
+	fixed nuint[2] interpreterLock;
+	/// The host thread that holds the lock, or zero.
+	nuint holderOsThread;
+	/// Nonzero once the program has ended. The thread that set it took the lock and never releases it.
+	nuint ended;
+	/// The threads that native code started and that are in interpreted code, or in a native call made from it.
+	uint foreignThreads;
+	/// The contexts that use this gate.
+	uint contexts;
+	/// Whether a callback trampoline names this gate.
+	bool named;
+	/// Whether a debugger that is paused keeps the lock, for whichever host thread resumes or inspects the program.
+	bool paused;
+	/// Whether the thread that holds the lock waits in a callback for the debugger to resume it.
+	bool callbackPaused;
+}
+
+/// Says what one entry into the interpreter did with the lock, so that its leave undoes it.
+internal enum WirRuntimeGateEntry
+{
+	/// The thread already held the lock and keeps it.
+	NESTED,
+	/// The entry took the lock, and the leave passes it on.
+	LOCKED,
+	/// The entry took the lock from a debugger's pause, and the leave gives it back.
+	PAUSED,
+}
+
+/// Names a context to its callback trampolines, which live as long as the process.
+internal struct WirRuntimeCallbackOwner
+{
+	escaped WirRuntimeGate* gate;
+	/// The context; read it only while the gate is held.
+	escaped WirRuntimeContext* context;
+}
+
+/// Returns a new gate for one context, or null when memory is short.
+internal escaped WirRuntimeGate* createRuntimeGate()
+{
+	WirRuntimeGate* gate = (WirRuntimeGate*)takeTargetProcessRecord();
+	if (gate != null)
+		gate.contexts = 1;
+	return (escaped WirRuntimeGate*)gate;
+}
+
+/// Gives [context] the record that its callback trampolines name; false when memory is short.
+internal bool ownRuntimeCallbacks(WirRuntimeContext* context)
+{
+	if (context.callbackOwner != null)
+		return true;
+	WirRuntimeCallbackOwner* owner = (WirRuntimeCallbackOwner*)takeTargetProcessRecord();
+	if (owner == null)
+		return false;
+	owner.gate = context.gate;
+	owner.context = (escaped WirRuntimeContext*)context;
+	context.gate.named = true;
+	context.callbackOwner = (escaped WirRuntimeCallbackOwner*)owner;
+	return true;
+}
+
+/// Makes [context] use the gate of another module of its program.
+/// @remarks A call between two modules stays on its thread, so one lock covers them all. With a lock each, a thread that
+/// waits in one module's native code would keep the lock of every module that called it.
+internal void shareRuntimeGate(WirRuntimeContext* context, WirRuntimeGate* gate)
+{
+	if (context.gate == gate)
+		return;
+	leaveRuntimeGate(context);
+	context.gate = (escaped WirRuntimeGate*)gate;
+	gate.contexts++;
+	if (context.callbackOwner != null)
+	{
+		context.callbackOwner.gate = (escaped WirRuntimeGate*)gate;
+		gate.named = true;
+	}
+}
+
+/// Ends the use of its gate by [context].
+internal void leaveRuntimeGate(WirRuntimeContext* context)
+{
+	WirRuntimeGate* gate = context.gate;
+	context.gate = null;
+	if (gate == null)
+		return;
+	gate.contexts--;
+	if (gate.contexts == 0 && !gate.named)
+		returnTargetProcessRecord((escaped void*)gate);
+}
+
+/// Reports whether the calling thread holds the lock of [gate].
+internal bool runtimeGateHeld(WirRuntimeGate* gate) => gate.holderOsThread == targetThreadId();
+
+/// Reports whether the program of [gate] has ended.
+internal bool runtimeGateEnded(WirRuntimeGate* gate) => atomicCompareExchange(&gate.ended, (nuint)0, (nuint)0) != 0;
+
+/// Waits for the lock of [gate]; false when the program has ended.
+internal bool lockRuntimeGate(WirRuntimeGate* gate)
+{
+	if (!targetTicketLockAcquireUnless(gate.interpreterLock.elements, &gate.ended))
+		return false;
+	gate.holderOsThread = targetThreadId();
+	return true;
+}
+
+/// Passes the lock of [gate] to the next thread that waits.
+internal void unlockRuntimeGate(WirRuntimeGate* gate)
+{
+	gate.holderOsThread = 0;
+	targetTicketLockRelease(gate.interpreterLock.elements);
+}
+
+/// Waits for the lock of [gate] unless the calling thread holds it.
+/// @remarks A host thread takes the lock from a debugger's pause; a callback waits until the program runs again.
+/// - callback: Whether native code calls.
+/// - entry: Receives what to pass to [leaveRuntimeGateEntry].
+/// @returns False when the program has ended.
+internal bool enterRuntimeGate(WirRuntimeGate* gate, bool callback, out WirRuntimeGateEntry entry)
+{
+	entry = NESTED;
+	if (runtimeGateEnded(gate))
+		return false;
+	if (runtimeGateHeld(gate))
+		return true;
+	if (!callback && gate.paused)
+	{
+		gate.paused = false;
+		gate.holderOsThread = targetThreadId();
+		entry = PAUSED;
+		return true;
+	}
+	if (!lockRuntimeGate(gate))
+		return false;
+	entry = LOCKED;
+	return true;
+}
+
+/// Undoes what [enterRuntimeGate] did with the lock.
+internal void leaveRuntimeGateEntry(WirRuntimeGate* gate, WirRuntimeGateEntry entry)
+{
+	if (entry == PAUSED)
+	{
+		gate.holderOsThread = 0;
+		gate.paused = true;
+	}
+	else if (entry == LOCKED)
+		unlockRuntimeGate(gate);
+}
+
+/// Ends the program of [gate] for every other thread. The owner calls this before it releases anything they use.
+/// @remarks A thread that is in interpreted code, or in a native call made from it, sleeps for good where it next needs
+/// the lock. A callback that arrives later gets a zero result. Repeated calls give the same answer.
+/// @returns False when a thread was inside, so that a native call may still write to the program's storage: that storage
+/// and the program's native libraries must stay for the life of the process.
+internal bool endRuntimeThreads(WirRuntimeGate* gate)
+{
+	if (gate == null)
+		return true;
+	if (!runtimeGateEnded(gate))
+	{
+		if (!gate.paused && !gate.callbackPaused && !runtimeGateHeld(gate))
+			targetTicketLockAcquire(gate.interpreterLock.elements);
+		gate.paused = false;
+		gate.holderOsThread = 0;
+		atomicExchange(&gate.ended, (nuint)1);
+	}
+	return gate.foreignThreads == 0 && !gate.callbackPaused;
+}
+
+/// Puts the calling thread to sleep for the life of the process.
+internal void parkRuntimeThread()
+{
+	while (true)
+		targetThreadSleep(900);
+}

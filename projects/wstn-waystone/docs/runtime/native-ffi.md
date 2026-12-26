@@ -114,8 +114,22 @@ Threads receive the lock in the order they asked for it, so a thread that keeps
 releasing and asking again cannot starve the others. A thread that native code
 started is forgotten, and its storage released, when its last callback returns.
 A trap in a callback on such a thread ends that callback with a zero result and
-ends the run of the thread that started it with the same trap. A run that ends
-does not wait for a native thread that is still inside interpreted code.
+ends the run of the thread that started it with the same trap.
+
+A run that ends does not wait for a native thread that is still inside
+interpreted code, and such a thread goes on when the host runs the program again.
+The program ends when its host releases it, whether it returned, trapped or was
+stopped. Then:
+
+- a thread inside interpreted code, or in a native call made from it, never
+  continues: it sleeps from the point where it next needs the lock until the
+  process exits;
+- a callback that arrives later returns zero and runs no interpreted code; and
+- if a thread was inside, the storage and native libraries that its native call
+  may use stay until the process exits.
+
+A debugger holds the lock while the program is paused, so the program's other
+threads stop with it.
 
 Parallel interpretation and full multithreading are not provided.
 
