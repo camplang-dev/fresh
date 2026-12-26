@@ -5406,9 +5406,12 @@ internal Wstn::WirConstExprId campWirResidualExpression(
 		return (Wstn::WirConstExprId)0;
 	fixed Wstn::WirConstExprId[16] stack = default;
 	fixed LoweringScalarType[16] stackScalar = default;
+	// The value of each entry is at least zero and at most this, or nothing is known when it is `uint.MAX`.
+	fixed uint[16] stackLimit = default;
 	uint depth = 0;
 	for (uint position = 0; position < count; position++)
 	{
+		uint limit = uint.MAX;
 		LoweringConstStep step = fragment.getResidualStep(start + position);
 		LoweringScalarType scalar = step.getScalar();
 		Wstn::WirTypeId type = campWirResolveScalarType(scalar, primitiveTypes);
@@ -5417,13 +5420,19 @@ internal Wstn::WirConstExprId campWirResidualExpression(
 		Wstn::WirConstExprId result = (Wstn::WirConstExprId)0;
 		LoweringConstStepKind kind = step.getKind();
 		if (kind == LoweringConstStepKind.LITERAL || kind == LoweringConstStepKind.BOOLEAN)
+		{
 			result = emitter.internIntLiteralExpr(type, step.getValue());
+			limit = campWirConstantLimit((ulong)step.getValue());
+		}
 		else if (kind == LoweringConstStepKind.SIZEOF)
 		{
 			uint operandId = (uint)step.getSize();
 			if (operandId == 0 || operandId > fragment.getOperandCount())
 				return (Wstn::WirConstExprId)0;
 			LoweringOperandDescriptor size = fragment.getOperand(operandId - 1);
+			// The size of `nint`, `nuint` or a pointer.
+			limit = size.getKind() == LoweringOperandKind.UNSIGNED_INTEGER ? campWirConstantLimit(size.getImmediate())
+				: size.getImmediate() >= 1 && size.getImmediate() <= 3 ? 16 : uint.MAX;
 			result = size.getKind() == LoweringOperandKind.UNSIGNED_INTEGER
 				? emitter.internIntLiteralExpr(type, (long)size.getImmediate())
 				: campWirSizeOperandExpression(size, primitiveTypes, storageTypes, emitter);
@@ -5443,14 +5452,19 @@ internal Wstn::WirConstExprId campWirResidualExpression(
 				return (Wstn::WirConstExprId)0;
 			result = emitter.declareConstant({ .kind = SELECT, .type = type, .condition = stack[depth - 3],
 				.left = stack[depth - 2], .right = stack[depth - 1] });
+			limit = stackLimit[depth - 2] > stackLimit[depth - 1] ? stackLimit[depth - 2] : stackLimit[depth - 1];
 			depth -= 3;
 		}
 		else if (kind == LoweringConstStepKind.CONVERSION)
 		{
 			if (depth < 1)
 				return (Wstn::WirConstExprId)0;
-			result = emitter.declareConstant({ .kind = CONVERT, .type = type, .left = stack[depth - 1] });
 			depth--;
+			bool fits = campWirConversionFits(stackScalar[depth], stackLimit[depth], scalar);
+			limit = fits ? stackLimit[depth] : uint.MAX;
+			// A cast keeps the low bits of a value that doesn't fit, where a `CONVERT` has to preserve the value.
+			result = fits ? emitter.declareConstant({ .kind = CONVERT, .type = type, .left = stack[depth] })
+				: campWirWrappedConstant(emitter, type, stack[depth]);
 		}
 		else if (kind == LoweringConstStepKind.UNARY)
 		{
@@ -5462,7 +5476,12 @@ internal Wstn::WirConstExprId campWirResidualExpression(
 			Wstn::WirConstExprKind unary = operation == LoweringOperationKind.NEGATE ? NEG
 				: operation == LoweringOperationKind.BITWISE_NOT ? NOT
 				: operation == LoweringOperationKind.LOGICAL_NOT ? LNOT : NONE;
+			if (operation == LoweringOperationKind.IDENTITY)
+				limit = stackLimit[depth];
 			result = operation == LoweringOperationKind.IDENTITY ? operand
+				// The least value is its own negative.
+				: unary == NEG && !campWirConstantFits(stackLimit[depth], scalar) ? campWirWrappedConstant(emitter, type,
+					emitter.declareConstant({ .kind = SUB, .left = emitter.internIntLiteralExpr(type, 0), .right = operand }))
 				: unary == NONE ? (Wstn::WirConstExprId)0
 				: emitter.declareConstant({ .kind = unary, .type = type, .left = operand });
 		}
@@ -5480,7 +5499,12 @@ internal Wstn::WirConstExprId campWirResidualExpression(
 				: operation == LoweringOperationKind.SUBTRACT ? SUB
 				: operation == LoweringOperationKind.MULTIPLY ? MUL : NONE;
 			if (arithmetic != NONE)
+			{
 				result = emitter.declareConstant({ .kind = arithmetic, .type = type, .left = left, .right = right });
+				if (arithmetic != SUB && stackLimit[depth] != uint.MAX && stackLimit[depth + 1] != uint.MAX)
+					limit = campWirConstantLimit(arithmetic == ADD ? (ulong)stackLimit[depth] + stackLimit[depth + 1]
+						: (ulong)stackLimit[depth] * stackLimit[depth + 1]);
+			}
 			else
 			{
 				Wstn::WirConstExprKind late = NONE;
@@ -5531,9 +5555,46 @@ internal Wstn::WirConstExprId campWirResidualExpression(
 			return (Wstn::WirConstExprId)0;
 		stack[depth] = result;
 		stackScalar[depth] = scalar;
+		stackLimit[depth] = limit;
 		depth++;
 	}
 	return depth == 1 ? stack[0] : (Wstn::WirConstExprId)0;
+}
+
+// The limit of the constant [value], which is `uint.MAX` for a negative or large one.
+uint campWirConstantLimit(ulong value) => value < uint.MAX ? (uint)value : uint.MAX;
+
+// Reports whether each number from zero to [limit] fits in the integer [scalar] on every target.
+bool campWirConstantFits(uint limit, LoweringScalarType scalar)
+{
+	uint width = campWirLeastWidth(scalar) - (scalar.getKind() == LoweringScalarKind.SIGNED_INTEGER ? 1 : 0);
+	return limit != uint.MAX && (width >= 32 || limit < (uint)1 << width);
+}
+
+// The width that the integer [scalar] has on each target, or the least that it can have.
+uint campWirLeastWidth(LoweringScalarType scalar) => scalar.getBoundKey() != 0 ? 8 : scalar.getNativeWidth() ? 16 : scalar.getBitWidth();
+
+// Reports whether converting a value from [source], which is at most [limit], to [target] keeps it on every target.
+bool campWirConversionFits(LoweringScalarType source, uint limit, LoweringScalarType target)
+{
+	bool isSigned = target.getKind() == LoweringScalarKind.SIGNED_INTEGER;
+	bool wasSigned = source.getKind() == LoweringScalarKind.SIGNED_INTEGER;
+	if (!isSigned && target.getKind() != LoweringScalarKind.UNSIGNED_INTEGER)
+		return true;
+	uint width = campWirLeastWidth(target);
+	if (width == 64 || source.getKind() == LoweringScalarKind.BOOL || campWirConstantFits(limit, target))
+		return true;
+	if ((wasSigned && !isSigned) || source.getBoundKey() != 0 || (!wasSigned && source.getKind() != LoweringScalarKind.UNSIGNED_INTEGER))
+		return false;
+	if (source.getNativeWidth())
+		return target.getNativeWidth() && target.getBoundKey() == 0 && wasSigned == isSigned;
+	return source.getBitWidth() < width || (source.getBitWidth() == width && wasSigned == isSigned);
+}
+
+// Builds the low bits of [value] as a number of the integer [type]: a complement of an integer type has its width.
+Wstn::WirConstExprId campWirWrappedConstant(CampWirEmitter* emitter, Wstn::WirTypeId type, Wstn::WirConstExprId value)
+{
+	return emitter.declareConstant({ .kind = NOT, .type = type, .left = emitter.declareConstant({ .kind = NOT, .type = type, .left = value }) });
 }
 
 /// Builds the typed destination path that [placed] names inside its global of type [globalType]: a node for each field
