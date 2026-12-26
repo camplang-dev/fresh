@@ -89,7 +89,7 @@ Change the parameter to `Buffer* b`. The same restriction rules out initializing
 
 ## 5.3 Class declarations
 
-A class describes objects with their own storage and identity. [Construction][construction-destination-storage] initializes an object in a chosen destination. A class instance cannot be copied by ordinary assignment or passed as an ordinary value argument. Copying a pointer to the instance gives another reference to the same object.
+A class describes objects with their own storage and identity. [Construction][construction-destination-storage] initializes an object in a chosen destination. A class instance cannot be copied by ordinary assignment, passed as an ordinary value argument or returned as a result. To hand an instance to the caller, return a pointer to it, or construct it in storage that the caller supplies through an [output destination][passing-outputs]. Copying a pointer to the instance gives another reference to the same object.
 
 A class declaration can name a base and [interfaces][class-implementations] after `:`. The following forms describe classes with instances. A [static class][static-classes] only groups members.
 
