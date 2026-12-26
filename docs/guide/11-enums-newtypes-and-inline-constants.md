@@ -191,10 +191,9 @@ export enum DifficultyLevel: ushort
 ```
 
 A native consumer can store this value in a 16-bit unsigned integer.
-The type override gives us `Difficulty`. The first member asks for
-`DIFFICULTY_EASY`, but there's a catch. The current C99 header emits
-`Difficulty_EASY` for this example. Check the actual header before
-relying on an enum member override in C.
+The type override gives us `Difficulty`. `DIFFICULTY_EASY` is the first
+member's whole C name. `HARD` has no symbol of its own, so C sees it as
+`Difficulty_HARD`.
 
 Use symbol overrides when another API already has a name for something.
 
