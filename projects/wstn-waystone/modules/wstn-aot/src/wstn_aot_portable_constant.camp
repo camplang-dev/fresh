@@ -65,6 +65,8 @@ internal struct WirAotPortableConstant
 internal WirAotPortableConstant readWirAotPortableConstant(const WirAotPortableLayouts* layouts, uint expression)
 {
 	WirAotPortableConstant value = default;
+	if (layouts.casePredicates != null)
+		expression = wirAotCaseExpression(layouts, expression);
 	if (expression == 0 || expression > layouts.expressions.entryCount())
 		return value;
 	const byte[] bytes = layouts.expressions.payload();
@@ -164,7 +166,8 @@ internal WirDiagnosticCode emitWirAotPortableConstant(WirAotTextOutput* output, 
 		}
 		WirDiagnosticCode code = requireWirAotConstantTypes(output, layouts, node, conditions, predicates, active);
 		if (code == OK && node.kind == PREDICATE)
-			code = writeWirAotPredicateConstant(output, predicates, id, (WirPredicateId)node.data, active, state.written);
+			code = writeWirAotPredicateConstant(output, predicates, id, (WirPredicateId)node.data, active,
+				state.written || output.publicHeaderGuard.length != 0);
 		else if (code == OK && !state.written && classifyWirAotConstantWrap(layouts, node.type) == 0xFF
 			&& (node.kind == NOT || node.kind == SHL))
 			code = RUNTIME_UNSUPPORTED_INSTRUCTION;
@@ -272,15 +275,21 @@ internal void writeWirAotConstantName(WirAotTextOutput* output, uint id)
 {
 	if (output.publicHeaderGuard.length != 0 && output.layouts != null)
 	{
-		// A `PREDICATE` node needs a directive, so it keeps its macro in a public header too.
-		WirAotPortableConstant node = readWirAotPortableConstant(output.layouts, id);
-		if (node.kind != PREDICATE)
+		bool holds;
+		if (wirAotCaseDecides(output.layouts, id, out holds))
 		{
-			writeAotText(output, "(");
-			writeWirAotPortableConstantBody(output, output.layouts, node);
-			writeAotText(output, ")");
+			writeAotText(output, holds ? "(int64_t)1" : "(int64_t)0");
 			return;
 		}
+		if (output.layouts.constantStates[id - 1].caseMacro != 0)
+		{
+			writeWirAotCaseMacro(output, output.layouts, id);
+			return;
+		}
+		writeAotText(output, "(");
+		writeWirAotPortableConstantBody(output, output.layouts, readWirAotPortableConstant(output.layouts, id));
+		writeAotText(output, ")");
+		return;
 	}
 	writeWirAotPublicMacro(output, "__WSTN_CE_");
 	writeAotUInt(output, id);
@@ -317,7 +326,10 @@ internal void writeWirAotPublicValue(WirAotTextOutput* output, const WirAotPorta
 	writeWirAotLayoutTypeName(output, type);
 	writeAotText(output, ")");
 	WirAotPortableConstant node = readWirAotPortableConstant(layouts, value);
-	if (node.kind == LITERAL)
+	bool holds;
+	if (wirAotCaseDecides(layouts, value, out holds))
+		writeAotText(output, holds ? "1" : "0");
+	else if (node.kind == LITERAL)
 		writeWirAotPublicNumber(output, wirAotLiteralBits(layouts, node), classifyWirAotConstantWrap(layouts, type) == 2);
 	else if (wirAotLeastConstantWidth(layouts, type) != 0
 		&& wirAotIsPlainExpression(layouts, value, wirAotIsNaturalInteger(layouts, type) ? 16 : wirAotLeastConstantWidth(layouts, type), 0))
@@ -329,6 +341,173 @@ internal void writeWirAotPublicValue(WirAotTextOutput* output, const WirAotPorta
 	else
 		writeWirAotConstantName(output, value);
 }
+
+// The condition that the truth value [value] stands for, when only predicates decide it.
+bool wirAotConstantCondition(const WirAotPortableLayouts* layouts, uint value, uint depth, out WirAotCond condition)
+{
+	WirAotPortablePredicates* predicates = layouts.casePredicates;
+	condition = default;
+	if (predicates == null || depth > WIR_AOT_CASE_DEPTH)
+		return false;
+	WirAotPortableConstant node = readWirAotPortableConstant(layouts, value);
+	if (node.kind == PREDICATE)
+	{
+		condition = predicates.evaluate((WirPredicateId)node.data);
+		return true;
+	}
+	WirAotCond left = default;
+	WirAotCond right = default;
+	if ((node.kind != LNOT && node.kind != LAND && node.kind != LOR)
+		|| !wirAotConstantCondition(layouts, node.left, depth + 1, out left))
+		return false;
+	if (node.kind == LNOT)
+		condition = predicates.not(left);
+	else if (!wirAotConstantCondition(layouts, node.right, depth + 1, out right))
+		return false;
+	else
+		condition = node.kind == LAND ? predicates.and(left, right) : predicates.or(left, right);
+	return true;
+}
+
+// Reports whether what holds where the text applies decides the truth value [value], and which it is.
+bool wirAotCaseDecides(const WirAotPortableLayouts* layouts, uint value, out bool holds)
+{
+	WirAotCond condition;
+	holds = false;
+	if (!wirAotConstantCondition(layouts, value, 0, out condition))
+		return false;
+	holds = layouts.casePredicates.implies(layouts.caseActive, condition);
+	return holds || layouts.casePredicates.implies(layouts.caseActive, layouts.casePredicates.not(condition));
+}
+
+// The expression that [value] is where the text applies: the chosen side of each choice that is decided there.
+uint wirAotCaseExpression(const WirAotPortableLayouts* layouts, uint value)
+{
+	const byte[] bytes = layouts.expressions.payload();
+	bool holds = false;
+	while (value != 0 && value <= layouts.expressions.entryCount())
+	{
+		nuint at = (nuint)(value - 1) * WIR_CONST_EXPR_RECORD_SIZE;
+		if ((WirConstExprKind)bytes[at + 4] != SELECT || !wirAotCaseDecides(layouts, readAotU32(bytes, at + 12), out holds))
+			break;
+		value = readAotU32(bytes, holds ? at + 16 : at + 20);
+	}
+	return value;
+}
+
+// Finds the first condition in [value] that is still open where the text applies.
+bool wirAotOpenCondition(const WirAotPortableLayouts* layouts, uint value, uint depth, out WirAotCond condition, out uint place)
+{
+	bool holds;
+	condition = default;
+	place = value;
+	if (depth > WIR_AOT_CASE_DEPTH || value == 0 || value > layouts.expressions.entryCount()
+		|| layouts.constantStates[value - 1].caseMacro != 0 || wirAotCaseDecides(layouts, value, out holds))
+		return false;
+	if (wirAotConstantCondition(layouts, value, 0, out condition))
+		return true;
+	WirAotPortableConstant node = readWirAotPortableConstant(layouts, value);
+	bool left;
+	bool right;
+	bool choice;
+	wirAotConstantHasOperands(node.kind, out left, out right, out choice);
+	return (choice && wirAotOpenCondition(layouts, node.data, depth + 1, out condition, out place))
+		|| (left && wirAotOpenCondition(layouts, node.left, depth + 1, out condition, out place))
+		|| (right && wirAotOpenCondition(layouts, node.right, depth + 1, out condition, out place));
+}
+
+inline uint WIR_AOT_CASE_DEPTH = 64;
+
+// Counts the cases that the open conditions of [value] make where [active] holds. Reports whether there are few enough.
+bool wirAotCountCases(WirAotPortableLayouts* layouts, uint value, WirAotCond active, uint* cases)
+{
+	WirAotCond condition = default;
+	uint place = 0;
+	for (layouts.caseActive = active; wirAotOpenCondition(layouts, value, 0, out condition, out place); layouts.caseActive = active)
+	{
+		if (!wirAotCountCases(layouts, value, layouts.casePredicates.and(active, condition), cases))
+			return false;
+		active = layouts.casePredicates.without(active, condition);
+	}
+	return ++*cases <= WIR_AOT_PUBLIC_CASE_LIMIT;
+}
+
+void writeWirAotCaseMacro(WirAotTextOutput* output, const WirAotPortableLayouts* layouts, uint value)
+{
+	writeAotText(output, { .elements = (const char*)layouts.caseName.elements, .length = layouts.caseName.length });
+	writeAotText(output, "_IF_");
+	writeAotUInt(output, layouts.constantStates[value - 1].caseMacro);
+}
+
+/// Writes the macro [name] of a public constant of [type], whose nodes were checked. A condition in [value] is a directive
+/// around the macro. A constant with many cases tests a macro of its own for each condition instead.
+internal WirDiagnosticCode writeWirAotPublicConstant(WirAotTextOutput* output, WirAotPortableLayouts* layouts,
+	WirAotPortablePredicates* predicates, const byte[] name, uint type, uint value, WirAotCond active)
+{
+	layouts.casePredicates = (escaped)predicates;
+	layouts.caseName = (escaped)name;
+	finally layouts.casePredicates = null;
+	uint cases = 0;
+	bool few = wirAotCountCases(layouts, value, active, &cases);
+	layouts.caseActive = active;
+	WirAotCond condition = default;
+	uint place = 0;
+	for (uint number = 1; !few && wirAotOpenCondition(layouts, value, 0, out condition, out place); number++)
+	{
+		writeAotText(output, "#if ");
+		writeWirAotConditionTest(output, predicates, condition, active);
+		layouts.constantStates[place - 1].caseMacro = number;
+		for (uint holds = 1;; holds--)
+		{
+			writeAotText(output, "\n#define ");
+			writeWirAotCaseMacro(output, layouts, place);
+			writeAotText(output, holds != 0 ? " ((int64_t)1)\n#else" : " ((int64_t)0)\n#endif\n");
+			if (holds == 0)
+				break;
+		}
+	}
+	WirDiagnosticCode code = writeWirAotPublicCases(output, layouts, type, value, active);
+	for (uint index = 0; !few && index < layouts.constantStates.length; index++)
+		layouts.constantStates[index].caseMacro = 0;
+	return code;
+}
+
+WirDiagnosticCode writeWirAotPublicCases(WirAotTextOutput* output, WirAotPortableLayouts* layouts, uint type, uint value,
+	WirAotCond active)
+{
+	WirAotCond condition = default;
+	uint place = 0;
+	bool opened = false;
+	for (layouts.caseActive = active; wirAotOpenCondition(layouts, value, 0, out condition, out place); layouts.caseActive = active)
+	{
+		writeAotText(output, opened ? "#elif " : "#if ");
+		writeWirAotConditionTest(output, layouts.casePredicates, condition, active);
+		writeAotText(output, "\n");
+		opened = true;
+		WirDiagnosticCode code = writeWirAotPublicCases(output, layouts, type, value,
+			layouts.casePredicates.and(active, condition));
+		if (code != OK)
+			return code;
+		active = layouts.casePredicates.without(active, condition);
+	}
+	bool decimal = classifyWirAotValue(layouts.types, type) == FLOAT;
+	if (decimal && readWirAotPortableConstant(layouts, value).kind != LITERAL)
+		return RUNTIME_UNSUPPORTED_INSTRUCTION;
+	if (opened)
+		writeAotText(output, "#else\n");
+	writeAotText(output, "#define ");
+	writeAotText(output, { .elements = (const char*)layouts.caseName.elements, .length = layouts.caseName.length });
+	writeAotText(output, " (");
+	if (decimal)
+		writeWirAotStoredValue(output, layouts, type, value);
+	else
+		writeWirAotPublicValue(output, layouts, type, value);
+	writeAotText(output, opened ? ")\n#endif\n" : ")\n");
+	return OK;
+}
+
+// The most cases that a public constant is written in.
+inline uint WIR_AOT_PUBLIC_CASE_LIMIT = 16;
 
 // The least width of the integer [type] on any target, 64 for no type, or zero for another type.
 uint wirAotLeastConstantWidth(const WirAotPortableLayouts* layouts, uint type)
