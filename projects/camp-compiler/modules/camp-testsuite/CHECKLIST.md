@@ -37,7 +37,7 @@ This is the complete ID-assigned Semantic Golden Checklist, originating in `beta
 
 Each group keeps its own checklist beside its goldens, with every ID and its history. Entries are listed as `[x]` checked or `[ ]` open; IDs are permanent.
 
-- [01. Source structure, lookup, visibility, and static containers](goldens/01-structure/CHECKLIST.md) — 70 entries, 63 checked
+- [01. Source structure, lookup, visibility, and static containers](goldens/01-structure/CHECKLIST.md) — 73 entries, 69 checked
 - [02. Availability and target-dependent language rules](goldens/02-availability/CHECKLIST.md) — 43 entries, 41 checked
 - [03. Literals, scalar expressions, constants, and nominal values](goldens/03-values/CHECKLIST.md) — 62 entries, 59 checked
 - [04. Arrays, optionals, grouped values, and expanded storage](goldens/04-storage/CHECKLIST.md) — 77 entries, 74 checked
