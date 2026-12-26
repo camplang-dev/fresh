@@ -2589,8 +2589,14 @@ void lifetimeJoinLoopStart(SemanticBodyBindState* state, SyntaxNodeDescriptor lo
 	state.gatherEnd = loop.span.start + loop.span.length;
 	state.gatherEvery = lifetimeLeavesEarly(state, loop);
 	finally { state.gatherEnd = 0; }
-	// Twice, so that a value passed on through a second local arrives too.
-	for (uint pass = 0; pass < 2; pass++)
+	// Until nothing changes, so that a value passed on through any number of locals arrives. Each pass carries it
+	// through at least one more of them, which bounds the passes.
+	SemanticLifetimeFact[] before = stackalloc SemanticLifetimeFact[state.locals.count];
+	bool changed = true;
+	for (uint pass = 0; changed && pass <= state.locals.count; pass++)
+	{
+		for (uint local = 0; local < state.locals.count; local++)
+			before[local] = state.locals.at(local).lifetimeFact;
 		for (uint index = first; index < end; index++)
 		{
 			SyntaxNodeDescriptor node = default;
@@ -2598,6 +2604,15 @@ void lifetimeJoinLoopStart(SemanticBodyBindState* state, SyntaxNodeDescriptor lo
 				continue;
 			if (node.kind == SyntaxNodeKind.DECLARATION_STATEMENT)
 				lifetimeForeseeDeclaration(state, node);
+			if (node.kind == SyntaxNodeKind.POSTFIX_EXPRESSION && lifetimeCallFillsLocal(state, node))
+			{
+				// The call gives what it puts in the local. What it would report is reported when the walk gets there.
+				uint reported = state.analysis.diagnosticCount;
+				bool failed = state.failed;
+				lifetimeCheckCall(state, node);
+				state.analysis.diagnosticCount = reported;
+				state.failed = failed;
+			}
 			if (node.kind != SyntaxNodeKind.ASSIGNMENT_EXPRESSION || bodyAssignmentIsCompound(state, node))
 				continue;
 			SyntaxNodeDescriptor left = bodyFirstDirectNode(state.tree, node);
@@ -2608,6 +2623,32 @@ void lifetimeJoinLoopStart(SemanticBodyBindState* state, SyntaxNodeDescriptor lo
 			left = lifetimeStorageTarget(state, left);
 			lifetimeRecordAssignment(state, left, lifetimeEvaluate(state, right, type, 0));
 		}
+		changed = false;
+		for (uint local = 0; local < state.locals.count && !changed; local++)
+		{
+			SemanticLifetimeFact now = state.locals.at(local).lifetimeFact;
+			SemanticLifetimeFact was = before[local];
+			changed = now.kind != was.kind || now.origin != was.origin || !lifetimeSameAnchors(state, now, was);
+		}
+	}
+}
+
+/// Reports whether [node] is a call with an `out` argument that is a local.
+bool lifetimeCallFillsLocal(SemanticBodyBindState* state, SyntaxNodeDescriptor node)
+{
+	SyntaxNodeDescriptor call = bodyDirectNode(state.tree, node, SyntaxNodeKind.CALL_POSTFIX, 0);
+	if ((uint)call.id == 0)
+		return false;
+	SyntaxNodeDescriptor list = bodyDirectNode(state.tree, call, SyntaxNodeKind.ARGUMENT_LIST, 0);
+	for (uint index = 0; (uint)list.id != 0; index++)
+	{
+		SyntaxNodeDescriptor argument = bodyDirectNode(state.tree, list, SyntaxNodeKind.ARGUMENT, index);
+		if ((uint)argument.id == 0)
+			break;
+		if (lifetimeOutLocal(state, argument) < state.locals.count)
+			return true;
+	}
+	return false;
 }
 
 /// Gives a local declared later in a loop body the fact of its initializer, which its declaration then replaces.
@@ -3162,6 +3203,17 @@ bool lifetimePointeeTarget(SemanticBodyBindState* state, SyntaxNodeDescriptor ta
 	return true;
 }
 
+/// The position that names [anchor] in a store diagnostic: 255 for the receiver, else its parameter's, or 0.
+uint lifetimeAnchorPosition(SemanticBodyBindState* state, uint anchor)
+{
+	if (anchor == SEMANTIC_LIFETIME_THIS)
+		return 255;
+	if (!semanticLifetimeAnchorIsLocal(anchor) || semanticLifetimeAnchorLocalIndex(anchor) >= state.locals.count)
+		return 0;
+	SemanticLocalRecord* local = state.locals.at(semanticLifetimeAnchorLocalIndex(anchor));
+	return local.scopeEnd == uint.MAX && !local.lambdaParameter ? local.parameterOrdinal : 0;
+}
+
 /// Reports a rejected ordinary pointer store using its parameter names; only a real source parameter gets a hint.
 bool lifetimeReportPointerStore(SemanticBodyBindState* state, SyntaxNodeDescriptor target,
 	SyntaxNodeDescriptor value, SemanticLifetimeFact fact)
@@ -3173,10 +3225,15 @@ bool lifetimeReportPointerStore(SemanticBodyBindState* state, SyntaxNodeDescript
 	diagnostic.body = state.signature.id;
 	diagnostic.location = { state.signature.document, value.span };
 	uint source = 0;
-	if (fact.anchorCount != 0 && fact.anchorAt(0, &state.anchorPool) == SEMANTIC_LIFETIME_THIS) source = 255;
-	else if (fact.anchorCount != 0 && semanticLifetimeAnchorIsLocal(fact.anchorAt(0, &state.anchorPool)))
+	// A value that follows several inputs may name the destination among them; the source to name is another one.
+	uint named = 0;
+	while (named + 1 < fact.anchorCount
+		&& lifetimeAnchorPosition(state, fact.anchorAt(named, &state.anchorPool)) == destination)
+		named++;
+	if (fact.anchorCount != 0 && fact.anchorAt(named, &state.anchorPool) == SEMANTIC_LIFETIME_THIS) source = 255;
+	else if (fact.anchorCount != 0 && semanticLifetimeAnchorIsLocal(fact.anchorAt(named, &state.anchorPool)))
 	{
-		uint index = semanticLifetimeAnchorLocalIndex(fact.anchorAt(0, &state.anchorPool));
+		uint index = semanticLifetimeAnchorLocalIndex(fact.anchorAt(named, &state.anchorPool));
 		if (index < state.locals.count)
 		{
 			SemanticLocalRecord local = *state.locals.at(index);
@@ -3203,7 +3260,8 @@ bool lifetimeReportPointerStore(SemanticBodyBindState* state, SyntaxNodeDescript
 		&& expressionHasUnaryPrefix(state.tree, stripped, SyntaxOperator.BITWISE_AND);
 	address = address || (fact.origin & ((uint)SemanticLifetimeOrigin.PARAMETER_ADDRESS
 		| (uint)SemanticLifetimeOrigin.IN_ADDRESS)) != 0;
-	if (source != 0 && source != 255 && source != destination && !address
+	// The hint would mislead for a source that was picked past the destination: the value need not come from it.
+	if (named == 0 && source != 0 && source != 255 && source != destination && !address
 		&& state.signatures.getParameter(state.signature.id, source - 1).getKind() == SemanticParameterKind.VALUE)
 		diagnostic.code = (fact.origin & (uint)SemanticLifetimeOrigin.RETAINED_ELEMENT) != 0
 			? SemanticBodyDiagnosticCode.LIFETIME_POINTER_STORE_ELEMENT : SemanticBodyDiagnosticCode.LIFETIME_POINTER_STORE;
