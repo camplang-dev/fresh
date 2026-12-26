@@ -141,7 +141,7 @@ A context-free `fn` newtype can erase to `fn*` and requires an explicit cast bac
 
 ## 2.6 Function and method references
 
-Naming a function or method without call parentheses forms a reference, even when the operation takes no arguments. A selected [function alias][configuration-function-aliases] has the selected function’s identity. An [overload family][concrete-overload-names] needs a concrete entry before it can supply a value.
+Naming a function or method without call parentheses forms a reference, even when the operation takes no arguments. A selected [function alias][configuration-function-aliases] has the selected function’s identity. An [overload family][concrete-overload-names] needs a concrete entry before it can supply a value. An instance method, or an instance extension, needs a receiver, so it is named on a value, as in `counter.add`; naming it through its type, as in `Counter.add`, is invalid whether or not it is called.
 
 ```camp
 class Counter
