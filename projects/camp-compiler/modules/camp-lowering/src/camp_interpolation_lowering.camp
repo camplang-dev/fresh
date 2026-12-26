@@ -22,6 +22,8 @@ internal struct ScalarInterpolationSegment
 	LoweringValueId source;
 	/// COPY: the number of elements. FORMATTER: the size the formatter reported.
 	LoweringValueId length;
+	/// Whether [length] is a constant.
+	bool known;
 	ScalarPreparedCapture capture;
 }
 
@@ -52,6 +54,51 @@ internal LoweringValueId scalarInterpolationAdd(
 	return scalarEmitUnmappedValue(state, block, LoweringOpcode.BINARY,
 		scalarArrayLengthType(state.shared), LoweringValueCategory.SCALAR, origin, operands, 2,
 		LoweringOperationKind.ADD);
+}
+
+/// Returns [left] plus [right] as a `nuint`, and ends the program when the sum doesn't fit in one.
+internal LoweringValueId scalarPreparedSizeAdd(ScalarBodyState* state, LoweringBlockId block, LoweringOriginId origin,
+	LoweringValueId left, LoweringValueId right)
+{
+	LoweringValueId sum = scalarInterpolationAdd(state, block, origin, left, right);
+	scalarTrapWhenLess(state, block, origin, sum, left);
+	return sum;
+}
+
+/// Returns [count] times [stride] as a `nuint`, and ends the program when the product doesn't fit in one.
+internal LoweringValueId scalarPreparedSizeMultiply(ScalarBodyState* state, LoweringBlockId block, LoweringOriginId origin,
+	LoweringValueId count, LoweringValueId stride)
+{
+	// The largest `nuint` isn't known here: a portable module runs on targets of either width.
+	LoweringValueId largest = scalarPreparedSizeBinary(state, block, origin,
+		scalarInterpolationConstant(state, block, origin, 0), scalarInterpolationConstant(state, block, origin, 1),
+		LoweringOperationKind.SUBTRACT);
+	LoweringValueId limit = scalarPreparedSizeBinary(state, block, origin, largest, stride, LoweringOperationKind.DIVIDE);
+	scalarTrapWhenLess(state, block, origin, limit, count);
+	return scalarPreparedSizeBinary(state, block, origin, count, stride, LoweringOperationKind.MULTIPLY);
+}
+
+LoweringValueId scalarPreparedSizeBinary(ScalarBodyState* state, LoweringBlockId block, LoweringOriginId origin,
+	LoweringValueId left, LoweringValueId right, LoweringOperationKind operation)
+{
+	LoweringOperandId operands = state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)left);
+	state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)right);
+	return scalarEmitUnmappedValue(state, block, LoweringOpcode.BINARY, scalarArrayLengthType(state.shared),
+		LoweringValueCategory.SCALAR, origin, operands, 2, operation);
+}
+
+void scalarTrapWhenLess(ScalarBodyState* state, LoweringBlockId block, LoweringOriginId origin, LoweringValueId left,
+	LoweringValueId right)
+{
+	LoweringOperandId compare = state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)left);
+	state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)right);
+	LoweringValueId less = scalarEmitUnmappedValue(state, block, LoweringOpcode.COMPARE,
+		state.shared.types.getPrimitive(SemanticPrimitiveKind.BOOL), LoweringValueCategory.SCALAR,
+		origin, compare, 2, LoweringOperationKind.LESS);
+	if ((uint)less == 0 || state.shared.failed)
+		return;
+	scalarEmitVoid(state, block, LoweringOpcode.TRAP_IF, origin,
+		state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)less), 1);
 }
 
 /// Returns the address of the element [offset] places into the text at [text].
@@ -149,6 +196,7 @@ internal LoweringValueId scalarLowerInterpolation(
 			segments[segmentCount].source = scalarLowerValue(state, segmentId, block);
 			segments[segmentCount].length = scalarInterpolationConstant(state, block, origin,
 				(ulong)segment.getIntegerValue());
+			segments[segmentCount].known = true;
 		}
 		else if ((segment.getKind() == SemanticExecutableValueKind.DIRECT_CALL
 				|| segment.getKind() == SemanticExecutableValueKind.INDIRECT_CALL)
@@ -164,6 +212,7 @@ internal LoweringValueId scalarLowerInterpolation(
 			segments[segmentCount].kind = ScalarInterpolationSegmentKind.CHARACTER;
 			segments[segmentCount].source = scalarLowerValue(state, segmentId, block);
 			segments[segmentCount].length = scalarInterpolationConstant(state, block, origin, 1);
+			segments[segmentCount].known = true;
 		}
 		else if (semanticInterpolationIsCountedText(state.shared.types, segment.getType()))
 		{
@@ -186,6 +235,8 @@ internal LoweringValueId scalarLowerInterpolation(
 	}
 	// Size pass: the total is the sum of every segment's contribution.
 	LoweringValueId total = scalarInterpolationConstant(state, block, origin, 0);
+	// The constant lengths fit. One that is found at run time might not.
+	bool measured = false;
 	for (uint segmentIndex = 0; segmentIndex < segmentCount && (uint)total != 0; segmentIndex++)
 	{
 		if (segments[segmentIndex].kind == ScalarInterpolationSegmentKind.FORMATTER)
@@ -208,15 +259,21 @@ internal LoweringValueId scalarLowerInterpolation(
 			if ((uint)segments[segmentIndex].length == 0 || state.shared.failed)
 				return (LoweringValueId)0;
 		}
-		total = scalarInterpolationAdd(state, block, origin, total, segments[segmentIndex].length);
+		measured = measured || !segments[segmentIndex].known;
+		total = segmentIndex == 0 || !measured
+			? scalarInterpolationAdd(state, block, origin, total, segments[segmentIndex].length)
+			: scalarPreparedSizeAdd(state, block, origin, total, segments[segmentIndex].length);
 	}
 	if ((uint)total == 0 || state.shared.failed)
 		return (LoweringValueId)0;
 	// A primitive string reserves one more element for its terminator.
 	LoweringValueId storageSize = total;
 	if (!counted)
-		storageSize = scalarInterpolationAdd(state, block, origin, total,
-			scalarInterpolationConstant(state, block, origin, 1));
+	{
+		LoweringValueId terminator = scalarInterpolationConstant(state, block, origin, 1);
+		storageSize = measured ? scalarPreparedSizeAdd(state, block, origin, total, terminator)
+			: scalarInterpolationAdd(state, block, origin, total, terminator);
+	}
 	if ((uint)storageSize == 0 || state.shared.failed)
 		return (LoweringValueId)0;
 	LoweringValueId storage = fixedTarget

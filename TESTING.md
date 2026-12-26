@@ -175,7 +175,8 @@ that can be filtered by ID.
 
 **What the output holds.**
 - `output`: a program records values only by calling the `__intrinsic_log_*` functions it declares, one line each, then
-  `ERRORLEVEL n`. Warnings come first, followed by a line `OUTPUT`.
+  `ERRORLEVEL n`. Warnings come first, followed by a line `OUTPUT`. A program that traps ends with `TRAP` and
+  `ERRORLEVEL 1`.
 - `errors`: one line per diagnostic, with its file, range, severity, message and code, then `ERRORLEVEL 1`.
 - `api` and `api export`: the module's `export` declarations (`api export`), or its `export` and `public` declarations
   (`api`), printed as Camp declarations without bodies. Each `api` golden also checks that the printed text analyzes on
