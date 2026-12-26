@@ -11,26 +11,45 @@ internal struct ProjectCTreeProvider
 	ProjectProvider* provider;
 	// The tree's full path; null when the tree that links the provider holds a copy of it instead.
 	escaped string folder;
+	// A shared library, whose tree holds what it links and has flags of its own.
+	bool shared;
+	// One of the shared libraries above holds this module. It has no tree and no link here, and is known only so that
+	// the library's own imports can be read.
+	bool held;
 }
 
-// Collects the providers [providers] links, one for each module name. Imports are resolved by name, so the first one,
-// which is nearest the root, stands for the module.
+// Collects the providers [providers] links, one for each module name, and then the modules that only the shared
+// libraries among them hold. Imports are resolved by name, so the first one, which is nearest the root, stands for the
+// module.
 internal OperationStatus collectProjectCTreeProviders(ProjectProviderSet* providers, ProjectCTreeProvider[] list,
 	uint* count)
+{
+	OperationStatus status = addProjectCTreeProviders(providers, list, count, false);
+	uint linked = *count;
+	for (uint index = 0; status == OK && index < linked; index++)
+		if (list[index].shared)
+			status = addProjectCTreeProviders(list[index].provider.dependencies, list, count, true);
+	return status;
+}
+
+OperationStatus addProjectCTreeProviders(ProjectProviderSet* providers, ProjectCTreeProvider[] list, uint* count, bool held)
 {
 	for (uint index = 0; providers != null && index < providers.visibleCount(); index++)
 	{
 		ProjectProvider* provider = providers.visibleAt(index);
 		if (provider.apiOnly || provider.apiReference || provider.metadataOnly)
 			continue;
+		bool shared = projectSharedTypeProvider(provider);
 		if (!hasProjectCTreeProvider(list[..*count], provider.name))
 		{
 			if (*count == list.length)
 				return RESOURCE_LIMIT;
-			list[*count] = { (escaped ProjectProvider*)provider, null };
+			list[*count] = { (escaped ProjectProvider*)provider, null, shared && !held, held };
 			(*count)++;
 		}
-		OperationStatus nested = collectProjectCTreeProviders(provider.dependencies, list, count);
+		if (shared && !held)
+			continue;
+		OperationStatus nested = addProjectCTreeProviders(provider.dependencies, list, count, held);
 		if (nested != OK)
 			return nested;
 	}
@@ -45,11 +64,17 @@ bool hasProjectCTreeProvider(const ProjectCTreeProvider[] list, const char[] nam
 	return false;
 }
 
+void refuseProjectCTreeFolder(const ProjectCTreeProvider* library, const char[] from, BuildResult* result, within allocator)
+{
+	const char[] reason = $"The C tree in '{from}' cannot name this folder in its build files, so it cannot link the shared library '{library.provider.name}'. Use folders on one drive whose names have only letters, digits, '.', '_' and '-'.";
+	keepProjectPublicationDetail(result, library.folder, reason);
+}
+
 // Adds the providers of [list] that [linked] selects, but not the one at [except], to [delivery]. [from] is the folder of the tree the
 // delivery writes; a provider with a tree of its own that can be named from there is referenced. The delivery borrows
 // those names from [paths], `PROJECT_C_TREE_PATH_CAPACITY` characters for each provider, until it has written the tree.
 internal OperationStatus addProjectCTreeImages(Wstn::AotDeliveryRequest* delivery, const ProjectCTreeProvider[] list,
-	ulong linked, nuint except, const char[] from, char[] paths)
+	ulong linked, nuint except, const char[] from, char[] paths, BuildResult* result, within allocator)
 {
 	for (nuint index = 0; index < list.length; index++)
 	{
@@ -60,6 +85,12 @@ internal OperationStatus addProjectCTreeImages(Wstn::AotDeliveryRequest* deliver
 		uint length = 0;
 		if (list[index].folder != null && !relativeProjectCTreePath(from, list[index].folder, path, &length))
 			length = 0;
+		// A copy would be a second library, with state of its own.
+		if (list[index].shared && length == 0)
+		{
+			refuseProjectCTreeFolder(&list[index], from, result);
+			return INVALID_ARGUMENT;
+		}
 		nuint size;
 		const byte* bytes = list[index].provider.image.getBytes(out size);
 		if (size > uint.MAX)
@@ -67,6 +98,7 @@ internal OperationStatus addProjectCTreeImages(Wstn::AotDeliveryRequest* deliver
 		Wstn::AotImageInput input = {
 			.moduleName = campNativeDeliveryText(list[index].provider.name), .bytes = bytes, .length = (uint)size,
 			.skipVerification = true, .treeDirectory = campNativeDeliveryText(path[..length]),
+			.treeShared = list[index].shared, .treeHeld = list[index].held,
 		};
 		OperationStatus status = campNativeDeliveryStatus(delivery.addImage(&input));
 		if (status != OK)
@@ -167,20 +199,27 @@ internal nuint countProjectCTreeProviderFlags(const ProjectProvider* provider, w
 	return status == OK ? access.reader.getFlagCount() : 0;
 }
 
-// Collects what the program configured: from its own configuration, and from the images of its libraries.
+// Collects what the program configured: from its own configuration, and from the images of its libraries. A shared
+// library's is all in the images, so it has no [project] here.
 internal OperationStatus collectProjectCTreeConfiguration(const Project* project, const ProjectCTreeProvider[] list,
 	ProjectCTreeConfiguration* program, within allocator)
 {
 	*program = default;
 	CampMetadataFlagInput[] built;
 	char[] text;
-	if (!collectCompilationMetadataFlags(project.configuration, project.graph, default, default, out built, out text))
+	if (project == null)
+	{
+		built = default;
+		text = default;
+	}
+	else if (!collectCompilationMetadataFlags(project.configuration, project.graph, default, default, out built, out text))
 		return RESOURCE_LIMIT;
 	program.built = (escaped)built;
 	program.text = (escaped)text;
 	nuint capacity = built.length;
 	foreach (const ProjectCTreeProvider item in list)
-		capacity += countProjectCTreeProviderFlags(item.provider);
+		if (!item.shared && !item.held)
+			capacity += countProjectCTreeProviderFlags(item.provider);
 	program.known.flags = new Wstn::AotDeliveryFlag[capacity + 1];
 	if (program.known.flags.elements == null)
 		return RESOURCE_LIMIT;
@@ -188,7 +227,8 @@ internal OperationStatus collectProjectCTreeConfiguration(const Project* project
 		addProjectCTreeFlag(&program.known, row.name, row.defaultFormula, row.configuredFormula,
 			(row.traits & CAMP_FLAGS_FOLDED) != 0, (row.traits & CAMP_FLAGS_FIXED) != 0);
 	foreach (const ProjectCTreeProvider item in list)
-		addProjectCTreeProviderFlags(&program.known, item.provider);
+		if (!item.shared && !item.held)
+			addProjectCTreeProviderFlags(&program.known, item.provider);
 	// The rows are in the order of the configuration's flags.
 	for (uint index = 0; index < (uint)built.length; index++)
 	{
@@ -203,6 +243,8 @@ internal OperationStatus collectProjectCTreeConfiguration(const Project* project
 	}
 	foreach (const ProjectCTreeProvider item in list)
 	{
+		if (item.shared || item.held)
+			continue;
 		CampMetadataAccess access;
 		OperationStatus status = openCampMetadataAccess(projectCTreeFlagImage(item.provider), false, out access, false);
 		finally access.release();
@@ -431,7 +473,9 @@ escaped string projectProviderCTreeFolder(const ProjectProvider* provider, const
 		if (above == null)
 			return null;
 		// The exported view of a shared library is another image than the module's own, so its tree stands apart.
-		string folder = new $"{above}/c99{leaf[3..]}{suffix[..suffixLength]}/{provider.name}";
+		// So does that of a package's image, which is the same one however the package is linked.
+		const char[] view = projectSharedTypeProvider(provider) ? "_shared" : leaf[3..];
+		string folder = new $"{above}/c99{view}{suffix[..suffixLength]}/{provider.name}";
 		if (folder != null && canWriteProjectCTree(folder))
 			return folder;
 		delete folder;
@@ -443,7 +487,8 @@ escaped string projectProviderCTreeFolder(const ProjectProvider* provider, const
 	hash.finish(out digest);
 	fixed char[64] identity;
 	copyCampNativeDigestHex(&digest, identity[..]);
-	return new $"{root}/cache/{provider.name}-{identity[..16]}/c99/{provider.name}";
+	const char[] kind = projectSharedTypeProvider(provider) ? "c99_shared" : "c99";
+	return new $"{root}/cache/{provider.name}-{identity[..16]}/{kind}/{provider.name}";
 }
 
 bool canWriteProjectCTree(const char[] folder, within allocator)
@@ -477,9 +522,15 @@ internal OperationStatus publishProjectCTreeProviders(const Project* project, Pr
 	if (collected != OK)
 		return collected;
 	// A tree names the others by where they are, so every folder comes first.
+	ProjectCTreeConfiguration* none = new ProjectCTreeConfiguration() finally delete;
+	if (none == null)
+		return RESOURCE_LIMIT;
+	*none = default;
 	for (nuint index = 0; index < list.length; index++)
 	{
-		list[index].folder = projectProviderCTreeFolder(list[index].provider, root, program);
+		if (list[index].held)
+			continue;
+		list[index].folder = projectProviderCTreeFolder(list[index].provider, root, list[index].shared ? none : program);
 		if (list[index].folder == null)
 			return RESOURCE_LIMIT;
 	}
@@ -504,6 +555,16 @@ internal OperationStatus publishProjectCTreeProviders(const Project* project, Pr
 	{
 		if (projectRequestCancelled(cancellation))
 			return CANCELLED;
+		if (list[index].held)
+			continue;
+		if (list[index].shared)
+		{
+			OperationStatus own = publishProjectSharedCTree(project, list[index].provider, list[index].folder, root, rootParent,
+				sourceLines, receiptHeader, result, cancellation);
+			if (own != OK)
+				return own;
+			continue;
+		}
 		OperationStatus status = publishProjectProviderCTree(project, list, index, images[..], rootParent, ansi, sourceLines,
 			receiptHeader, program, &whole, result, cancellation);
 		if (status != OK)
@@ -531,10 +592,143 @@ OperationStatus selectProjectCTreeTargets(const Project* project, const ProjectC
 	return campNativeDeliveryStatus((*whole).selectTargets());
 }
 
-bool leafIsShared(const ProjectProvider* provider, within allocator)
+OperationStatus holdProjectCTreeFolder(const char[] parent, const char[] rootParent, out FileHandle lock, within allocator)
 {
-	string parent = buildFileParentPath(provider.path) finally delete;
-	return parent != null && buildFileName(parent).compareTo("wir_shared") == 0;
+	lock = (FileHandle)(nint)-1;
+	string lockPath = new $"{parent}/.camp-c99.lock" finally delete;
+	if (lockPath == null)
+		return RESOURCE_LIMIT;
+	// Modules of one project share a folder with the tree being built, whose lock is already held.
+	return parent.compareTo(rootParent, configured(OS_WINDOWS)) == 0 || tryHoldBuildCache(lockPath, out lock) ? OK : BUSY;
+}
+
+// The shared libraries of [list] that [linked] selects. A public header includes theirs for their types.
+internal scoped(headers) const Wstn::AotDeliveryText[] selectProjectCTreeHeaders(const ProjectCTreeProvider[] list, ulong linked,
+	Wstn::AotDeliveryText[] headers)
+{
+	nuint count = 0;
+	for (nuint index = 0; index < list.length; index++)
+		if (list[index].shared && (linked & ((ulong)1 << (int)index)) != 0)
+			headers[count++] = (escaped)campNativeDeliveryText(list[index].provider.name);
+	return headers[..count];
+}
+
+// Writes the C tree of the shared library [provider] into [folder], as a build of the library alone would: it holds its
+// own copy of every static module it links, configured as the library configures it.
+OperationStatus publishProjectSharedCTree(const Project* project, ProjectProvider* provider, string folder, const char[] root,
+	const char[] rootParent, bool sourceLines, const char[] receiptHeader, BuildResult* result, CancellationToken* cancellation,
+	within allocator)
+{
+	const char[] name = provider.name;
+	ProjectCTreeProvider[] list = new ProjectCTreeProvider[PROJECT_C_TREE_IMAGE_CAPACITY] finally delete;
+	if (list.elements == null)
+		return RESOURCE_LIMIT;
+	uint count = 0;
+	finally
+	{
+		for (uint index = 0; index < count; index++)
+			delete list[index].folder;
+	}
+	OperationStatus status = collectProjectCTreeProviders(provider.dependencies, list, &count);
+	if (status != OK)
+		return status;
+	ProjectCTreeConfiguration* none = new ProjectCTreeConfiguration() finally delete;
+	if (none == null)
+		return RESOURCE_LIMIT;
+	*none = default;
+	Wstn::Sha256* hash = Wstn::Sha256.begin() finally delete;
+	if (hash == null)
+		return RESOURCE_LIMIT;
+	appendProjectBuildText(hash, "shared library");
+	appendProjectBuildText(hash, name);
+	appendProjectBuildNumber(hash, provider.ansiCharacters ? 1 : 0);
+	nuint length;
+	const byte* bytes = provider.image.getBytes(out length);
+	appendProjectBuildNumber(hash, length);
+	hash.append(bytes, length);
+	for (uint index = 0; index < count; index++)
+	{
+		if (projectRequestCancelled(cancellation))
+			return CANCELLED;
+		appendProjectBuildNumber(hash, list[index].shared ? 1 : list[index].held ? 2 : 0);
+		bytes = list[index].provider.image.getBytes(out length);
+		appendProjectBuildNumber(hash, length);
+		hash.append(bytes, length);
+		if (!list[index].shared)
+			continue;
+		list[index].folder = projectProviderCTreeFolder(list[index].provider, root, none);
+		if (list[index].folder == null)
+			return RESOURCE_LIMIT;
+		status = publishProjectSharedCTree(project, list[index].provider, list[index].folder, root, rootParent, sourceLines,
+			receiptHeader, result, cancellation);
+		if (status != OK)
+			return status;
+	}
+	Wstn::Sha256Digest digest;
+	hash.finish(out digest);
+	fixed char[64] fingerprint;
+	copyCampNativeDigestHex(&digest, fingerprint[..]);
+	string parent = buildFileParentPath(folder) finally delete;
+	if (parent == null)
+		return RESOURCE_LIMIT;
+	IoError error = default;
+	FileSystem.createDirectory(parent, true, catch error);
+	if (error != default)
+	{
+		result.fileError = error;
+		return FAILED;
+	}
+	FileHandle lock;
+	status = holdProjectCTreeFolder(parent, rootParent, out lock);
+	finally { lock.close(); }
+	if (status != OK)
+		return status;
+	if (reuseProjectCTree(folder, fingerprint[..], receiptHeader))
+		return OK;
+	Wstn::AotDeliveryRequest* delivery = Wstn::AotDeliveryRequest.begin() finally delete;
+	if (delivery == null)
+		return RESOURCE_LIMIT;
+	status = addProjectNativeImage(delivery, name, provider.image);
+	if (status != OK)
+		return status;
+	char[] paths = new char[(nuint)count * PROJECT_C_TREE_PATH_CAPACITY + 1] finally delete;
+	Wstn::AotDeliveryText[] headers = new Wstn::AotDeliveryText[count + 1] finally delete;
+	if (paths.elements == null || headers.elements == null)
+		return RESOURCE_LIMIT;
+	status = addProjectCTreeImages(delivery, list[..count], ulong.MAX, count, folder, paths, result);
+	if (status != OK)
+		return status;
+	// The library's own image comes last here, which is all that the configuration needs of the order.
+	if (count == list.length)
+		return RESOURCE_LIMIT;
+	list[count] = { (escaped ProjectProvider*)provider, null };
+	ProjectCTreeConfiguration* program = new ProjectCTreeConfiguration() finally delete;
+	if (program == null)
+		return RESOURCE_LIMIT;
+	status = collectProjectCTreeConfiguration(null, list[..count + 1], program);
+	finally delete program.built;
+	finally delete program.text;
+	finally delete program.known.flags;
+	if (status != OK)
+		return status;
+	ProjectCTreeFlags flags = default;
+	flags.flags = new Wstn::AotDeliveryFlag[(nuint)program.known.count * 2 + 1];
+	finally delete flags.flags;
+	if (flags.flags.elements == null)
+		return RESOURCE_LIMIT;
+	for (uint index = 0; index <= count; index++)
+		if (!list[index].shared && !list[index].held)
+			addProjectCTreeProviderFlags(&flags, list[index].provider);
+	applyProjectCTreeConfiguration(&flags, program);
+	addProjectCTreeCharacterChoice(&flags);
+	Wstn::AotDeliveryOptions options = { .artifact = Wstn::TargetAotArtifactKind.SHARED_LIBRARY,
+		.name = campNativeDeliveryText(name), .flags = flags.flags[..flags.count], .sourceLines = sourceLines,
+		.ansiCharacters = provider.ansiCharacters };
+	options.publicHeaderModules = selectProjectCTreeHeaders(list[..count], ulong.MAX, headers);
+	delivery.setCatalog(project.core.borrowWaystoneCatalog());
+	delivery.setOptions(&options);
+	return replaceProjectCTree(delivery, result, folder, parent, fingerprint[..], receiptHeader, cancellation,
+		keepIdentical: true);
 }
 
 OperationStatus publishProjectProviderCTree(const Project* project, const ProjectCTreeProvider[] list, nuint at,
@@ -575,14 +769,11 @@ OperationStatus publishProjectProviderCTree(const Project* project, const Projec
 		result.fileError = error;
 		return FAILED;
 	}
-	string lockPath = new $"{parent}/.camp-c99.lock" finally delete;
-	if (lockPath == null)
-		return RESOURCE_LIMIT;
-	// Modules of one project share a folder with the tree being built, whose lock is already held.
-	FileHandle lock = (FileHandle)(nint)-1;
+	FileHandle lock;
+	OperationStatus held = holdProjectCTreeFolder(parent, rootParent, out lock);
 	finally { lock.close(); }
-	if (parent.compareTo(rootParent, configured(OS_WINDOWS)) != 0 && !tryHoldBuildCache(lockPath, out lock))
-		return BUSY;
+	if (held != OK)
+		return held;
 	if (reuseProjectCTree(folder, fingerprint[..], receiptHeader))
 		return OK;
 
@@ -602,14 +793,14 @@ OperationStatus publishProjectProviderCTree(const Project* project, const Projec
 	if (paths.elements == null)
 		return RESOURCE_LIMIT;
 	// Only what the provider imports: its tree is the same in whatever program it is part of.
-	status = addProjectCTreeImages(delivery, list, (*whole).linkedImages((uint)at), at, folder, paths);
+	status = addProjectCTreeImages(delivery, list, (*whole).linkedImages((uint)at), at, folder, paths, result);
 	if (status != OK)
 		return status;
 	ProjectCTreeFlags flags = default;
 	nuint capacity = 0;
 	ulong linked = (*whole).linkedImages((uint)at) | (ulong)1 << (int)at;
 	for (nuint index = 0; index < list.length; index++)
-		if ((linked & ((ulong)1 << (int)index)) != 0)
+		if (!list[index].shared && !list[index].held && (linked & ((ulong)1 << (int)index)) != 0)
 			capacity += countProjectCTreeProviderFlags(list[index].provider);
 	capacity += program.known.count + 1;
 	flags.flags = new Wstn::AotDeliveryFlag[capacity];
@@ -617,14 +808,17 @@ OperationStatus publishProjectProviderCTree(const Project* project, const Projec
 	if (flags.flags.elements == null)
 		return RESOURCE_LIMIT;
 	for (nuint index = 0; index < list.length; index++)
-		if ((linked & ((ulong)1 << (int)index)) != 0)
+		if (!list[index].shared && !list[index].held && (linked & ((ulong)1 << (int)index)) != 0)
 			addProjectCTreeProviderFlags(&flags, list[index].provider);
 	applyProjectCTreeConfiguration(&flags, program);
 	addProjectCTreeCharacterChoice(&flags);
 	Wstn::AotDeliveryOptions options = { .artifact = Wstn::TargetAotArtifactKind.STATIC_LIBRARY,
 		.name = campNativeDeliveryText(name), .flags = flags.flags[..flags.count],
-		.sourceLines = sourceLines, .publicHeaderProvided = leafIsShared(list[at].provider),
-		.ansiCharacters = ansi };
+		.sourceLines = sourceLines, .ansiCharacters = ansi };
+	Wstn::AotDeliveryText[] headers = new Wstn::AotDeliveryText[list.length] finally delete;
+	if (headers.elements == null)
+		return RESOURCE_LIMIT;
+	options.publicHeaderModules = selectProjectCTreeHeaders(list, linked, headers);
 	delivery.setCatalog(project.core.borrowWaystoneCatalog());
 	delivery.setOptions(&options);
 	delivery.useTargetsOf(*whole);

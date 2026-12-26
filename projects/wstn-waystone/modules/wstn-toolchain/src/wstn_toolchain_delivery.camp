@@ -26,7 +26,7 @@ public enum ToolchainDeliveryStatus: uint
 	INVALID_FACT,
 }
 
-/// A delivered provider tree that builds a static library.
+/// A delivered provider tree, which builds a static library, or a shared one when [shared] is set.
 public struct ToolchainDeliveryDependency
 {
 	/// The directory of the provider's build files, with `/`, relative to the tree's. It may lead up out of the tree
@@ -34,6 +34,8 @@ public struct ToolchainDeliveryDependency
 	TargetAotText directory;
 	/// The base name used by the provider's build files.
 	TargetAotText name;
+	/// The tree builds a shared library, which has its own providers and flags and which the result finds at run time.
+	bool shared;
 }
 
 /// How a generated C tree treats one declared build flag.
@@ -76,7 +78,8 @@ public struct ToolchainFlag
 /// - targets: The built-in target names the tree is meant for.
 /// - dependencies: Static provider trees built with the root and linked into an executable or shared library, in link
 ///   order (each consumer before its providers). A static library holds only its own objects: a consumer links the
-///   providers' archives itself. Each tree has its own build files with no dependencies.
+///   providers' archives itself. Each tree has its own build files with no dependencies. A `shared` dependency is a
+///   shared library's tree, which builds its own providers and takes none of this build's flags.
 /// - facts: The facts that differ among the targets. Each target's `settings.h` defines every one as 1 or 0, under
 ///   [factPrefix], along with the target's own macro.
 /// - factTargets: For each fact, the targets it holds on: bit `i` stands for `targets[i]`.
@@ -425,12 +428,53 @@ void putDeliveryObject(ToolchainDelivery* delivery, TargetAotText source, const 
 	delivery.put(extension);
 }
 
+uint countDeliveryDependencies(const ToolchainDeliveryRequest* request, bool shared)
+{
+	uint count = 0;
+	for (uint index = 0; index < request.dependencyCount; index++)
+		if (request.dependencies[index].shared == shared)
+			count++;
+	return count;
+}
+
+// What a link takes of the dependency: its archive, or a shared library's own file and on Windows its import library.
 void putDeliveryArchive(ToolchainDelivery* delivery, ToolchainDeliveryDependency dependency, bool windows)
 {
 	delivery.putPath(dependency.directory, windows);
 	delivery.put(windows ? "\\build\\" : "/build/lib");
 	delivery.putText(dependency.name);
-	delivery.put(windows ? ".lib" : ".a");
+	delivery.put(windows ? ".lib" : dependency.shared ? ".$(SHARED_EXT)" : ".a");
+}
+
+void putDeliveryArchives(ToolchainDelivery* delivery, const ToolchainDeliveryRequest* request, bool shared)
+{
+	for (uint index = 0; index < request.dependencyCount; index++)
+	{
+		if (request.dependencies[index].shared != shared)
+			continue;
+		delivery.put(" ");
+		putDeliveryArchive(delivery, request.dependencies[index], false);
+	}
+	delivery.endLine();
+}
+
+// Where the result looks for its shared libraries: beside itself first, and then where their trees build them.
+void writeDeliveryLibraryPaths(ToolchainDelivery* delivery, const ToolchainDeliveryRequest* request, const char[] origin)
+{
+	delivery.put("SHARED_PATHS = '-Wl,-rpath,");
+	delivery.put(origin);
+	delivery.put("'");
+	for (uint index = 0; index < request.dependencyCount; index++)
+	{
+		if (!request.dependencies[index].shared)
+			continue;
+		delivery.put(" '-Wl,-rpath,");
+		delivery.put(origin);
+		delivery.put("/../");
+		delivery.putText(request.dependencies[index].directory);
+		delivery.put("/build'");
+	}
+	delivery.endLine();
 }
 
 void writeDeliveryMakeDependencies(ToolchainDelivery* delivery, const ToolchainDeliveryRequest* request)
@@ -443,10 +487,24 @@ void writeDeliveryMakeDependencies(ToolchainDelivery* delivery, const ToolchainD
 	{
 		ToolchainDeliveryDependency dependency = request.dependencies[index];
 		putDeliveryArchive(delivery, dependency, false);
-		delivery.line(": force-dependency-build");
+		delivery.put(": force-dependency-build");
+		if (dependency.shared)
+		{
+			// Two of them may build a third, so one follows the other.
+			for (uint earlier = index; earlier != 0; earlier--)
+				if (request.dependencies[earlier - 1].shared)
+				{
+					delivery.put(" | ");
+					putDeliveryArchive(delivery, request.dependencies[earlier - 1], false);
+					break;
+				}
+		}
+		delivery.endLine();
 		delivery.put("\t$(MAKE) -C ");
 		delivery.putText(dependency.directory);
-		delivery.line(" PIC=\"$(PIC)\" TARGET=\"$(TARGET)\" WSTN_NO_PROVIDERS=1");
+		// A shared library is built as it is on its own: this build's flags and variant are not its.
+		delivery.line(dependency.shared ? " TARGET=\"$(TARGET)\" FLAGS= VARIANT= PIC=-fPIC WSTN_NO_PROVIDERS="
+			: " PIC=\"$(PIC)\" TARGET=\"$(TARGET)\" WSTN_NO_PROVIDERS=1");
 	}
 }
 
@@ -484,7 +542,9 @@ void writeDeliveryRuntimeFlags(ToolchainDelivery* delivery, const TargetAotText[
 void writeDeliveryMakefile(ToolchainDelivery* delivery, const ToolchainDeliveryRequest* request)
 {
 	bool shared = request.artifactKind == SHARED_LIBRARY;
-	bool hasDependencies = request.dependencyCount != 0;
+	bool linked = request.artifactKind != STATIC_LIBRARY;
+	bool hasArchives = countDeliveryDependencies(request, false) != 0;
+	bool hasShared = countDeliveryDependencies(request, true) != 0;
 	delivery.beginFile(false);
 	delivery.line("# Generated by Waystone. Build with GNU make; see README.md.");
 	delivery.put("NAME = ");
@@ -505,11 +565,20 @@ void writeDeliveryMakefile(ToolchainDelivery* delivery, const ToolchainDeliveryR
 	delivery.line("SHARED_EXT = dylib");
 	delivery.line("ARCHIVE = libtool -static -D -o");
 	delivery.line("STRIP_FLAGS ?= -Wl,-dead_strip");
+	// A shared library exports what it declares, and nothing of the archives it holds.
+	if (shared && hasArchives)
+		delivery.line("LINKED_ARCHIVES = $(foreach archive,$(PROVIDER_ARCHIVES),-Wl,-load_hidden,$(archive))");
+	if (linked && hasShared)
+		writeDeliveryLibraryPaths(delivery, request, "@loader_path");
 	delivery.line("else");
-	delivery.line("SHARED_FLAGS = -shared");
+	delivery.line(shared ? "SHARED_FLAGS = -shared -Wl,-soname,lib$(NAME).$(SHARED_EXT)" : "SHARED_FLAGS = -shared");
 	delivery.line("SHARED_EXT = so");
 	delivery.line("ARCHIVE = $(AR) rcsD");
 	delivery.line("STRIP_FLAGS ?= -Wl,--gc-sections");
+	if (shared && hasArchives)
+		delivery.line("LINKED_ARCHIVES = -Wl,--exclude-libs,ALL $(PROVIDER_ARCHIVES)");
+	if (linked && hasShared)
+		writeDeliveryLibraryPaths(delivery, request, "$$ORIGIN");
 	delivery.line("endif");
 	if (request.runtimeSearchDirectories.length != 0 && request.artifactKind != STATIC_LIBRARY)
 	{
@@ -531,6 +600,8 @@ void writeDeliveryMakefile(ToolchainDelivery* delivery, const ToolchainDeliveryR
 		delivery.line("PIC = -fPIC");
 	else
 		delivery.line("PIC =");
+	if (shared)
+		delivery.line("VISIBILITY = -fvisibility=hidden");
 	delivery.put("OBJECTS =");
 	for (uint index = 0; index < request.sourceCount; index++)
 	{
@@ -538,23 +609,26 @@ void writeDeliveryMakefile(ToolchainDelivery* delivery, const ToolchainDeliveryR
 		putDeliveryObject(delivery, request.sources[index], ".o");
 	}
 	delivery.endLine();
-	if (hasDependencies)
+	if (hasArchives)
 	{
 		delivery.put("PROVIDER_ARCHIVES =");
-		for (uint index = 0; index < request.dependencyCount; index++)
-		{
-			delivery.put(" ");
-			putDeliveryArchive(delivery, request.dependencies[index], false);
-		}
-		delivery.endLine();
-		// The tree that builds this library builds its providers too. Building them again here would run each as often
-		// as there are paths to it, and at the same time in one folder.
-		if (request.artifactKind == STATIC_LIBRARY)
-		{
-			delivery.line("ifdef WSTN_NO_PROVIDERS");
+		putDeliveryArchives(delivery, request, false);
+	}
+	if (hasShared)
+	{
+		delivery.put("SHARED_LIBRARIES =");
+		putDeliveryArchives(delivery, request, true);
+	}
+	// The tree that builds this library builds its providers too. Building them again here would run each as often
+	// as there are paths to it, and at the same time in one folder.
+	if (!linked && request.dependencyCount != 0)
+	{
+		delivery.line("ifdef WSTN_NO_PROVIDERS");
+		if (hasArchives)
 			delivery.line("PROVIDER_ARCHIVES =");
-			delivery.line("endif");
-		}
+		if (hasShared)
+			delivery.line("SHARED_LIBRARIES =");
+		delivery.line("endif");
 	}
 	if (request.artifactKind == EXECUTABLE)
 		delivery.line("OUTPUT = build/$(NAME)");
@@ -567,7 +641,12 @@ void writeDeliveryMakefile(ToolchainDelivery* delivery, const ToolchainDeliveryR
 	bool settlesHeader = request.publicHeaderPath.length != 0 && !request.publicHeaderSettled;
 	delivery.line(settlesHeader ? "all: $(OUTPUT) build/$(NAME).h" : "all: $(OUTPUT)");
 	delivery.endLine();
-	delivery.line(hasDependencies ? "$(OUTPUT): $(OBJECTS) $(PROVIDER_ARCHIVES)" : "$(OUTPUT): $(OBJECTS)");
+	delivery.put("$(OUTPUT): $(OBJECTS)");
+	if (hasArchives)
+		delivery.put(" $(PROVIDER_ARCHIVES)");
+	if (hasShared)
+		delivery.put(" $(SHARED_LIBRARIES)");
+	delivery.endLine();
 	if (request.artifactKind == STATIC_LIBRARY)
 	{
 		// The archive holds this module's objects only; the providers' archives stay their own files.
@@ -580,11 +659,15 @@ void writeDeliveryMakefile(ToolchainDelivery* delivery, const ToolchainDeliveryR
 		if (shared)
 			delivery.put(" $(SHARED_FLAGS)");
 		delivery.put(" $(STRIP_FLAGS) $(LDFLAGS)");
+		if (hasShared)
+			delivery.put(" $(SHARED_PATHS)");
 		if (request.runtimeSearchDirectories.length != 0)
 			delivery.put(" $(WSTN_RUNTIME_PATH_FLAGS)");
 		delivery.put(" $(OBJECTS) -o $@");
-		if (hasDependencies)
-			delivery.put(" $(PROVIDER_ARCHIVES)");
+		if (hasArchives)
+			delivery.put(shared ? " $(LINKED_ARCHIVES)" : " $(PROVIDER_ARCHIVES)");
+		if (hasShared)
+			delivery.put(" $(SHARED_LIBRARIES)");
 		delivery.line(" $(LDLIBS)");
 	}
 	writeDeliveryMakeDependencies(delivery, request);
@@ -640,7 +723,9 @@ void writeDeliveryMakefile(ToolchainDelivery* delivery, const ToolchainDeliveryR
 		delivery.put(" build/settings.h");
 		delivery.endLine();
 		delivery.line("\t@mkdir -p build");
-		delivery.put("\t$(CC) $(STDFLAGS) $(CFLAGS) $(SECTION_FLAGS) $(PIC) -include build/settings.h $(INCLUDES) -c ");
+		delivery.put(request.artifactKind == SHARED_LIBRARY ? "\t$(CC) $(STDFLAGS) $(CFLAGS) $(SECTION_FLAGS) $(PIC) $(VISIBILITY)"
+			: "\t$(CC) $(STDFLAGS) $(CFLAGS) $(SECTION_FLAGS) $(PIC)");
+		delivery.put(" -include build/settings.h $(INCLUDES) -c ");
 		delivery.putText(request.sources[index]);
 		delivery.put(" -o ");
 		putDeliveryObject(delivery, request.sources[index], ".o");
@@ -656,7 +741,7 @@ void writeDeliveryMakefile(ToolchainDelivery* delivery, const ToolchainDeliveryR
 	{
 		delivery.put("\t$(MAKE) -C ");
 		delivery.putText(request.dependencies[index].directory);
-		delivery.line(" clean WSTN_NO_PROVIDERS=1");
+		delivery.line(request.dependencies[index].shared ? " clean WSTN_NO_PROVIDERS=" : " clean WSTN_NO_PROVIDERS=1");
 	}
 	if (guarded)
 		delivery.line("endif");
@@ -1013,6 +1098,8 @@ void writeDeliveryBatch(ToolchainDelivery* delivery, const ToolchainDeliveryRequ
 		}
 		for (uint index = 0; index < request.dependencyCount; index++)
 		{
+			if (request.dependencies[index].shared)
+				continue;
 			delivery.put("call \"");
 			delivery.putPath(request.dependencies[index].directory, true);
 			delivery.put(countDeliveryFlags(request) != 0 ? "\\build.bat\" TARGET=%TARGET% FLAGS=\"%WSTN_FLAGS%\""
@@ -1021,6 +1108,16 @@ void writeDeliveryBatch(ToolchainDelivery* delivery, const ToolchainDeliveryRequ
 			delivery.line("if errorlevel 1 goto failed");
 		}
 		delivery.line("set WSTN_NO_PROVIDERS=");
+		// A shared library is built as it is on its own: this build's flags and variant are not its.
+		for (uint index = 0; index < request.dependencyCount; index++)
+		{
+			if (!request.dependencies[index].shared)
+				continue;
+			delivery.put("call \"");
+			delivery.putPath(request.dependencies[index].directory, true);
+			delivery.line("\\build.bat\" TARGET=%TARGET%");
+			delivery.line("if errorlevel 1 goto failed");
+		}
 		if (request.artifactKind == STATIC_LIBRARY)
 			delivery.line(":providers_built");
 	}
@@ -1088,6 +1185,16 @@ void writeDeliveryBatch(ToolchainDelivery* delivery, const ToolchainDeliveryRequ
 		delivery.line(".lib");
 		delivery.line("if errorlevel 1 goto failed");
 	}
+	// Windows looks for a program's libraries beside it. Each folder holds those its own library needs as well.
+	for (uint index = 0; request.artifactKind != STATIC_LIBRARY && index < request.dependencyCount; index++)
+	{
+		if (!request.dependencies[index].shared)
+			continue;
+		delivery.put("copy /y \"");
+		delivery.putPath(request.dependencies[index].directory, true);
+		delivery.line("\\build\\*.dll\" build\\ > nul");
+		delivery.line("if errorlevel 1 goto failed");
+	}
 	bool settlesHeader = request.publicHeaderPath.length != 0 && !request.publicHeaderSettled;
 	if (settlesHeader)
 	{
@@ -1137,6 +1244,32 @@ void writeDeliveryBatchArchives(ToolchainDelivery* delivery, const ToolchainDeli
 	}
 }
 
+void writeDeliveryReadmeLibraries(ToolchainDelivery* delivery, const ToolchainDeliveryRequest* request, bool shared)
+{
+	for (uint index = 0; index < request.dependencyCount; index++)
+	{
+		ToolchainDeliveryDependency dependency = request.dependencies[index];
+		if (dependency.shared != shared)
+			continue;
+		delivery.put("- `");
+		if (shared)
+		{
+			delivery.putText(dependency.directory);
+			delivery.put("/build/lib");
+			delivery.putText(dependency.name);
+			delivery.put(".so`, or `.dylib` on macOS");
+		}
+		else
+		{
+			putDeliveryArchive(delivery, dependency, false);
+			delivery.put("`");
+		}
+		delivery.put(" (`");
+		putDeliveryArchive(delivery, dependency, true);
+		delivery.line("` on Windows)");
+	}
+}
+
 void writeDeliveryReadme(ToolchainDelivery* delivery, const ToolchainDeliveryRequest* request)
 {
 	delivery.beginFile(false);
@@ -1155,21 +1288,27 @@ void writeDeliveryReadme(ToolchainDelivery* delivery, const ToolchainDeliveryReq
 	delivery.line("  source as C11 in C mode. The result is in `build\\`.");
 	if (request.dependencyCount != 0)
 	{
-		delivery.endLine();
-		delivery.line("Both build commands also build the static libraries in their provider directories.");
+		if (countDeliveryDependencies(request, false) != 0)
+		{
+			delivery.endLine();
+			delivery.line("Both build commands also build the static libraries in their provider directories.");
+		}
 		if (request.artifactKind == STATIC_LIBRARY)
 		{
 			delivery.line("The archive holds only this module's code. A C program that links it also links each provider's");
 			delivery.line("archive, after this one and in this order:");
 			delivery.endLine();
-			for (uint index = 0; index < request.dependencyCount; index++)
-			{
-				delivery.put("- `");
-				putDeliveryArchive(delivery, request.dependencies[index], false);
-				delivery.put("` (`");
-				putDeliveryArchive(delivery, request.dependencies[index], true);
-				delivery.line("` on Windows)");
-			}
+			writeDeliveryReadmeLibraries(delivery, request, false);
+		}
+		if (countDeliveryDependencies(request, true) != 0)
+		{
+			delivery.endLine();
+			delivery.line("Both build commands also build these shared libraries, each with its own flags, and link to them:");
+			delivery.endLine();
+			writeDeliveryReadmeLibraries(delivery, request, true);
+			delivery.endLine();
+			delivery.line("On Linux and macOS the result finds each one beside itself or in its folder. On Windows");
+			delivery.line("`build.bat` copies their DLLs into `build\\`.");
 		}
 	}
 	delivery.endLine();
