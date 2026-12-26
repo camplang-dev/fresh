@@ -1,0 +1,294 @@
+namespace Camp;
+
+/// One method table or interface slot in static storage: the field, reached by a path, that holds the address of [table].
+internal struct ScalarDispatchSlot
+{
+	LoweringGlobalId table;
+	uint pathStart;
+	uint pathCount;
+}
+
+internal inline uint SCALAR_DISPATCH_PATH_CAPACITY = 32;
+
+/// Where the tables of an object go: into the object at [object], by code in [block], or into static storage, as [slots].
+internal struct ScalarDispatchTarget
+{
+	LoweringBlockId block;
+	LoweringOriginId origin;
+	LoweringValueId object;
+	Table<ScalarDispatchSlot>* slots;
+	// The path to the object in static storage.
+	fixed LoweringStaticPathStep[SCALAR_DISPATCH_PATH_CAPACITY] path;
+	uint depth;
+}
+
+/// Reports whether storage of [type] holds a method table or an interface slot: a class with one, a class with a field of
+/// such a class, or a fixed array of them. No other storage can hold a class.
+internal bool scalarStorageHasDispatch(ScalarLoweringState* state, SemanticTypeId type)
+{
+	type = scalarUnqualifiedType(state, type);
+	SemanticTypeDescriptor descriptor = state.types.getType(type);
+	if (descriptor.getKind() == SemanticTypeKind.FIXED_ARRAY)
+		return scalarStorageHasDispatch(state, descriptor.relatedType);
+	if (!scalarIsClassObject(state, type))
+		return false;
+	SemanticTypeId declared = scalarAggregateStorageType(state, type);
+	if (state.types.getType(declared).externStorage || state.types.getType(declared).shadowStorage)
+		return false;
+	if (scalarVirtualSlotCount(state, declared) != 0)
+		return true;
+	for (uint depth = 0; depth < 32 && !declared.isNone(); depth++)
+	{
+		for (uint index = 0; index < state.types.getFieldCount(); index++)
+		{
+			SemanticFieldDescriptor field = state.types.getField(index);
+			if (field.getOwner() == declared && !field.isStaticMember()
+				&& (field.isInterfaceSlot() || scalarStorageHasDispatch(state, field.getType())))
+				return true;
+		}
+		if (!semanticClassInheritsBaseFields(state.types, declared))
+			return false;
+		declared = scalarAggregateStorageType(state, state.types.getBaseClass(declared));
+	}
+	return false;
+}
+
+/// Points the zeroed objects in the storage [type] at [address] at the tables of their classes. No constructor runs.
+internal bool scalarInstallDispatch(ScalarLoweringState* state, SemanticSignatureId body, LoweringBlockId block,
+	LoweringOriginId origin, SemanticTypeId type, LoweringValueId address)
+{
+	if (!scalarStorageHasDispatch(state, type))
+		return !state.failed;
+	type = scalarUnqualifiedType(state, type);
+	if (state.types.getType(type).getKind() != SemanticTypeKind.FIXED_ARRAY)
+		return scalarBuildVirtualDispatchTableCore(state, body, block, origin, scalarAggregateStorageType(state, type), address);
+	// The target can decide the length, so it comes from the two sizes.
+	SemanticTypeId element = state.types.getType(type).relatedType;
+	LoweringValueId whole = scalarDispatchNumber(state, body, block, origin, scalarAppendSizeOperand(state, type));
+	LoweringValueId stride = scalarDispatchNumber(state, body, block, origin, scalarAppendSizeOperand(state, element));
+	if ((uint)whole == 0 || (uint)stride == 0 || state.failed)
+		return false;
+	LoweringOperandId sizes = state.builder.appendOperand(LoweringOperandKind.VALUE, (uint)whole);
+	state.builder.appendOperand(LoweringOperandKind.VALUE, (uint)stride);
+	LoweringValueId count = scalarAppendWrapperValue(state, body, block, origin, LoweringOpcode.BINARY,
+		LoweringOperationKind.DIVIDE, state.types.getPrimitive(SemanticPrimitiveKind.NUINT), LoweringValueCategory.SCALAR, sizes, 2);
+	return (uint)count != 0 && scalarInstallArrayDispatch(state, body, block, origin, element, address, count);
+}
+
+LoweringValueId scalarDispatchNumber(ScalarLoweringState* state, SemanticSignatureId body, LoweringBlockId block,
+	LoweringOriginId origin, LoweringOperandId operand)
+	=> scalarAppendWrapperValue(state, body, block, origin, LoweringOpcode.CONSTANT, LoweringOperationKind.NONE,
+		state.types.getPrimitive(SemanticPrimitiveKind.NUINT), LoweringValueCategory.SCALAR, operand, 1);
+
+/// Does the same for [count] elements of the type [element] at [array], in a loop.
+internal bool scalarInstallArrayDispatch(ScalarLoweringState* state, SemanticSignatureId body, LoweringBlockId block,
+	LoweringOriginId origin, SemanticTypeId element, LoweringValueId array, LoweringValueId count)
+{
+	if (!scalarStorageHasDispatch(state, element))
+		return !state.failed;
+	LoweringBuilder* builder = state.builder;
+	SemanticTypeId number = state.types.getPrimitive(SemanticPrimitiveKind.NUINT);
+	SemanticTypeId flag = state.types.getPrimitive(SemanticPrimitiveKind.BOOL);
+	SemanticTypeCreateResult pointer = state.types.expansionPointer(state.types.getVoid());
+	LoweringScalarType numberScalar = default;
+	if (!pointer.succeeded() || !scalarClassifyType(state, number, out numberScalar))
+	{
+		scalarFail(state, UNSUPPORTED_OPERATION, body);
+		return false;
+	}
+	LoweringBodyId owner = builder.getBlock((uint)builder.resolveBlock(block) - 1).getBody();
+	LoweringBlockId test = builder.appendBlock(owner, 0, 0);
+	LoweringBlockId work = builder.appendBlock(owner, 0, 0);
+	LoweringBlockId done = builder.appendBlock(owner, 0, 0);
+	// Values that the loop needs again are kept in locals, which last across its blocks.
+	LoweringLocalId start = scalarDispatchLocal(state, body, block, origin, pointer.type,
+		scalarTargetPointer(state, LoweringScalarKind.POINTER), array);
+	LoweringLocalId limit = scalarDispatchLocal(state, body, block, origin, number, numberScalar, count);
+	LoweringValueId zero = scalarDispatchNumber(state, body, block, origin,
+		builder.appendOperand(LoweringOperandKind.UNSIGNED_INTEGER, 0, 0));
+	LoweringLocalId position = scalarDispatchLocal(state, body, block, origin, number, numberScalar, zero);
+	if ((uint)test == 0 || (uint)work == 0 || (uint)done == 0 || (uint)start == 0 || (uint)limit == 0 || (uint)position == 0)
+	{
+		scalarFail(state, CAPACITY_EXCEEDED, body);
+		return false;
+	}
+	// The blocks of a body are one contiguous run.
+	LoweringBodyDescriptor blocks = builder.getBody((uint)owner - 1);
+	if (blocks.getFirstBlock() + blocks.getBlockCount() - 1 != builder.getBlockCount())
+	{
+		scalarFail(state, UNSUPPORTED_OPERATION, body);
+		return false;
+	}
+	if (!scalarAppendWrapperBranch(state, body, block, test, origin))
+		return false;
+	builder.setBlockContinuation(block, done);
+
+	LoweringValueId index = scalarDispatchLoad(state, body, test, origin, position, number);
+	LoweringValueId end = scalarDispatchLoad(state, body, test, origin, limit, number);
+	LoweringOperandId compared = builder.appendOperand(LoweringOperandKind.VALUE, (uint)index);
+	builder.appendOperand(LoweringOperandKind.VALUE, (uint)end);
+	LoweringValueId more = scalarAppendWrapperValue(state, body, test, origin, LoweringOpcode.COMPARE,
+		LoweringOperationKind.LESS, flag, LoweringValueCategory.SCALAR, compared, 2);
+	if ((uint)more == 0 || !scalarAppendWrapperConditionalBranch(state, body, test, more, work, done, origin))
+		return false;
+
+	LoweringValueId at = scalarDispatchLoad(state, body, work, origin, position, number);
+	LoweringOperandId place = builder.appendOperand(LoweringOperandKind.VALUE,
+		(uint)scalarDispatchLoad(state, body, work, origin, start, pointer.type));
+	builder.appendOperand(LoweringOperandKind.VALUE, (uint)at);
+	scalarAppendSizeOperand(state, element);
+	LoweringValueId object = scalarAppendWrapperValue(state, body, work, origin, LoweringOpcode.ELEMENT_LOAD,
+		LoweringOperationKind.NONE, scalarUnqualifiedType(state, element), LoweringValueCategory.ADDRESS, place, 3);
+	if ((uint)object == 0 || !scalarInstallDispatch(state, body, work, origin, element, object))
+		return false;
+	LoweringValueId current = scalarDispatchLoad(state, body, work, origin, position, number);
+	LoweringValueId one = scalarDispatchNumber(state, body, work, origin,
+		builder.appendOperand(LoweringOperandKind.UNSIGNED_INTEGER, 0, 1));
+	LoweringOperandId added = builder.appendOperand(LoweringOperandKind.VALUE, (uint)current);
+	builder.appendOperand(LoweringOperandKind.VALUE, (uint)one);
+	LoweringValueId next = scalarAppendWrapperValue(state, body, work, origin, LoweringOpcode.BINARY,
+		LoweringOperationKind.ADD, number, LoweringValueCategory.SCALAR, added, 2);
+	return (uint)next != 0 && scalarDispatchStore(state, body, work, origin, position, next)
+		&& scalarAppendWrapperBranch(state, body, work, test, origin);
+}
+
+/// Appends a local of [type] to the body of [block] that starts as [value].
+LoweringLocalId scalarDispatchLocal(ScalarLoweringState* state, SemanticSignatureId body, LoweringBlockId block,
+	LoweringOriginId origin, SemanticTypeId type, LoweringScalarType scalar, LoweringValueId value)
+{
+	LoweringBuilder* builder = state.builder;
+	LoweringLocalId local = (uint)value == 0 ? (LoweringLocalId)0 : builder.appendLocal(
+		builder.getBlock((uint)builder.resolveBlock(block) - 1).getBody(), type, scalar, (SymbolId)0,
+		LoweringValueCategory.LOCAL, origin, builder.getLocalCount());
+	return (uint)local != 0 && scalarDispatchStore(state, body, block, origin, local, value) ? local : (LoweringLocalId)0;
+}
+
+bool scalarDispatchStore(ScalarLoweringState* state, SemanticSignatureId body, LoweringBlockId block,
+	LoweringOriginId origin, LoweringLocalId local, LoweringValueId value)
+{
+	LoweringOperandId store = state.builder.appendOperand(LoweringOperandKind.LOCAL, (uint)local);
+	state.builder.appendOperand(LoweringOperandKind.VALUE, (uint)value);
+	return scalarAppendWrapperVoid(state, body, block, origin, LoweringOpcode.STORE, store, 2);
+}
+
+LoweringValueId scalarDispatchLoad(ScalarLoweringState* state, SemanticSignatureId body, LoweringBlockId block,
+	LoweringOriginId origin, LoweringLocalId local, SemanticTypeId type)
+	=> scalarAppendWrapperValue(state, body, block, origin, LoweringOpcode.LOAD, LoweringOperationKind.NONE, type,
+		LoweringValueCategory.LOCAL, state.builder.appendOperand(LoweringOperandKind.LOCAL, (uint)local), 1);
+
+/// Starts the storage of [global], of the type [type], with the addresses of the tables that its objects need.
+internal bool scalarPlaceStaticDispatch(ScalarLoweringState* state, SemanticSignatureId body, LoweringGlobalId global,
+	SemanticTypeId type)
+{
+	if (!scalarStorageHasDispatch(state, type))
+		return !state.failed;
+	Table<ScalarDispatchSlot> slots = default;
+	finally { within (state.allocator) slots.release(); }
+	ScalarDispatchTarget target = { .slots = &slots };
+	if (!scalarCollectDispatch(state, body, type, &target))
+		return false;
+	// The tables are globals of their own, so the steps of this one follow only now, as one run.
+	uint first = 0;
+	for (uint index = 0; index < slots.count; index++)
+	{
+		LoweringStaticInit step = { .kind = LoweringStaticInitKind.GLOBAL_ADDRESS, .target = slots.at(index).table,
+			.pathStart = slots.at(index).pathStart, .pathCount = slots.at(index).pathCount };
+		uint place = 0;
+		if (!state.builder.appendStaticInit(step, out place))
+		{
+			scalarFail(state, CAPACITY_EXCEEDED, body);
+			return false;
+		}
+		if (index == 0)
+			first = place;
+	}
+	return state.builder.setGlobalStaticInits(global, first, slots.count);
+}
+
+internal bool scalarCollectDispatch(ScalarLoweringState* state, SemanticSignatureId body, SemanticTypeId type,
+	ScalarDispatchTarget* target)
+{
+	if (!scalarStorageHasDispatch(state, type))
+		return !state.failed;
+	type = scalarUnqualifiedType(state, type);
+	if (state.types.getType(type).getKind() != SemanticTypeKind.FIXED_ARRAY)
+		return scalarPointAtTables(state, body, scalarAggregateStorageType(state, type), target);
+	LoweringStorageId storage = scalarDescribedStorage(state, type);
+	if ((uint)storage == 0 || target.depth == SCALAR_DISPATCH_PATH_CAPACITY)
+	{
+		if (!state.failed)
+			scalarFail(state, CAPACITY_EXCEEDED, body);
+		return false;
+	}
+	LoweringStorageDescriptor described = state.builder.getStorage((uint)storage - 1);
+	// Static storage holds its tables from the start, so the number of elements has to be known here.
+	if (described.isLateCount())
+	{
+		scalarFail(state, UNSUPPORTED_OPERATION, body, scalarSignatureLocation(state.signatures, body),
+			LoweringDiagnosticDetail.UNSUPPORTED_TYPE);
+		return false;
+	}
+	SemanticTypeId element = state.types.getType(type).relatedType;
+	uint depth = target.depth++;
+	for (uint index = 0; index < described.getElementCount(); index++)
+	{
+		target.path[depth] = { .storage = storage, .index = index };
+		if (!scalarCollectDispatch(state, body, element, target))
+			return false;
+	}
+	target.depth = depth;
+	return true;
+}
+
+/// Points [field] of the object that [target] is at, at the table [table] of the contract or class [contract].
+internal bool scalarPlaceTable(ScalarLoweringState* state, SemanticSignatureId body, ScalarDispatchTarget* target,
+	LoweringGlobalId table, LoweringFieldId field, SemanticTypeId contract)
+{
+	if (target.slots == null)
+	{
+		LoweringValueId address = scalarInterfaceTableAddress(state, body, target.block, target.origin, contract, table);
+		if ((uint)address == 0)
+			return false;
+		LoweringOperandId store = state.builder.appendOperand(LoweringOperandKind.VALUE, (uint)target.object);
+		state.builder.appendOperand(LoweringOperandKind.VALUE, (uint)address);
+		state.builder.appendOperand(LoweringOperandKind.FIELD, (uint)field);
+		return scalarAppendWrapperVoid(state, body, target.block, target.origin, LoweringOpcode.FIELD_STORE, store, 3);
+	}
+	ScalarDispatchSlot slot = { .table = table, .pathCount = target.depth + 1 };
+	bool kept = (uint)table != 0;
+	for (uint step = 0; step <= target.depth && kept; step++)
+	{
+		uint place = 0;
+		kept = state.builder.appendStaticPathStep(step == target.depth ? { .field = field } : target.path[step], out place);
+		if (step == 0)
+			slot.pathStart = place;
+	}
+	if (kept)
+		within (state.allocator) kept = target.slots.append(slot);
+	if (!kept && !state.failed)
+		scalarFail(state, CAPACITY_EXCEEDED, body);
+	return kept;
+}
+
+/// Does the same for the objects inside [field], of the type [type], of the object that [target] is at.
+internal bool scalarPlaceNestedTables(ScalarLoweringState* state, SemanticSignatureId body, ScalarDispatchTarget* target,
+	LoweringFieldId field, SemanticTypeId type)
+{
+	if (target.slots == null)
+	{
+		LoweringOperandId place = state.builder.appendOperand(LoweringOperandKind.VALUE, (uint)target.object);
+		state.builder.appendOperand(LoweringOperandKind.FIELD, (uint)field);
+		LoweringValueId address = scalarAppendWrapperValue(state, body, target.block, target.origin, LoweringOpcode.ADDRESS_OF,
+			LoweringOperationKind.NONE, scalarUnqualifiedType(state, type), LoweringValueCategory.ADDRESS, place, 2);
+		return (uint)address != 0 && scalarInstallDispatch(state, body, target.block, target.origin, type, address);
+	}
+	if (target.depth == SCALAR_DISPATCH_PATH_CAPACITY)
+	{
+		scalarFail(state, CAPACITY_EXCEEDED, body);
+		return false;
+	}
+	target.path[target.depth++] = { .field = field };
+	bool placed = scalarCollectDispatch(state, body, type, target);
+	target.depth--;
+	return placed;
+}
