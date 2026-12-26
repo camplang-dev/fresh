@@ -12,10 +12,14 @@ public struct WirAotDeliveryRequest
 	WirAotPortableCOptions options;
 	/// The base name for the root build's artifact.
 	TargetAotText name;
-	/// Optional library header path inside the C tree; empty uses include/<name>.h.
-	TargetAotText publicHeaderPath;
-	/// The caller supplies the canonical header separately; build instructions still name publicHeaderPath.
-	/// Skips header emission. An empty publicHeaderPath also omits it from delivery instructions.
+	/// Writes a library's C header at `include/<name>.h`, settled for the one selected target and the values of the
+	/// flags. Otherwise the tree holds `api/<name>.h.in` and `api/<name>.settings.c`, from which its own build writes the
+	/// same header to `build/<name>.h`.
+	bool settledHeader;
+	/// The flags of a settled header, as the options of a tree that is not settled have them. Such a tree may leave the
+	/// flags out of its own options, which makes each a constant of its code; the header names them all the same.
+	const ToolchainFlag[] headerFlags;
+	/// Leaves the header out: its library's own tree has it.
 	bool publicHeaderProvided;
 	/// Loader search directories for the root artifact's generated Unix build.
 	const TargetAotText[] runtimeSearchDirectories;
@@ -42,16 +46,17 @@ struct AotDeliveryTree
 	uint sourceTextUsed;
 }
 
-struct AotDeliveryHeader
+// The text of a header while it is written.
+struct AotDeliveryHeaderText
 {
 	AotDeliveryTree* tree;
-	TargetAotText path;
+	List<char>* text;
 }
 
 /// Streams the original C files and portable build files through [writer].
 /// @remarks Each provider has its own tree and static archive. The root builds an executable or shared library
-/// with those archives; a root static library holds only its own image. A root library includes its standalone
-/// C header at `include/<name>.h`. A failed result requires the caller to discard any staged files.
+/// with those archives; a root static library holds only its own image. A root library includes its C header, as
+/// [WirAotDeliveryRequest.settledHeader] tells. A failed result requires the caller to discard any staged files.
 /// No compiler, linker, or file system is used by this function.
 public WirAotStreamResult streamWirAotDelivery(const WirAotDeliveryRequest* request, const WirAotTreeWriter* writer,
 	within Allocator* allocator)
@@ -172,18 +177,17 @@ WirAotStreamResult streamAotDeliveryTree(const WirAotDeliveryRequest* request, c
 	fixed char[TOOLCHAIN_TREE_PATH_CAPACITY] headerPath;
 	TargetAotText publicHeader = default;
 	WirAotPortableCOptions headerOptions = options;
-	if (tree.directory.length == 0 && (!request.publicHeaderProvided || request.publicHeaderPath.length != 0)
+	if (request.settledHeader)
+		headerOptions.flags = request.headerFlags;
+	if (tree.directory.length == 0 && !request.publicHeaderProvided
 		&& (options.artifactKind == STATIC_LIBRARY || options.artifactKind == SHARED_LIBRARY))
 	{
 		uint length = 0;
-		if (name.bytes == null || !appendWirAotSpelling(headerPath[..], &length, "include/")
+		if (name.bytes == null || !appendWirAotSpelling(headerPath[..], &length, request.settledHeader ? "include/" : "api/")
 			|| !appendWirAotSpelling(headerPath[..], &length, { .elements = name.bytes, .length = name.length })
-			|| !appendWirAotSpelling(headerPath[..], &length, ".h"))
+			|| !appendWirAotSpelling(headerPath[..], &length, request.settledHeader ? ".h" : ".h.in"))
 			return { INVALID_REQUEST };
 		publicHeader = { &headerPath[0], length };
-		if (request.publicHeaderPath.length != 0)
-			publicHeader = request.publicHeaderPath;
-
 	}
 	fixed char[WIR_AOT_PREFIX_CAPACITY] factPrefix = default;
 	uint factPrefixLength = makeWirAotConditionPrefix(inputs[0].moduleName, options.name, factPrefix[..]);
@@ -203,6 +207,7 @@ WirAotStreamResult streamAotDeliveryTree(const WirAotDeliveryRequest* request, c
 		.flagCount = (uint)options.flags.length,
 		.factPrefix = { &factPrefix[0], factPrefixLength },
 		.publicHeaderPath = publicHeader,
+		.publicHeaderSettled = request.settledHeader,
 		.unicodeCharacters = request.targets.unicodeCharacters(),
 		.runtimeSearchDirectories = tree.directory.length == 0 ? request.runtimeSearchDirectories : default,
 	};
@@ -212,10 +217,10 @@ WirAotStreamResult streamAotDeliveryTree(const WirAotDeliveryRequest* request, c
 		return { RESOURCE_LIMIT };
 	if (generated.status != ToolchainDeliveryStatus.OK)
 		return { INVALID_REQUEST };
-	if (publicHeader.length != 0 && !request.publicHeaderProvided)
+	if (publicHeader.length != 0)
 	{
-		AotDeliveryHeader header = { tree, publicHeader };
-		WirAotStreamResult headerResult = streamAotDeliveryPublicHeader(request, inputs, headerOptions, name, &header);
+		WirAotStreamResult headerResult = streamAotDeliveryPublicHeader(request, inputs, headerOptions, name, tree,
+			publicHeader, { &factPrefix[0], factPrefixLength });
 		if (headerResult.status != OK)
 			return headerResult;
 	}
@@ -242,25 +247,129 @@ WirAotStreamResult streamAotDeliveryTree(const WirAotDeliveryRequest* request, c
 	return streamed;
 }
 
+// Writes the library's header to [path]: settled, or as the neutral text and the file that settles it.
 WirAotStreamResult streamAotDeliveryPublicHeader(const WirAotDeliveryRequest* request, const WirAotPortableInput[] inputs,
-	WirAotPortableCOptions options, TargetAotText name, AotDeliveryHeader* header, within allocator)
+	WirAotPortableCOptions options, TargetAotText name, AotDeliveryTree* tree, TargetAotText path, TargetAotText factPrefix,
+	within allocator)
 {
-	TargetAotChunkWriter writer = { header, (TargetAotWriteChunk)(fn*)writeAotDeliveryHeader,
-		(TargetAotPoll)(fn*)pollAotDeliveryHeader };
 	WirAotDeliveryRequest selected = *request;
 	selected.images = inputs;
 	selected.options = options;
 	selected.name = name;
-	return streamWirAotDeliveryPublicHeader(&selected, &writer);
+	WirAotHeaderSettings* settings = new WirAotHeaderSettings() finally delete;
+	List<char>* text = new List<char>() finally delete;
+	if (settings == null || text == null)
+		return { RESOURCE_LIMIT };
+	*settings = default;
+	// What the text tests is known at its end, and a settled header says it first.
+	AotDeliveryHeaderText held = { tree, text };
+	TargetAotChunkWriter writer = { &held, (TargetAotWriteChunk)(fn*)holdAotDeliveryText,
+		(TargetAotPoll)(fn*)pollAotDeliveryText };
+	WirAotStreamResult result = streamWirAotDeliveryHeaderText(&selected, &writer, settings);
+	if (result.status != OK)
+		return result;
+	if (settings.overflow)
+		return { RESOURCE_LIMIT };
+	List<char>* before = new List<char>() finally delete;
+	List<char>* after = new List<char>() finally delete;
+	if (before == null || after == null)
+		return { RESOURCE_LIMIT };
+	if (request.settledHeader)
+		settleAotDeliveryHeader(settings, factPrefix, before, after);
+	result.status = writeAotDeliveryList(tree, path, before);
+	if (result.status == OK)
+		result.status = writeAotDeliveryList(tree, path, text);
+	if (result.status == OK)
+		result.status = writeAotDeliveryList(tree, path, after);
+	if (result.status != OK || request.settledHeader)
+		return result;
+	fixed char[TOOLCHAIN_TREE_PATH_CAPACITY] settingsPath;
+	uint length = 0;
+	// The neutral text is `api/<name>.h.in`.
+	if (!appendWirAotSpelling(settingsPath[..], &length, { .elements = path.bytes, .length = path.length - 5 })
+		|| !appendWirAotSpelling(settingsPath[..], &length, ".settings.c"))
+		return { INVALID_REQUEST };
+	writeAotDeliveryHeaderSettings(settings, factPrefix, before);
+	result.status = writeAotDeliveryList(tree, { &settingsPath[0], length }, before);
+	return result;
+}
+
+// Writes the definitions of what the header tests, for the one selected target, and the end that takes the flags' away.
+void settleAotDeliveryHeader(const WirAotHeaderSettings* settings, TargetAotText factPrefix, List<char>* before, List<char>* after,
+	within allocator)
+{
+	for (uint index = 0; index < settings.count; index++)
+	{
+		addAotDeliveryText(before, "#define ");
+		addAotDeliverySetting(settings, index, factPrefix, before);
+		addAotDeliveryText(before, (settings.on[index] & 1) != 0 ? " 1\n" : " 0\n");
+		if (!settings.flags[index])
+			continue;
+		addAotDeliveryText(after, "#undef ");
+		addAotDeliverySetting(settings, index, factPrefix, after);
+		addAotDeliveryText(after, "\n");
+	}
+}
+
+// Writes the C file whose preprocessed text gives the value of everything the header tests, one line for each. The names
+// are strings there, since the macros would replace them.
+void writeAotDeliveryHeaderSettings(const WirAotHeaderSettings* settings, TargetAotText factPrefix, List<char>* output,
+	within allocator)
+{
+	addAotDeliveryText(output, "/* The build of this tree preprocesses this file to settle the library's header. */\n#include \"../__wstn_conditions.h\"\n");
+	for (uint index = 0; index < settings.count; index++)
+	{
+		const char[] line = settings.flags[index] ? "WSTN_FLAG \"" : "WSTN_FACT \"";
+		addAotDeliveryText(output, "#if ");
+		addAotDeliverySetting(settings, index, factPrefix, output);
+		addAotDeliveryText(output, "\n");
+		addAotDeliveryText(output, line);
+		addAotDeliverySetting(settings, index, factPrefix, output);
+		addAotDeliveryText(output, "\" 1\n#else\n");
+		addAotDeliveryText(output, line);
+		addAotDeliverySetting(settings, index, factPrefix, output);
+		addAotDeliveryText(output, "\" 0\n#endif\n");
+	}
+}
+
+void addAotDeliverySetting(const WirAotHeaderSettings* settings, uint index, TargetAotText factPrefix, List<char>* output,
+	within allocator)
+{
+	if (!settings.flags[index])
+		addAotDeliveryText(output, { .elements = factPrefix.bytes, .length = factPrefix.length });
+	addAotDeliveryText(output, { .elements = settings.names[index].bytes, .length = settings.names[index].length });
+}
+
+void addAotDeliveryText(List<char>* output, const char[] text, within allocator)
+{
+	for (nuint index = 0; index < text.length; index++)
+		output.add(text[index]);
+}
+
+TargetAotStatus writeAotDeliveryList(AotDeliveryTree* tree, TargetAotText path, const List<char>* text)
+{
+	nuint length = text.getLength();
+	fixed char[4096] chunk;
+	nuint offset = 0;
+	while (offset < length)
+	{
+		uint count = 0;
+		while (count < chunk.length && offset < length)
+			chunk[count++] = text.getItem(offset++);
+		TargetAotStatus status = pollAotDelivery(tree);
+		if (status == OK)
+			status = writeAotDeliveredFile(tree, path, (const byte*)&chunk[0], count);
+		if (status != OK)
+			return status;
+	}
+	return OK;
 }
 
 internal inline uint AOT_PUBLIC_GUARD_CAPACITY = 258;
 
-/// Streams the canonical header of a delivery independently from its implementation files.
-/// @remarks Supply the original portable closure and its complete source-eligible target set. A native implementation
-/// may use verified provider companions and publicHeaderProvided without replacing this source/flags-only header.
-public WirAotStreamResult streamWirAotDeliveryPublicHeader(const WirAotDeliveryRequest* request,
-	const TargetAotChunkWriter* writer, within Allocator* allocator)
+// Streams the neutral text of a delivery's header, and adds what it tests to [settings].
+WirAotStreamResult streamWirAotDeliveryHeaderText(const WirAotDeliveryRequest* request, const TargetAotChunkWriter* writer,
+	WirAotHeaderSettings* settings, within Allocator* allocator)
 {
 	if (request == null || request.images.length == 0 || request.images.length > AOT_DELIVERY_IMAGE_LIMIT)
 		return { INVALID_REQUEST };
@@ -278,19 +387,19 @@ public WirAotStreamResult streamWirAotDeliveryPublicHeader(const WirAotDeliveryR
 		guard[length++] = value >= 'a' && value <= 'z' ? (char)(value - 'a' + 'A') : letter || (digit && index != 0) ? value : '_';
 	}
 	appendWirAotSpelling(guard[..], &length, "_H");
-	return streamWirAotPublicHeader(request.images, request.catalog, request.targets, request.options, { &guard[0], length }, writer);
+	return streamWirAotHeaderText(request.images, request.catalog, request.targets, request.options, { &guard[0], length },
+		writer, settings);
 }
 
-_wstncall TargetAotStatus writeAotDeliveryHeader(void* context, const byte* bytes, uint length)
+_wstncall TargetAotStatus holdAotDeliveryText(void* context, const byte* bytes, uint length)
 {
-	AotDeliveryHeader* header = (AotDeliveryHeader*)context;
-	return writeAotDeliveredFile(header.tree, header.path, bytes, length);
+	AotDeliveryHeaderText* held = (AotDeliveryHeaderText*)context;
+	for (uint index = 0; index < length; index++)
+		held.text.add((char)bytes[index]);
+	return OK;
 }
 
-_wstncall TargetAotStatus pollAotDeliveryHeader(void* context)
-{
-	return pollAotDelivery(((AotDeliveryHeader*)context).tree);
-}
+_wstncall TargetAotStatus pollAotDeliveryText(void* context) => pollAotDelivery(((AotDeliveryHeaderText*)context).tree);
 
 _wstncall TargetAotStatus pollAotDelivery(void* context)
 {
