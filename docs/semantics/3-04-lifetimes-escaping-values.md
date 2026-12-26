@@ -154,6 +154,8 @@ An [escaped class][escaped-class-receivers] gives its instance methods an escape
 
 Returning an input’s value, view or interior address requires coverage of that input. To return what an object holds, use a relationship to its contents. A method’s default result covers those contents. It does not cover an address into the receiver’s inline storage or a borrow from an unrelated argument.
 
+A result or output whose type is a type parameter is included, since the type argument may hold a borrow: `T same<T>(in T a, sizeof(T)) => a;` writes `scoped(a)` on its result. `default` and `null` add no lifetime.
+
 **INVALID EXAMPLE:** A plain function result promises independence from `source`.
 
 ```camp
