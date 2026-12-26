@@ -56,7 +56,36 @@ This returns `7`. The type lists `Counter` and the method identifies the slot it
 
 An interface can inherit only from interfaces. List each direct base once. A second occurrence is an error there. Inherited slots retain their declaring interface and relative order. A diamond that reaches the same declaration by two paths does not create two obligations.
 
-A derived interface cannot redeclare an inherited ordinary name, duplicate an inherited overload entry or change an ordinary method to a family or the reverse. Diagnose this at the declaration. Two unrelated bases can independently supply the same name. Resolve that ambiguity at the use, for example through the intended base interface.
+A derived interface cannot redeclare an inherited ordinary name, duplicate an inherited overload entry or change an ordinary method to a family or the reverse. Diagnose this at the declaration. Two unrelated bases can independently supply the same name. Resolve that ambiguity at the use, for example through the intended base interface. A member that an interface declares also cannot have the name of one of its direct base interfaces.
+
+A pointer to an interface converts to its first base, and on through first bases, without a call. Every other base needs an accessor that the derived interface declares, such as `scoped Writer* getWriter();`. Its name is `get` followed by the base’s name and its result is `scoped`. The conversion calls it, except that a null pointer stays null. Without the accessor the conversion is an error. A class that implements the interface gets the accessor generated and cannot write it. A struct writes it like any other member.
+
+```camp
+interface Reader { int read(); }
+interface Writer { int write(); }
+
+interface Stream: Reader, Writer
+{
+    scoped Writer* getWriter();
+}
+
+class Log: Stream
+{
+    int read(): Reader => 1;
+    int write(): Writer => 2;
+}
+
+export int main()
+{
+    Log* log = stackalloc Log();
+    Stream* both = log;
+    Reader* input = both;
+    Writer* output = both;
+    return input.read() * 10 + output.write();
+}
+```
+
+This returns `12`.
 
 An escaped interface can inherit ordinary interfaces. Inheriting an escaped interface requires declaring the derived interface [escaped][escaped-types] too.
 
@@ -149,6 +178,8 @@ A struct cannot implement an escaped interface directly or through inheritance, 
 ## 8.6 Class implementations
 
 When a class implements `Reader`, Camp supplies an accessor named `getReader`. The ordinary class layout reserves a table-pointer field named `_vt_Reader`. The accessor returns a view pointing to that field. A class implementing several interfaces needs a separate slot for each distinct view. The [class dispatch field][class-dispatch-tables] `_vt` serves a different purpose.
+
+These generated names use only the interface’s own name, so the interfaces of one class or struct, their base interfaces included, need distinct names. `Audio::Reader` and `Files::Reader` on one type are an error. An interface that is reached twice is fine, and so is a base class whose name matches an interface’s.
 
 Whether Camp code may [read or replace the table pointer directly][dispatch-lookup] remains an open design question. The accessor is available independently of that decision.
 

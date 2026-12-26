@@ -201,7 +201,7 @@ One Camp declaration can require several C declarations. For example, a function
 |---|---|
 | Local scope or parameter list | The [components](#native-component-names) of each binding, including a [prepared buffer][prepared-result-declarations], and the receiver, context, allocator, [error][error-channels-thrown], capability, completion and result slots the signature needs |
 | Object or state layout | Expanded fields, [retained allocator][retained-allocators] and [capability fields][capability-forwarding-retention], class and interface table pointers, and fields inherited in the same layout |
-| Table or temporary carrier | The slots of that table, base tables and offsets, or the fields of the [carrier](#native-table-layout) used for a view |
+| Table or temporary carrier | The slots of that table, base tables, or the fields of the [carrier](#native-table-layout) used for a view |
 | Module and public imports | Expanded global and static storage, [lifecycle functions](#native-lifecycle-boundaries), [dispatch and witness declarations](#native-dispatch-names), [iterator types and methods][generator-symbols] and any required [export forwarding entries][generated-declarations] |
 
 Reserve a name only when the corresponding declaration is required. For example, a written `destroy` method on a class without a destructor suppresses the implicit helper. Only the written method claims that name. Where Camp requires a particular name, changing it to avoid a conflict is an error.
@@ -643,11 +643,11 @@ A constructor slot has no receiver. A witness constructor returns a concrete poi
 
 ### 3.11.4 Table layout and forwarding
 
-Embed [base tables][interface-tables] in declaration order. Preserve inherited slot order and the original declaring receiver, without duplicating a shared ancestor’s slot along a diamond. After the declared slots store one signed carrier offset per direct base in base declaration order.
+A derived table holds the whole [table of each direct base][interface-tables] in declaration order, then the interface’s own slots. An inherited slot is not repeated among those. In a diamond each base’s table keeps its own copy of the shared ancestor’s slots, and all copies hold the same implementation. A witness for any base can therefore be taken directly from the table. C code that fills such a table fills every copy. Preserve the original declaring receiver of each inherited slot.
 
-A class can store an interface slot in the object or provide it through an accessor. An inherited implementation uses the base that owns the slot. A [shadow class][shadow-inheritance-dispatch] can keep it in a separate attachment. A scoped struct view carries a pointer back to the struct and nests the base carriers. Copying the struct’s fields into a new receiver would change where an update takes effect.
+A class can store an interface slot in the object or provide it through an accessor. An inherited implementation uses the base that owns the slot. A [shadow class][shadow-inheritance-dispatch] can keep it in a separate attachment. A scoped struct view carries a pointer back to the struct. Copying the struct’s fields into a new receiver would change where an update takes effect.
 
-Converting an interface view to a base evaluates the view once. Preserve null. For a non-null view add the selected signed offset to the current carrier address. The new view still refers to the original instance with its original lifetime. A witness conversion selects the base subtable directly and uses no instance offset.
+Converting an interface view to a base evaluates the view once. Preserve null. A base reached through first bases alone uses the same pointer. Any other base comes from the [accessor][interface-inheritance] that the derived interface declares, which is an ordinary slot in the table. The tables store no offsets, so C code can implement an interface from its slots. The new view still refers to the original instance. A witness conversion selects the base subtable directly and calls no accessor.
 
 Preserve slot count, conventions, declared errors, allocator arguments and every expanded component. A virtual implementation still follows [class dispatch][virtual-call-abi]. A generic struct adapter binds both the implementer’s and method’s parameters. Rewrite the capability operands and carrier arguments with those substitutions. A matching class implementation can use a direct entry.
 
@@ -988,6 +988,7 @@ An implementation supporting strict indirect-call checks must account for those 
 [generic-contracts-across-modules]: 5-02-exported-apis-module-compatibility.md#generic-contracts-across-modules
 [hidden-representation-details]: 5-02-exported-apis-module-compatibility.md#hidden-representation-details
 [inline-constant-reservations]: 2-02-expressions-operators-inference.md#inline-constant-reservations
+[interface-inheritance]: 3-08-interfaces-dynamic-dispatch.md#interface-inheritance
 [interface-tables]: 3-08-interfaces-dynamic-dispatch.md#interface-tables
 [iterator-factories]: 4-04-iterators-generators.md#iterator-factories
 [metadata-identity-source-representation]: 5-02-exported-apis-module-compatibility.md#metadata-identity-source-representation
