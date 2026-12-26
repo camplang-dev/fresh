@@ -199,10 +199,12 @@ LoweringValueId scalarConstructShadowThroughContext(
 		extending = baseType;
 		baseType = shared.types.getBaseClassDefinition(baseType);
 	}
-	SemanticSignatureId baseCreate = baseType.isNone() ? (SemanticSignatureId)0
+	// Where the base is created from arguments, the constructors create it and are given the shadow data.
+	bool constructorCreates = semanticShadowBaseTakesArguments(shared.types, shared.signatures, storageType);
+	SemanticSignatureId baseCreate = baseType.isNone() || constructorCreates ? (SemanticSignatureId)0
 		: scalarGeneratedCreate(shared, baseType, 0);
 	SemanticSignatureId setter = (SemanticSignatureId)0;
-	if (baseCreate.isNone() || semanticShadowFindHooks(shared.types, shared.signatures,
+	if (baseCreate.isNone() && !constructorCreates || semanticShadowFindHooks(shared.types, shared.signatures,
 		storageType, "setshadow", out setter, shared.symbols) == 0)
 	{
 		scalarFail(shared, UNSUPPORTED_OPERATION, state.executable.getOwner());
@@ -279,6 +281,9 @@ LoweringValueId scalarConstructShadowThroughContext(
 	shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)zero);
 	shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)size);
 	scalarEmitVoid(state, block, LoweringOpcode.ZERO_OBJECT, origin, zeroFirst, 3);
+	if (constructorCreates)
+		return scalarRunCreatingConstructor(state, value, storageType, constructor, data, resultLocal, block,
+			done, origin, semanticIndex);
 	// A base whose `create` takes the allocator of the allocation context receives the one the shadow was built under,
 	// or a null one when there is none.
 	SemanticTypeId baseContextType = scalarCreateContextType(shared, baseCreate);
@@ -394,6 +399,86 @@ LoweringValueId scalarConstructShadowThroughContext(
 	LoweringOperandId result = shared.builder.appendOperand(LoweringOperandKind.LOCAL, (uint)resultLocal);
 	LoweringValueId loaded = scalarEmitUnmappedValue(state, done, LoweringOpcode.LOAD,
 		value.getType(), LoweringValueCategory.CALL_RESULT, origin, result, 1);
+	state.values[semanticIndex] = loaded;
+	return loaded;
+}
+
+/// Finishes `new` of a shadow class whose base is created from arguments. The constructor is given the zeroed shadow
+/// data and returns the object, or null when the base could not be created, which releases the data.
+LoweringValueId scalarRunCreatingConstructor(
+	ScalarBodyState* state,
+	SemanticExecutableValueDescriptor value,
+	SemanticTypeId storageType,
+	SymbolId constructor,
+	LoweringValueId data,
+	LoweringLocalId resultLocal,
+	LoweringBlockId block,
+	LoweringBlockId done,
+	LoweringOriginId origin,
+	uint semanticIndex)
+{
+	ScalarLoweringState* shared = state.shared;
+	SymbolId run = (uint)constructor != 0 ? constructor : scalarInheritedConstructor(shared, storageType);
+	// A constructor has no allocation context to pass to a base `create` that would take its allocator.
+	SemanticSignatureId baseCreate = scalarShadowBaseCreate(shared, storageType);
+	if ((uint)run == 0 || baseCreate.isNone()
+		|| !value.getWithinContext().isNone() && !scalarCreateContextType(shared, baseCreate).isNone())
+	{
+		scalarFail(shared, UNSUPPORTED_OPERATION, state.executable.getOwner());
+		return (LoweringValueId)0;
+	}
+	if (!scalarBuildVirtualDispatchTable(state, block, origin, storageType, data))
+		return (LoweringValueId)0;
+	fixed LoweringValueId[128] arguments = default;
+	uint argumentCount = 0;
+	if ((uint)constructor != 0)
+	{
+		SemanticSignatureDescriptor selected = shared.signatures.getSignature(value.getSelectedSignature());
+		for (uint argumentIndex = 0; argumentIndex < state.executable.getArgumentCount(); argumentIndex++)
+		{
+			SemanticExecutableArgumentDescriptor argument = state.executable.getArgument(argumentIndex);
+			if (argument.getCall() != value.getId()) continue;
+			if (!scalarAppendExpandedConstructionArgument(state, value, selected, argument, block, origin,
+				arguments[..], &argumentCount))
+				return (LoweringValueId)0;
+		}
+		argumentCount = scalarAppendCallCapabilities(state, value, selected, block, arguments[..], argumentCount);
+		if (shared.failed)
+			return (LoweringValueId)0;
+	}
+	LoweringOperandId first = shared.builder.appendOperand(LoweringOperandKind.SYMBOL, (uint)run);
+	shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)data);
+	for (uint index = 0; index < argumentCount; index++)
+		shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)arguments[index]);
+	LoweringValueId object = scalarEmitUnmappedValue(state, block, LoweringOpcode.CALL_DIRECT, value.getType(),
+		LoweringValueCategory.CALL_RESULT, origin, first, argumentCount + 2);
+	if ((uint)object == 0 || shared.failed)
+		return (LoweringValueId)0;
+	LoweringOperandId store = shared.builder.appendOperand(LoweringOperandKind.LOCAL, (uint)resultLocal);
+	shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)object);
+	scalarEmitVoid(state, block, LoweringOpcode.STORE, origin, store, 2);
+	LoweringBlockId made = default;
+	LoweringBlockId refused = default;
+	LoweringBlockId after = default;
+	if (!scalarBranchOnNonNull(state, block, origin, object, value.getType(), out made, out refused, out after))
+		return (LoweringValueId)0;
+	if (!value.getWithinContext().isNone())
+	{
+		LoweringValueId context = scalarLowerValue(state, value.getWithinContext(), refused);
+		SemanticTypeId contextType = scalarBodyType(state, state.executable.getValue(
+			(uint)value.getWithinContext() - 1).getType());
+		scalarFreeThroughNullableContext(state, refused, origin, value.getLocation(), context, contextType, data);
+	}
+	else
+		scalarAppendHeapRelease(shared, state.executable.getOwner(), value.getLocation(), refused, origin, data);
+	if (shared.failed)
+		return (LoweringValueId)0;
+	scalarEmitBranch(state, refused, after, origin);
+	scalarEmitBranch(state, made, after, origin);
+	scalarEmitBranch(state, after, done, origin);
+	LoweringValueId loaded = scalarEmitUnmappedValue(state, done, LoweringOpcode.LOAD, value.getType(),
+		LoweringValueCategory.CALL_RESULT, origin,
+		shared.builder.appendOperand(LoweringOperandKind.LOCAL, (uint)resultLocal), 1);
 	state.values[semanticIndex] = loaded;
 	return loaded;
 }
@@ -643,12 +728,41 @@ LoweringValueId scalarConstructThroughWitness(
 		LoweringValueCategory.CALL_RESULT, origin, first, count + 1, semanticIndex);
 }
 
-/// Reports whether [signature] is a constructor of a class over an extern base. No storage exists for such a class
-/// until `base(...)` creates the foreign object, so its constructor takes no storage and returns that object.
-internal bool scalarConstructorReturnsObject(ScalarLoweringState* state, SemanticSignatureDescriptor signature) =>
-	signature.getKind() == SemanticCallableKind.CONSTRUCTOR
-		&& ((uint)signature.getFlags() & (uint)SemanticCallableFlags.EXTERN) == 0
-		&& !semanticExternChildRoot(state.types, state.types.findBySymbol(signature.getOwner())).isNone();
+/// Reports whether [signature] is a constructor that returns the object it is given or creates: one of a class over
+/// an extern base, or of a shadow class whose base is created from arguments. No object exists for either until
+/// `base(...)` creates it. A shadow constructor of this kind receives the shadow data in place of the object.
+internal bool scalarConstructorReturnsObject(ScalarLoweringState* state, SemanticSignatureDescriptor signature)
+{
+	if (signature.getKind() != SemanticCallableKind.CONSTRUCTOR
+		|| ((uint)signature.getFlags() & (uint)SemanticCallableFlags.EXTERN) != 0)
+		return false;
+	SemanticTypeId owner = state.types.findBySymbol(signature.getOwner());
+	return !semanticExternChildRoot(state.types, owner).isNone()
+		|| semanticShadowBaseTakesArguments(state.types, state.signatures, owner);
+}
+
+/// Returns the generated `create` that the shadow class [storageType] creates its base object with, when it does so
+/// from the arguments of a `base(...)`, or none.
+internal SemanticSignatureId scalarShadowBaseCreate(ScalarLoweringState* state, SemanticTypeId storageType)
+{
+	SemanticTypeId walk = storageType;
+	for (uint depth = 0; depth < 32 && semanticShadowExtends(state.types, walk); depth++)
+		walk = state.types.getBaseClassDefinition(walk);
+	SemanticTypeId outer = state.types.getBaseClassDefinition(walk);
+	for (uint depth = 0; depth < 32 && !outer.isNone(); depth++)
+	{
+		SymbolId owner = state.types.getType(outer).symbol;
+		for (uint index = 0; index < state.signatures.getSignatureCount(); index++)
+		{
+			SemanticSignatureDescriptor candidate = state.signatures.getSignatureAt(index);
+			if (candidate.getOwner() == owner && candidate.getKind() == SemanticCallableKind.CONSTRUCTOR
+				&& ((uint)candidate.getFlags() & (uint)SemanticCallableFlags.GENERATED) == 0)
+				return scalarCreateOfConstructor(state, candidate);
+		}
+		outer = state.types.getBaseClassDefinition(outer);
+	}
+	return (SemanticSignatureId)0;
+}
 
 /// Finds the executable local that holds the receiver of the body being lowered.
 uint scalarReceiverLocalIndex(ScalarBodyState* state)
@@ -721,8 +835,15 @@ LoweringValueId scalarLowerExternChildBase(
 	SemanticTypeId objectType = state.executable.getLocal(receiver).getType();
 	SemanticSignatureDescriptor selected = shared.signatures.getSignature(value.getSelectedSignature());
 	SemanticSignatureId target = value.getSelectedSignature();
+	// A shadow constructor holds the shadow data where its object will be.
+	SemanticTypeId shadowType = shared.types.findBySymbol(
+		shared.signatures.getSignature(state.executable.getOwner()).getOwner());
+	bool shadow = shared.types.getType(shadowType).shadowStorage;
 	bool native = scalarSignatureIsNative(shared, target);
-	if (native)
+	// A shadow class creates the base outside its chain whole, with that class's `create`.
+	bool create = native || shadow && !semanticShadowExtendsAncestor(shared.types, shadowType,
+		shared.types.findBySymbol(selected.getOwner()));
+	if (create)
 		target = scalarCreateOfConstructor(shared, selected);
 	if (target.isNone())
 	{
@@ -742,15 +863,23 @@ LoweringValueId scalarLowerExternChildBase(
 	argumentCount = scalarAppendCallCapabilities(state, value, selected, block, arguments[..], argumentCount);
 	if (shared.failed)
 		return (LoweringValueId)0;
-	// A constructor of a class between takes a receiver it replaces; the native `create` takes none.
+	// A constructor of a class between takes a receiver it replaces; a `create` takes none.
 	LoweringValueId unmade = scalarEmitUnmappedValue(state, block, LoweringOpcode.CONSTANT, objectType,
 		LoweringValueCategory.DEFAULT_VALUE, origin, (LoweringOperandId)0, 0);
+	LoweringValueId data = !shadow ? (LoweringValueId)0 : scalarEmitUnmappedValue(state, block, LoweringOpcode.LOAD,
+		objectType, LoweringValueCategory.LOCAL, origin,
+		shared.builder.appendOperand(LoweringOperandKind.LOCAL, (uint)state.locals[receiver]), 1);
+	// A `create` that takes the allocator of the allocation context gets none: a constructor has no context to pass.
+	SemanticTypeId contextType = create && !native ? scalarCreateContextType(shared, target) : (SemanticTypeId)0;
+	LoweringValueId context = contextType.isNone() ? (LoweringValueId)0 : scalarEmitUnmappedValue(state, block,
+		LoweringOpcode.CONSTANT, contextType, LoweringValueCategory.DEFAULT_VALUE, origin, (LoweringOperandId)0, 0);
+	bool nativeCall = create && scalarSignatureIsNative(shared, target);
 	LoweringOperandId first = shared.builder.appendOperand(LoweringOperandKind.SYMBOL,
 		(uint)shared.signatures.getSignature(target).getSymbol());
 	uint operandCount = 1;
-	if (!native)
+	if (!create)
 	{
-		shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)unmade);
+		shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)(shadow ? data : unmade));
 		operandCount++;
 	}
 	for (uint index = 0; index < argumentCount; index++)
@@ -758,10 +887,15 @@ LoweringValueId scalarLowerExternChildBase(
 		shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)arguments[index]);
 		operandCount++;
 	}
+	if ((uint)context != 0)
+	{
+		shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)context);
+		operandCount++;
+	}
 	LoweringValueId object = scalarEmitUnmappedValue(state, block,
-		native ? LoweringOpcode.CALL_EXTERN : LoweringOpcode.CALL_DIRECT, objectType,
+		nativeCall ? LoweringOpcode.CALL_EXTERN : LoweringOpcode.CALL_DIRECT, objectType,
 		LoweringValueCategory.CALL_RESULT, origin, first, operandCount);
-	if (native && (uint)object != 0)
+	if (nativeCall && (uint)object != 0)
 		scalarAttachNativeImport(state, shared.builder.getValue((uint)object - 1).getDefinition(),
 			shared.signatures.getSignature(target).getSymbol(), target,
 			shared.signatures.getSignature(target).getCallSpec());
@@ -777,6 +911,31 @@ LoweringValueId scalarLowerExternChildBase(
 		return (LoweringValueId)0;
 	scalarEmitVoid(state, failed, LoweringOpcode.RETURN, origin,
 		shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)unmade), 1);
+	// The object just created gets the shadow data before any shadow constructor body runs.
+	if (shadow && create)
+	{
+		SemanticSignatureId setter = (SemanticSignatureId)0;
+		if (semanticShadowFindHooks(shared.types, shared.signatures, shadowType, "setshadow", out setter,
+			shared.symbols) == 0)
+		{
+			scalarFail(shared, UNSUPPORTED_OPERATION, state.executable.getOwner());
+			return (LoweringValueId)0;
+		}
+		LoweringOperandId install = shared.builder.appendOperand(LoweringOperandKind.SYMBOL,
+			(uint)shared.signatures.getSignature(setter).getSymbol());
+		shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)object);
+		shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)data);
+		bool nativeSetter = scalarSignatureIsNative(shared, setter);
+		LoweringInstructionId installed = scalarEmitVoid(state, made,
+			nativeSetter ? LoweringOpcode.CALL_EXTERN : LoweringOpcode.CALL_DIRECT, origin, install, 3);
+		if (nativeSetter)
+			scalarAttachNativeImport(state, installed, shared.signatures.getSignature(setter).getSymbol(), setter,
+				shared.signatures.getSignature(setter).getCallSpec());
+		scalarPrepareAggregateLayouts(shared, shadowType);
+		if (shared.failed
+			|| !scalarStoreShadowInstance(shared, state.executable.getOwner(), made, origin, shadowType, data, object))
+			return (LoweringValueId)0;
+	}
 	scalarEmitBranch(state, made, done, origin);
 	state.values[semanticIndex] = object;
 	return object;

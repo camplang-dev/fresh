@@ -126,7 +126,7 @@ export int main()
 
 This returns `5`. The base field is initialized before the derived constructor reads it. Construction preserves inherited interface state. A [virtual call in a base constructor][class-dispatch-tables] can already reach an override on the class being built.
 
-For a [shadow chain][shadow-inheritance-dispatch], create the first non-shadow base once, using the exposed creation operation for an extern base. Forward only the arguments intended for that base.
+For a [shadow chain][shadow-inheritance-dispatch], create the first non-shadow base once, using the exposed creation operation for an extern base. Forward only the arguments intended for that base. When that base takes arguments, the object does not exist until `base(...)` runs, so those arguments cannot use `this`.
 
 Allocate and zero one most-derived attachment for the module, initialize its dispatch and interface state and save the object pointer when needed. Install it through `@setshadow` before running shadow constructor bodies. Initialize base prefixes before the derived portion. No intermediate initializer replaces the attachment.
 

@@ -3,7 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-struct Foreign { int32_t x; };
+struct Foreign { int32_t x; void *extra; };
 
 static int created, destroyed;
 
@@ -23,6 +23,7 @@ void *Foreign_create(int32_t x)
 		return NULL;
 	object = malloc(sizeof *object);
 	object->x = x;
+	object->extra = NULL;
 	++created;
 	return object;
 }
@@ -38,6 +39,17 @@ void Foreign_destroy(void *object)
 int32_t Foreign_value(void *object)
 {
 	return ((struct Foreign *)object)->x;
+}
+
+/* The slot a `shadow` class keeps its data in. */
+void *Foreign_getExtra(void *object)
+{
+	return ((struct Foreign *)object)->extra;
+}
+
+void Foreign_setExtra(void *object, void *data)
+{
+	((struct Foreign *)object)->extra = data;
 }
 
 /* Succeeds once, then fails. */
