@@ -1,0 +1,192 @@
+requires (TEST_MODULE);
+
+namespace Wstn;
+
+requires (ARCH_X64 || ARCH_X86)
+{
+	/// Counts what is allocated and not yet released.
+	sealed escaped class ApiTestAllocator: Allocator
+	{
+		nuint live;
+
+		ApiTestAllocator() { this.live = 0; }
+
+		escaped void* alloc(nuint size): Allocator
+		{
+			this.live++;
+			return malloc(size);
+		}
+
+		escaped void* realloc(void* ptr, nuint newSize): Allocator => null;
+
+		void free(void* ptr): Allocator
+		{
+			if (ptr != null)
+				this.live--;
+			Std::free(ptr);
+		}
+	}
+
+	/// The host of the module below: `start` runs its callback on another thread, which then calls `enter`.
+	struct ApiTestHost
+	{
+		bool starts;
+		/// Whether the thread loops in Camp code, instead of calling `enter` again and again.
+		bool loops;
+		uint calls;
+		bool entered;
+	}
+
+	fn int(int) apiTestCallback;
+	TargetThreadEntry apiTestEntry;
+
+	void runApiTestThread(void* argument)
+	{
+		apiTestCallback(((ApiTestHost*)argument).loops ? 1 : 0);
+	}
+
+	bool invokeApiTestHost(void* context, const RuntimeNativeInvocation* call, long* result)
+	{
+		ApiTestHost* host = (ApiTestHost*)context;
+		host.calls++;
+		*result = 0;
+		const char[] name = { .elements = call.entryName, .length = call.entryNameLength };
+		if (name.compareTo("start") == 0)
+		{
+			apiTestCallback = (unsafe fn int(int))(fn*)(untyped)call.arguments[0];
+			apiTestEntry = { runApiTestThread, (escaped void*)context };
+			if (host.starts)
+				return targetStartThread(&apiTestEntry) != 0;
+			host.entered = true;
+		}
+		else if (name.compareTo("enter") == 0)
+			host.entered = true;
+		else
+			*result = host.entered ? 1 : 0;
+		return true;
+	}
+
+	/// Emits `main`, which starts a thread in `spin`, waits until `ready()` and returns 7. `spin` never
+	/// returns: `spin(1)` calls `enter` once, and `spin(0)` in a loop.
+	WirEmitResult emitApiTestModule(out WirFunctionId entry, within allocator)
+	{
+		WirEmitter* emitter = new WirEmitter() finally delete;
+		emitter.beginModule({ true });
+		WirTypeId integer = emitter.addPrimitiveType(C_INT);
+		WirTypeId callback = emitter.addPointerType(emitter.internFunctionType(
+			integer, { integer }, CDECL, false, DATA, DATA));
+		WirFunctionId start = emitter.addFunctionPrototype(emitter.addString("start"), integer, 1);
+		emitter.setFunctionSignature(start, integer, { callback }, 0);
+		emitter.addNativeLibraryImport(emitter.addString("host"), emitter.addString("start"), start, CDECL);
+		WirFunctionId enter = emitter.addFunctionPrototype(emitter.addString("enter"), integer, 0);
+		emitter.setFunctionSignature(enter, integer, default, 0);
+		emitter.addNativeLibraryImport(emitter.addString("host"), emitter.addString("enter"), enter, CDECL);
+		WirFunctionId ready = emitter.addFunctionPrototype(emitter.addString("ready"), integer, 0);
+		emitter.setFunctionSignature(ready, integer, default, 0);
+		emitter.addNativeLibraryImport(emitter.addString("host"), emitter.addString("ready"), ready, CDECL);
+
+		WirFunctionId spin = emitter.addFunctionPrototype(emitter.addString("spin"), integer, 1);
+		emitter.setFunctionSignature(spin, integer, { integer }, 0);
+		WirCallsiteId enterCall = emitter.addCallsite(spin, 0, 0, integer);
+		emitter.beginFunction(spin, 2, 1);
+		emitter.setRegisterType(0, integer);
+		emitter.setRegisterType(1, integer);
+		emitter.emit(makeWirABC(CALL_D, 1, (byte)enter.raw(), (byte)enterCall.raw()));
+		emitter.emit(makeWirAsBx(BR_NONZERO, 0, -1));
+		emitter.emit(makeWirAsBx(LDI16, 1, 1));
+		emitter.emit(makeWirAsBx(BR_NONZERO, 1, -4));
+		emitter.emit(makeWirABC(RET, 1, 0, 0));
+		emitter.finishFunction();
+
+		entry = emitter.addFunctionPrototype(emitter.addString("main"), integer, 0);
+		emitter.setFunctionSignature(entry, integer, default, 0);
+		WirCallsiteId startCall = emitter.addCallsite(entry, 1, 1, integer);
+		WirCallsiteId readyCall = emitter.addCallsite(entry, 0, 0, integer);
+		emitter.beginFunction(entry, 4, 0);
+		emitter.setRegisterType(0, integer);
+		emitter.setRegisterType(1, callback);
+		emitter.setRegisterType(2, integer);
+		emitter.setRegisterType(3, integer);
+		emitter.emit(makeWirABx(ADDR_FUNC, 1, (ushort)spin.raw()));
+		emitter.emit(makeWirABC(CALL_D, 2, (byte)start.raw(), (byte)startCall.raw()));
+		emitter.emit(makeWirABC(CALL_D, 3, (byte)ready.raw(), (byte)readyCall.raw()));
+		emitter.emit(makeWirAsBx(BR_ZERO, 3, -2));
+		emitter.emit(makeWirAsBx(LDI16, 0, 7));
+		emitter.emit(makeWirABC(RET, 0, 0, 0));
+		emitter.finishFunction();
+		return emitter.finish();
+	}
+
+	/// Returns any target; the program never uses it.
+	escaped TargetContext* createApiTestTarget(within allocator, thrown Assertion*)
+	{
+		TargetCatalogBuilder* builder = TargetCatalogBuilder.begin(null).builder;
+		assert(builder != null);
+		TargetCatalog* catalog = builder.freeze().catalog;
+		delete builder;
+		assert(catalog != null);
+		finally delete catalog;
+		TargetInfo target;
+		assert(catalog.targetAt(0, out target));
+		return catalog.createContext(target.identifier()).context;
+	}
+
+	// Purpose: an execution is released, and its native libraries are replaced, while a thread that native code started
+	// is inside its program. What that thread's run was given stays. With no thread inside, everything is released. A
+	// thread that calls the host after the run traps, and only its callback adapter stays.
+	@test
+	void wstnRuntimeExecutionKeepsWhatAThreadInsideUses(thrown Assertion*)
+	{
+		// What stays for the thread is never released, so the test allocator would call it a leak.
+		within (default)
+		{
+			WirFunctionId entry;
+			WirEmitResult image = emitApiTestModule(out entry);
+			finally delete image.bytes;
+			assert(image.succeeded());
+			const char[] library = configured(OS_WINDOWS) ? "kernel32.dll"
+				: configured(SYSABI_DARWIN) ? "/usr/lib/libSystem.B.dylib" : "libc.so.6";
+			fixed RuntimeNativeImport[1] imports = { { "system", library } };
+			for (uint mode = 0; mode < 3; mode++)
+			{
+				bool starts = mode != 0;
+				bool loops = mode == 1;
+				ApiTestAllocator* counted = new ApiTestAllocator();
+				ApiTestHost* host = new ApiTestHost();
+				*host = { .starts = starts, .loops = loops };
+				RuntimeCallbacks callbacks = { .context = host, .invoke = invokeApiTestHost };
+				WirDiagnosticCode diagnostic;
+				RuntimeExecution* execution = within (counted) openWirRuntimeExecution(
+					image.bytes.elements, image.bytes.length, out diagnostic);
+				assert(execution != null);
+				assert(execution.useNativeImports(imports[..]));
+				RuntimeRunOptions options = { .entryFunction = entry.raw() };
+				RuntimeInvocationResult result = within (counted) execution.run(&options, &callbacks);
+				assert(result.succeeded && result.returnValue == 7);
+				uint calls = host.calls;
+				for (uint attempt = 0; attempt < 400 && !loops && execution.execution.hasThreadsInside(); attempt++)
+					targetThreadSleep(5);
+				assert(execution.execution.hasThreadsInside() == loops);
+
+				assert(execution.useNativeImports(imports[..]));
+				nuint target = counted.live;
+				within (counted) execution.target = createApiTestTarget();
+				target = counted.live - target;
+				within (counted) delete execution;
+				targetThreadSleep(30);
+				assert(host.calls == calls);
+				// With a thread inside, both import sets, the target and the callback adapter stay, and the thread's own storage.
+				if (loops)
+					assert(counted.live >= target + 3);
+				else if (starts)
+					assert(counted.live == 1);
+				else
+					assert(counted.live == 0);
+				if (!loops)
+					delete host;
+				if (!starts)
+					delete counted;
+			}
+		}
+	}
+}
