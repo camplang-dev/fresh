@@ -565,6 +565,84 @@ bool scalarStackConstructionWithoutConstructor(ScalarBodyState* state, SemanticE
 	return true;
 }
 
+/// Finds the interface constructor that [value] constructs a type parameter through.
+bool scalarWitnessConstructor(ScalarLoweringState* state, SemanticExecutableValueDescriptor value,
+	out SemanticSignatureDescriptor contract)
+{
+	contract = default;
+	if (value.getSelectedSignature().isNone())
+		return false;
+	contract = state.signatures.getSignature(value.getSelectedSignature());
+	SymbolDescriptor generated = scalarFindSymbol(state, contract.getSymbol());
+	if (generated.getContract().getOrigin() == SymbolOriginKind.DECLARATION_EXPANSION)
+	{
+		SemanticSignatureId source = state.signatures.findBySymbol(generated.getContract().getSourceOrigin());
+		if (!source.isNone())
+			contract = state.signatures.getSignature(source);
+	}
+	SemanticTypeId interfaceType = state.types.findBySymbol(contract.getOwner());
+	return contract.getKind() == SemanticCallableKind.CONSTRUCTOR && !interfaceType.isNone()
+		&& state.types.getType(interfaceType).getKind() == SemanticTypeKind.INTERFACE;
+}
+
+/// Constructs a type parameter through its witness. The slot of the interface constructor [contract] holds the type's
+/// own `create`, which allocates and constructs the object, and returns null when it can't allocate.
+LoweringValueId scalarConstructThroughWitness(
+	ScalarBodyState* state,
+	SemanticExecutableValueDescriptor value,
+	SemanticTypeId storageType,
+	SemanticSignatureDescriptor contract,
+	LoweringBlockId block,
+	LoweringOriginId origin,
+	uint semanticIndex)
+{
+	if (value.getStorageDuration() != SemanticExecutableStorageDuration.HEAP)
+	{
+		scalarFail(state.shared, UNSUPPORTED_OPERATION, state.executable.getOwner(), value.getLocation());
+		return (LoweringValueId)0;
+	}
+	LoweringValueId function = scalarLoadGenericInterfaceSlot(state, storageType,
+		state.shared.types.findBySymbol(contract.getOwner()), contract.getSymbol(), block, origin);
+	if ((uint)function == 0 || state.shared.failed)
+		return (LoweringValueId)0;
+	LoweringValueId withinValue = (LoweringValueId)0;
+	bool hasWithin = scalarLifecycleWithinValue(state, contract, block, origin, out withinValue,
+		scalarCallWithinArgument(state, value, contract));
+	if (state.shared.failed)
+		return (LoweringValueId)0;
+	fixed LoweringValueId[128] arguments = default;
+	uint count = 0;
+	ScalarAggregateArguments aggregates = default;
+	for (uint index = 0; index < state.executable.getArgumentCount(); index++)
+	{
+		SemanticExecutableArgumentDescriptor argument = state.executable.getArgument(index);
+		if (argument.getCall() != value.getId())
+			continue;
+		if (argument.getOrdinal() < contract.getParameterCount())
+		{
+			SemanticParameterDescriptor declared = state.shared.signatures.getParameter(contract.getId(),
+				argument.getOrdinal());
+			if (declared.getKind() == SemanticParameterKind.WITHIN)
+				continue;
+			aggregates.add(count, scalarAggregateValueParameter(state.shared, declared));
+		}
+		if (!scalarAppendExpandedConstructionArgument(state, value, contract, argument, block, origin,
+			arguments[..127], &count))
+			return (LoweringValueId)0;
+	}
+	if (hasWithin)
+		arguments[count++] = withinValue;
+	function = scalarTypeAggregateCallTarget(state, block, origin, function, arguments[..count], 0, &aggregates,
+		value.getType());
+	if ((uint)function == 0)
+		return (LoweringValueId)0;
+	LoweringOperandId first = state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)function);
+	for (uint index = 0; index < count; index++)
+		state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)arguments[index]);
+	return scalarEmitValue(state, block, LoweringOpcode.CALL_INDIRECT, LoweringOperationKind.NONE, value.getType(),
+		LoweringValueCategory.CALL_RESULT, origin, first, count + 1, semanticIndex);
+}
+
 internal LoweringValueId scalarLowerConstruction(
 	ScalarBodyState* state,
 	SemanticExecutableValueDescriptor value,
@@ -717,6 +795,9 @@ internal LoweringValueId scalarLowerConstruction(
 	}
 	bool erasedStorage = state.shared.types.getType(storageType).getKind()
 		== SemanticTypeKind.GENERIC_PARAMETER;
+	SemanticSignatureDescriptor contract = default;
+	if (erasedStorage && scalarWitnessConstructor(state.shared, value, out contract))
+		return scalarConstructThroughWitness(state, value, storageType, contract, block, origin, semanticIndex);
 	if (!erasedStorage)
 	{
 		scalarPrepareAggregateLayouts(state.shared, storageType);
@@ -792,56 +873,13 @@ internal LoweringValueId scalarLowerConstruction(
 			LoweringValueId size = scalarCapabilityValue(state,
 				SemanticParameterKind.SIZEOF, storageType, (SemanticTypeId)0, block);
 			if ((uint)size == 0)
-				size = scalarWitnessAllocationSize(state, value, storageType, block, origin);
-			if ((uint)size == 0)
 			{
 				if (!state.shared.failed)
 					scalarFail(state.shared, INVALID_BODY, state.executable.getOwner());
 				return (LoweringValueId)0;
 			}
 			erasedSize = size;
-			SemanticSignatureId lifecycle = value.getSelectedSignature();
-			if (value.getStorageDuration() == SemanticExecutableStorageDuration.HEAP
-				&& !lifecycle.isNone())
-			{
-				SemanticSignatureDescriptor contract = state.shared.signatures.getSignature(
-					lifecycle);
-				SymbolDescriptor generated = scalarFindSymbol(state.shared,
-					contract.getSymbol());
-				if (generated.getContract().getOrigin()
-					== SymbolOriginKind.DECLARATION_EXPANSION)
-				{
-					SemanticSignatureId source = state.shared.signatures.findBySymbol(
-						generated.getContract().getSourceOrigin());
-					if (!source.isNone())
-						contract = state.shared.signatures.getSignature(source);
-				}
-				SemanticTypeId interfaceType = state.shared.types.findBySymbol(
-					contract.getOwner());
-				if (contract.getKind() == SemanticCallableKind.CONSTRUCTOR
-					&& !interfaceType.isNone()
-					&& state.shared.types.getType(interfaceType).getKind()
-						== SemanticTypeKind.INTERFACE)
-				{
-					LoweringValueId withinValue = (LoweringValueId)0;
-					SemanticExecutableValueId explicitContext = scalarCallWithinArgument(state,
-						value, contract);
-					bool hasWithin = scalarLifecycleWithinValue(state, contract, block,
-						origin, out withinValue, explicitContext);
-					SemanticTypeId allocatorType = scalarLifecycleContextType(state,
-						explicitContext);
-					if (state.shared.failed)
-						return (LoweringValueId)0;
-					if (hasWithin && (uint)withinValue != 0 && !allocatorType.isNone())
-						allocation = scalarAllocateThroughNullableContext(state, block, origin,
-							value.getLocation(), withinValue, allocatorType, size, value.getType(),
-							scalarStorageValueCategory(state.shared, physicalStorageType), false,
-							false);
-				}
-			}
-			if ((uint)allocation == 0 && state.shared.failed)
-				return (LoweringValueId)0;
-			if ((uint)allocation == 0 && value.getStorageDuration() == SemanticExecutableStorageDuration.HEAP)
+			if (value.getStorageDuration() == SemanticExecutableStorageDuration.HEAP)
 			{
 				allocation = scalarAppendHeapAllocation(state.shared, state.executable.getOwner(),
 					value.getLocation(), block, origin, size, value.getType(),
@@ -849,7 +887,7 @@ internal LoweringValueId scalarLowerConstruction(
 				if ((uint)allocation == 0)
 					return (LoweringValueId)0;
 			}
-			else if ((uint)allocation == 0)
+			else
 			{
 				LoweringOperandId storage = state.shared.builder.appendOperand(
 					LoweringOperandKind.TYPE, (uint)physicalStorageType);
@@ -933,81 +971,6 @@ internal LoweringValueId scalarLowerConstruction(
 	{
 		if ((uint)erasedSize != 0)
 			scalarEmitDynamicZero(state, block, origin, allocation, erasedSize);
-		SemanticSignatureId lifecycle = value.getSelectedSignature();
-		if (!lifecycle.isNone())
-		{
-			SemanticSignatureDescriptor contract = state.shared.signatures.getSignature(lifecycle);
-			SymbolDescriptor generated = scalarFindSymbol(state.shared, contract.getSymbol());
-			if (generated.getContract().getOrigin() == SymbolOriginKind.DECLARATION_EXPANSION)
-			{
-				SemanticSignatureId source = state.shared.signatures.findBySymbol(
-					generated.getContract().getSourceOrigin());
-				if (!source.isNone())
-					contract = state.shared.signatures.getSignature(source);
-			}
-			SemanticTypeId interfaceType = state.shared.types.findBySymbol(contract.getOwner());
-			if (contract.getKind() == SemanticCallableKind.CONSTRUCTOR
-				&& !interfaceType.isNone()
-				&& state.shared.types.getType(interfaceType).getKind()
-					== SemanticTypeKind.INTERFACE)
-			{
-				LoweringValueId function = scalarLoadGenericInterfaceSlot(state, storageType,
-					interfaceType, contract.getSymbol(), block, origin);
-				if ((uint)function == 0 || state.shared.failed)
-					return (LoweringValueId)0;
-				LoweringValueId withinValue = (LoweringValueId)0;
-				bool hasWithin = scalarLifecycleWithinValue(state, contract, block, origin,
-					out withinValue, scalarCallWithinArgument(state, value, contract));
-				if (state.shared.failed)
-					return (LoweringValueId)0;
-				fixed LoweringValueId[128] arguments = default;
-				uint argumentCount = 0;
-				ScalarAggregateArguments aggregates = default;
-				for (uint argumentIndex = 0;
-					argumentIndex < state.executable.getArgumentCount(); argumentIndex++)
-				{
-					SemanticExecutableArgumentDescriptor argument = state.executable.getArgument(
-						argumentIndex);
-					if (argument.getCall() != value.getId()) continue;
-					if (argument.getOrdinal() < contract.getParameterCount())
-					{
-						SemanticParameterDescriptor declared = state.shared.signatures.getParameter(
-							contract.getId(), argument.getOrdinal());
-						if (declared.getKind() == SemanticParameterKind.WITHIN)
-							continue;
-						aggregates.add(argumentCount, scalarAggregateValueParameter(state.shared, declared));
-					}
-					if (!scalarAppendExpandedConstructionArgument(state, value, contract,
-						argument, block, origin, arguments[..], &argumentCount))
-						return (LoweringValueId)0;
-				}
-				if (aggregates.count != 0)
-				{
-					fixed LoweringValueId[130] operands = default;
-					operands[0] = allocation;
-					for (uint index = 0; index < argumentCount; index++)
-						operands[index + 1] = arguments[index];
-					if (hasWithin)
-						operands[argumentCount + 1] = withinValue;
-					function = scalarTypeAggregateCallTarget(state, block, origin, function,
-						operands[..argumentCount + (hasWithin ? 2 : 1)], 1, &aggregates, state.shared.types.getVoid());
-					if ((uint)function == 0)
-						return (LoweringValueId)0;
-				}
-				LoweringOperandId first = state.shared.builder.appendOperand(
-					LoweringOperandKind.VALUE, (uint)function);
-				state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)allocation);
-				for (uint emittedIndex = 0; emittedIndex < argumentCount; emittedIndex++)
-					state.shared.builder.appendOperand(LoweringOperandKind.VALUE,
-						(uint)arguments[emittedIndex]);
-				if (hasWithin)
-					state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)withinValue);
-				scalarEmitVoid(state, block, LoweringOpcode.CALL_INDIRECT, origin, first,
-					2 + argumentCount + (hasWithin ? 1 : 0));
-				if (state.shared.failed)
-					return (LoweringValueId)0;
-			}
-		}
 		if ((uint)afterConstruction != 0)
 			scalarEmitBranch(state, block, afterConstruction, origin);
 		state.values[semanticIndex] = allocation;
