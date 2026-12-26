@@ -5,6 +5,10 @@
 #include <string.h>
 #include "layout.h"
 
+/* A table that C fills: the table of a base is a member with the base's name, and the shared base is in both. */
+static int32_t one(void *self) { return *(const int *)self; }
+static int32_t two(void *self) { return *(const int *)self + 1; }
+
 int main(void)
 {
 	LayoutRecord record;
@@ -46,6 +50,19 @@ int main(void)
 	if (Layout_easy() != DIFFICULTY_EASY || Layout_isHard(Difficulty_HARD) != 1) {
 		printf("an enum value has the wrong C name or value\n");
 		return 6;
+	}
+	{
+		int item = 1;
+		Both table = {
+			.Hill = { .Root = { .root = one, .twice = two }, .hill = two },
+			.Vale = { .Root = { .root = one, .twice = two }, .vale = two },
+			.both = two,
+			.last = one
+		};
+		if (Layout_useBoth(&item, &table) != 23 * 1000 + 2 * 100 + 2 * 10 + 1) {
+			printf("a table filled by C was not read as the header describes it\n");
+			return 7;
+		}
 	}
 	printf("ok\n");
 	return 0;
