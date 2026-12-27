@@ -119,7 +119,7 @@ export int main()
 
 Direct assignment to an `in` parameter is an error even when the argument is a writable variable. To reset the caller’s variable, the declaration needs `out Size size` and the call needs `reset(out box)`. With those changes the program returns `0`.
 
-An `in` parameter is `const` at its top level, as a local declared `const Size size` is: the function cannot write the parameter, its fields or its fixed arrays, while storage that a pointer or a view in it refers to [stays writable](3-03-constness-signature-compatibility.md#constness-through-pointers-views).
+An `in` parameter is `const` at its top level, as a local declared `const Size size` is: the function cannot write the parameter, its fields or its fixed arrays, while storage that a pointer or a view in it refers to [stays writable][constness-through-pointers-views].
 
 **INVALID EXAMPLE:** The write changes a field of the input `size`.
 
@@ -719,6 +719,7 @@ An [erased reference][erased-storage-void-v] uses existing single-object storage
 [configured-expression]: 1-03-configuration-availability.md#configured-expression
 [const-qualifier]: 3-03-constness-signature-compatibility.md#const-qualifier
 [constant-expressions]: 2-02-expressions-operators-inference.md#constant-expressions
+[constness-through-pointers-views]: 3-03-constness-signature-compatibility.md#constness-through-pointers-views
 [copyable-non-copyable-types]: 2-01-types-values-storage.md#copyable-non-copyable-types
 [declaration-requirements]: 1-03-configuration-availability.md#declaration-requirements
 [default-values-null]: 2-01-types-values-storage.md#default-values-null

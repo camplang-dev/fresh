@@ -77,7 +77,7 @@ This returns `12`. The pointer `p` stays bound to `n`, so `*p = 5` changes `n`. 
 
 ### 3.1.3 Where top-level qualifiers are allowed
 
-A local, field or cast can have a top-level qualifier. An ordinary parameter, a result or a generic type argument cannot. An [`in` parameter](3-01-functions-parameters-calls.md#passing-inputs) is `const` at its top level without writing it. The restriction also covers parameters and results inside [callable types][callable-types] and explicitly typed lambda parameters. A [receiver](#receiver-constness) can still be `const this`.
+A local, field or cast can have a top-level qualifier. An ordinary parameter, a result or a generic type argument cannot. An [`in` parameter][passing-inputs] is `const` at its top level without writing it. The restriction also covers parameters and results inside [callable types][callable-types] and explicitly typed lambda parameters. A [receiver](#receiver-constness) can still be `const this`.
 
 **INVALID EXAMPLE:** The trailing `const` qualifies the entire parameter.
 
@@ -425,6 +425,7 @@ A [virtual or abstract override][overrides] must match exactly. Preserve the wri
 [overrides]: 3-05-structs-classes-inheritance.md#overrides
 [parameter-declarations]: 3-01-functions-parameters-calls.md#parameter-declarations
 [partial-application-postpone]: 4-02-callables-lambdas-captures.md#partial-application-postpone
+[passing-inputs]: 3-01-functions-parameters-calls.md#passing-inputs
 [passing-outputs]: 3-01-functions-parameters-calls.md#passing-outputs
 [public-exported-surfaces]: 5-02-exported-apis-module-compatibility.md#public-exported-surfaces
 [raw-carriers]: 2-03-conversions-casts.md#raw-carriers
