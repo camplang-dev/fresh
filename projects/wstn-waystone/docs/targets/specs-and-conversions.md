@@ -70,10 +70,15 @@ all for Windows, and these call specs:
 | `_pascal` | 16-bit Windows |
 | `_sysv` | 64-bit x86 Linux and macOS |
 | `_msabi` | every 64-bit x86 target |
+| `_fastcall` | 32- and 64-bit Windows |
 
 `_msabi` is the Win64 convention: what 64-bit Windows does anyway, and a
 convention of its own on Linux and macOS, where the interpreter's call stubs and
 callback trampolines make it too.
+
+`_fastcall` is a convention of its own on 32-bit x86, where the first two integer
+and pointer arguments travel in registers. 64-bit Windows accepts it and means its
+ordinary convention.
 
 - The pointer specs have distinct representation keys on Windows X16.
 - The same specs and all their conversion plans are no-ops on Windows x86/x64.

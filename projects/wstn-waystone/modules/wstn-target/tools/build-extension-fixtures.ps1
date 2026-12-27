@@ -48,15 +48,25 @@ if ($childEnvironment["VSCMD_ARG_TGT_ARCH"] -ne $Architecture) {
 New-Item -ItemType Directory -Force -Path $outputRoot | Out-Null
 
 $names = @("valid", "wrong-abi", "truncated", "missing-callback", "callback-failure", "malicious-count", "wrong-host", "missing-entrypoint", "camp-catalog")
-for ($index = 0; $index -lt $names.Count; $index++) {
-	$name = $names[$index]
+function Invoke-Compiler([string] $Arguments) {
 	$compile = New-Object System.Diagnostics.ProcessStartInfo
 	$compile.FileName = $env:ComSpec
 	$compile.UseShellExecute = $false
 	$compile.WorkingDirectory = $outputRoot
 	foreach ($key in $childEnvironment.Keys) { $compile.EnvironmentVariables[$key] = $childEnvironment[$key] }
-	$compile.Arguments = '/d /c cl.exe /nologo /LD /W4 /DWSTN_FIXTURE_KIND={0} "{1}" /Fe:{2}.dll /Fo:{2}.obj' -f $index, $sourceFile, $name
+	$compile.Arguments = "/d /c cl.exe /nologo /LD /W4 $Arguments"
 	$child = [System.Diagnostics.Process]::Start($compile)
 	$child.WaitForExit()
 	if ($child.ExitCode -ne 0) { exit $child.ExitCode }
+}
+
+for ($index = 0; $index -lt $names.Count; $index++) {
+	$name = $names[$index]
+	Invoke-Compiler ('/DWSTN_FIXTURE_KIND={0} "{1}" /Fe:{2}.dll /Fo:{2}.obj' -f $index, $sourceFile, $name)
+}
+
+# The 32-bit _fastcall call fixture of the native call tests.
+if ($Architecture -eq "x86") {
+	$calls = Join-Path $moduleRoot "fixtures\native_call_fixture.c"
+	Invoke-Compiler ('"{0}" /Fe:native-calls.dll /Fo:native-calls.obj' -f $calls)
 }

@@ -29,8 +29,9 @@ public struct TargetCallbackData
 	ulong function;
 	/// The entry the trampoline calls.
 	void* entry;
-	/// On x86, the bytes of arguments the callback removes from the stack when it returns. On x86-64, nonzero when
-	/// the caller passes arguments as Win64 does on a host whose own convention differs.
+	/// On x86, the bytes of arguments the callback removes from the stack when it returns, with bit 32 set for a
+	/// `_fastcall` one. On x86-64, nonzero when the caller passes arguments as Win64 does on a host whose own
+	/// convention differs.
 	ulong stackBytes;
 }
 
@@ -273,11 +274,12 @@ bool addTargetCallbackChunk()
 /// trampoline's [TargetCallbackData] carrying [token] and [function].
 /// @remarks The trampoline lives as long as the process. [entry] is a C-callable function taking the block. On x86,
 /// [stackBytes] is what the callback's own convention removes from the stack when it returns: the size of its
-/// arguments, with a hidden result pointer, for stdcall, and zero for cdecl. Other hosts ignore it. [win64] is for a
-/// callback that native code calls by the Win64 convention on an x86-64 host that otherwise uses System V.
+/// arguments on the stack, with a hidden result pointer, for stdcall and fastcall, and zero for cdecl. Other hosts
+/// ignore it. [win64] is for a callback that native code calls by the Win64 convention on an x86-64 host that
+/// otherwise uses System V, and [fastcall] is for a `_fastcall` one on x86.
 /// Returns the trampoline's address, or 0 when the host cannot generate trampolines.
 public nuint createTargetCallbackTrampoline(nuint token, ulong function, void* entry, uint stackBytes = 0,
-	bool win64 = false)
+	bool win64 = false, bool fastcall = false)
 {
 	if (configured(ARCH_X64 || ARCH_X86))
 	{
@@ -294,10 +296,18 @@ public nuint createTargetCallbackTrampoline(nuint token, ulong function, void* e
 		bool foreign = configured(ARCH_X64) && win64 && !targetStubWindows();
 		if (configured(ARCH_X86))
 		{
+			// A `_fastcall` caller's two registers go below its stack arguments, as the first two words.
+			if (fastcall)
+			{
+				stubByte(&emitter, 0x58);                                               // pop eax
+				stubByte(&emitter, 0x52);                                               // push edx
+				stubByte(&emitter, 0x51);                                               // push ecx
+				stubByte(&emitter, 0x50);                                               // push eax
+			}
 			stubByte(&emitter, 0xB8); stubUInt32(&emitter, (uint)(nuint)&slot[CALLBACK_DATA_OFFSET]);
 			stubByte(&emitter, 0xB9); stubUInt32(&emitter, (uint)(nuint)entry);
 			stubByte(&emitter, 0xE9);
-			stubUInt32(&emitter, (uint)((nuint)chunk - (nuint)slot - 15));
+			stubUInt32(&emitter, (uint)((nuint)chunk - (nuint)slot - (fastcall ? 19 : 15)));
 		}
 		else
 		{
@@ -313,7 +323,9 @@ public nuint createTargetCallbackTrampoline(nuint token, ulong function, void* e
 		data.token = token;
 		data.function = function;
 		data.entry = entry;
-		data.stackBytes = configured(ARCH_X86) ? (ulong)stackBytes : foreign ? 1UL : 0UL;
+		data.stackBytes = foreign ? 1UL : 0UL;
+		if (configured(ARCH_X86))
+			data.stackBytes = fastcall ? (ulong)(stackBytes + 8) | ((ulong)1 << 32) : (ulong)stackBytes;
 		targetCallbackSlotsUsed++;
 		return (nuint)slot;
 	}
@@ -345,6 +357,10 @@ public bool findTargetCallbackTrampoline(nuint address, out nuint token, out ulo
 	}
 	return false;
 }
+
+// Whether the callback in [block] is a 32-bit `_fastcall` one, whose first two stack words are ECX and EDX.
+internal bool callbackFastcall(const ulong* block)
+	=> configured(ARCH_X86) && (((const TargetCallbackData*)(nuint)block[0]).stackBytes >> 32) != 0;
 
 // Whether the caller of the callback in [block] passes its arguments as Win64 does.
 internal bool callbackWindows(const ulong* block)
@@ -401,7 +417,9 @@ bool readTargetCallbackArgumentsX86(const ulong* block, TargetFfiValue* values, 
 	if (!targetStubWindows())
 		data.stackBytes = callbackReturnsMemory(returned, false) ? 4 : 0;
 	const byte* stack = (const byte*)(nuint)block[STUB_SLOT_STACK];
-	uint offset = callbackReturnsMemory(returned, targetStubWindows()) ? 4 : 0;
+	bool fastcall = callbackFastcall(block);
+	uint registers = fastcall ? 0u : 2u;
+	uint offset = (fastcall ? 8u : 0u) + (callbackReturnsMemory(returned, targetStubWindows()) ? 4u : 0u);
 	for (uint index = 0; index < count; index++)
 	{
 		TargetFfiValue* value = &values[index];
@@ -410,21 +428,26 @@ bool readTargetCallbackArgumentsX86(const ulong* block, TargetFfiValue* values, 
 			|| value.kind == TargetFfiValueKind.STRUCT_I32_PAIR)
 			return false;
 		uint width = value.kind == TargetFfiValueKind.I64 || value.kind == TargetFfiValueKind.FP64 ? 8 : 4;
+		// Only integers and pointers of a word or less arrive in a register.
+		bool inRegister = registers < 2 && width == 4 && value.kind != TargetFfiValueKind.FP32
+			&& value.kind != TargetFfiValueKind.AGGREGATE;
+		uint at = inRegister ? registers++ * 4 : offset;
 		if (value.kind == TargetFfiValueKind.AGGREGATE)
 		{
 			width = (uint)value.integer;
 			byte* destination = (byte*)value.pointer;
 			for (uint byteIndex = 0; byteIndex < width; byteIndex++)
-				destination[byteIndex] = stack[offset + byteIndex];
+				destination[byteIndex] = stack[at + byteIndex];
 		}
 		else
 		{
 			ulong bits = 0;
 			for (uint byteIndex = 0; byteIndex < width; byteIndex++)
-				bits |= (ulong)stack[offset + byteIndex] << (byteIndex * 8);
+				bits |= (ulong)stack[at + byteIndex] << (byteIndex * 8);
 			callbackTakeScalar(value, bits);
 		}
-		offset += (width + 3) & ~3U;
+		if (!inRegister)
+			offset += (width + 3) & ~3U;
 	}
 	return true;
 }
@@ -585,7 +608,7 @@ void writeTargetCallbackResultX86(ulong* block, const TargetFfiValue* returned)
 		if (callbackReturnsMemory(returned, targetStubWindows()))
 		{
 			const uint* stack = (const uint*)(nuint)block[STUB_SLOT_STACK];
-			byte* destination = (byte*)(nuint)stack[0];
+			byte* destination = (byte*)(nuint)stack[callbackFastcall(block) ? 2 : 0];
 			for (uint index = 0; index < size; index++)
 				destination[index] = source[index];
 			block[STUB_SLOT_RESULT_RAX] = (ulong)(nuint)destination;
