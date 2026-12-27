@@ -119,6 +119,39 @@ export int main()
 
 Direct assignment to an `in` parameter is an error even when the argument is a writable variable. To reset the caller’s variable, the declaration needs `out Size size` and the call needs `reset(out box)`. With those changes the program returns `0`.
 
+An `in` parameter is `const` at its top level, as a local declared `const Size size` is: the function cannot write the parameter, its fields or its fixed arrays, while storage that a pointer or a view in it refers to [stays writable](3-03-constness-signature-compatibility.md#constness-through-pointers-views).
+
+**INVALID EXAMPLE:** The write changes a field of the input `size`.
+
+```camp
+struct Size { int width; int height; }
+
+void widen(in Size size) { size.width++; }
+
+export int main()
+{
+    Size box = { 3, 4 };
+    widen(box);
+    return box.width;
+}
+```
+
+A write through a pointer field is valid, because that storage is not part of the input. This returns `5`.
+
+```camp
+struct Counter { int* total; }
+
+void add(in Counter counter, int amount) { *counter.total = *counter.total + amount; }
+
+export int main()
+{
+    int total = 2;
+    Counter counter = { &total };
+    add(counter, 3);
+    return total;
+}
+```
+
 **Rationale (non-normative)**
 
 If the function could replace its input, the same assignment could change the caller’s variable in one call and only a temporary in another. The caller would have to know which conversions occurred to predict the effect.
