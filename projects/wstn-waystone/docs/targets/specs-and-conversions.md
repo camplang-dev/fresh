@@ -58,10 +58,22 @@ compiler, the same way for every library. The built-in entries agree with that.
 A C tree is written for the built-in targets only, so an entry matters to C when
 it is for one of them.
 
-## Built-in Windows specifications
+## Built-in specifications
 
-The built-in extension declares `_near`, `_far`, and `_huge`, plus `_cdecl`,
-`_stdcall`, and `_pascal`. All their entries are for `OS_WINDOWS`.
+The built-in extension declares the pointer specs `_near`, `_far`, and `_huge`,
+all for Windows, and these call specs:
+
+| Spec | Targets |
+|---|---|
+| `_cdecl` | Windows; 32-bit x86 Linux |
+| `_stdcall` | Windows |
+| `_pascal` | 16-bit Windows |
+| `_sysv` | 64-bit x86 Linux and macOS |
+| `_msabi` | every 64-bit x86 target |
+
+`_msabi` is the Win64 convention: what 64-bit Windows does anyway, and a
+convention of its own on Linux and macOS, where the interpreter's call stubs and
+callback trampolines make it too.
 
 - The pointer specs have distinct representation keys on Windows X16.
 - The same specs and all their conversion plans are no-ops on Windows x86/x64.

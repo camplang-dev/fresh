@@ -12,11 +12,13 @@ namespace Wstn;
 // without a code generator of its own.
 
 inline uint CALLBACK_CHUNK_BYTES = 65536;
-inline uint CALLBACK_HEADER_BYTES = 512;
+inline uint CALLBACK_HEADER_BYTES = 1024;
+// Where a chunk holds the thunk for Win64 callers on a System V host, after the host's own.
+inline uint CALLBACK_WIN64_THUNK = 384;
 inline uint CALLBACK_SLOT_BYTES = 64;
 inline uint CALLBACK_DATA_OFFSET = 32;
 inline uint CALLBACK_MAX_CHUNKS = 256;
-inline uint CALLBACK_SLOTS_PER_CHUNK = 1016;
+inline uint CALLBACK_SLOTS_PER_CHUNK = 1008;
 
 /// Carries one callback trampoline's identity to its entry as block slot 0.
 public struct TargetCallbackData
@@ -27,7 +29,8 @@ public struct TargetCallbackData
 	ulong function;
 	/// The entry the trampoline calls.
 	void* entry;
-	/// The bytes of arguments the callback removes from the stack when it returns; only x86 code reads it.
+	/// On x86, the bytes of arguments the callback removes from the stack when it returns. On x86-64, nonzero when
+	/// the caller passes arguments as Win64 does on a host whose own convention differs.
 	ulong stackBytes;
 }
 
@@ -107,6 +110,56 @@ void emitTargetCallbackThunk(TargetStubEmitter* emitter, bool windows)
 	callbackLoadSse(emitter, 0, shadow, STUB_SLOT_RESULT_XMM0);
 	callbackLoadSse(emitter, 1, shadow, STUB_SLOT_RESULT_XMM1);
 	stubByte(emitter, 0xC9);                              // leave
+	stubByte(emitter, 0xC3);                              // ret
+}
+
+// movups [rsp + offset], xmmN, or the reverse when [load]
+void callbackMoveVector(TargetStubEmitter* emitter, uint index, uint offset, bool load)
+{
+	if (index >= 8)
+		stubByte(emitter, 0x44);
+	stubByte(emitter, 0x0F);
+	stubByte(emitter, load ? 0x10 : 0x11);
+	stubByte(emitter, 0x84 | ((index & 7) << 3));
+	stubByte(emitter, 0x24);
+	stubUInt32(emitter, offset);
+}
+
+// The thunk for a `_msabi` callback on a System V host, entered with r11 pointing at the trampoline's data. It takes
+// the arguments as Win64 passes them and calls the entry as the host does, keeping RDI, RSI and XMM6 to XMM15, which
+// a Win64 caller expects its callee to keep and a System V function may change.
+void emitTargetWin64CallbackThunk(TargetStubEmitter* emitter)
+{
+	uint block = 160;
+	stubByte(emitter, 0x55);                              // push rbp
+	stubByte(emitter, 0x48); stubByte(emitter, 0x89); stubByte(emitter, 0xE5);   // mov rbp, rsp
+	stubByte(emitter, 0x57);                              // push rdi
+	stubByte(emitter, 0x56);                              // push rsi
+	stubByte(emitter, 0x48); stubByte(emitter, 0x81); stubByte(emitter, 0xEC);   // sub rsp, block + vectors
+	stubUInt32(emitter, block + 160);
+	for (uint index = 0; index < 10; index++)
+		callbackMoveVector(emitter, 6 + index, block + index * 16, false);
+	callbackStoreInteger(emitter, 11, 0, 0);              // slot 0: the trampoline's data
+	for (uint index = 0; index < 4; index++)
+		callbackStoreInteger(emitter, stubIntegerRegister(true, index), 0, STUB_SLOT_INT_ARGUMENTS + index);
+	for (uint index = 0; index < 4; index++)
+		callbackStoreSse(emitter, index, 0, STUB_SLOT_SSE_ARGUMENTS + index);
+	stubByte(emitter, 0x48); stubByte(emitter, 0x8D); stubByte(emitter, 0x85);   // lea rax, [rbp + 16 + shadow]
+	stubUInt32(emitter, 48);
+	callbackStoreInteger(emitter, 0, 0, STUB_SLOT_STACK);
+	stubByte(emitter, 0x49); stubByte(emitter, 0x8B); stubByte(emitter, 0x43); stubByte(emitter, 0x10);   // mov rax, [r11 + 16]
+	stubByte(emitter, 0x48); stubByte(emitter, 0x8D); stubByte(emitter, 0x3C); stubByte(emitter, 0x24);   // lea rdi, [rsp]
+	stubByte(emitter, 0xFF); stubByte(emitter, 0xD0);     // call rax
+	callbackLoadInteger(emitter, 0, 0, STUB_SLOT_RESULT_RAX);
+	callbackLoadInteger(emitter, 2, 0, STUB_SLOT_RESULT_RDX);
+	callbackLoadSse(emitter, 0, 0, STUB_SLOT_RESULT_XMM0);
+	callbackLoadSse(emitter, 1, 0, STUB_SLOT_RESULT_XMM1);
+	for (uint index = 0; index < 10; index++)
+		callbackMoveVector(emitter, 6 + index, block + index * 16, true);
+	stubByte(emitter, 0x48); stubByte(emitter, 0x8D); stubByte(emitter, 0x65); stubByte(emitter, 0xF0);   // lea rsp, [rbp - 16]
+	stubByte(emitter, 0x5E);                              // pop rsi
+	stubByte(emitter, 0x5F);                              // pop rdi
+	stubByte(emitter, 0x5D);                              // pop rbp
 	stubByte(emitter, 0xC3);                              // ret
 }
 
@@ -200,7 +253,15 @@ bool addTargetCallbackChunk()
 		emitTargetCallbackThunkX86(&emitter, stackBytesOffset);
 	}
 	else
+	{
 		emitTargetCallbackThunk(&emitter, targetStubWindows());
+		if (!targetStubWindows())
+		{
+			TargetStubEmitter other = default;
+			other.code = &((byte*)chunk)[CALLBACK_WIN64_THUNK];
+			emitTargetWin64CallbackThunk(&other);
+		}
+	}
 	ulong* table = (ulong*)targetCallbackChunks;
 	table[targetCallbackChunkCount] = (ulong)(nuint)chunk;
 	targetCallbackChunkCount++;
@@ -212,9 +273,11 @@ bool addTargetCallbackChunk()
 /// trampoline's [TargetCallbackData] carrying [token] and [function].
 /// @remarks The trampoline lives as long as the process. [entry] is a C-callable function taking the block. On x86,
 /// [stackBytes] is what the callback's own convention removes from the stack when it returns: the size of its
-/// arguments, with a hidden result pointer, for stdcall, and zero for cdecl. Other hosts ignore it.
+/// arguments, with a hidden result pointer, for stdcall, and zero for cdecl. Other hosts ignore it. [win64] is for a
+/// callback that native code calls by the Win64 convention on an x86-64 host that otherwise uses System V.
 /// Returns the trampoline's address, or 0 when the host cannot generate trampolines.
-public nuint createTargetCallbackTrampoline(nuint token, ulong function, void* entry, uint stackBytes = 0)
+public nuint createTargetCallbackTrampoline(nuint token, ulong function, void* entry, uint stackBytes = 0,
+	bool win64 = false)
 {
 	if (configured(ARCH_X64 || ARCH_X86))
 	{
@@ -228,6 +291,7 @@ public nuint createTargetCallbackTrampoline(nuint token, ulong function, void* e
 		byte* slot = &chunk[CALLBACK_HEADER_BYTES + targetCallbackSlotsUsed * CALLBACK_SLOT_BYTES];
 		TargetStubEmitter emitter = default;
 		emitter.code = slot;
+		bool foreign = configured(ARCH_X64) && win64 && !targetStubWindows();
 		if (configured(ARCH_X86))
 		{
 			stubByte(&emitter, 0xB8); stubUInt32(&emitter, (uint)(nuint)&slot[CALLBACK_DATA_OFFSET]);
@@ -240,7 +304,7 @@ public nuint createTargetCallbackTrampoline(nuint token, ulong function, void* e
 			stubByte(&emitter, 0x4C); stubByte(&emitter, 0x8D); stubByte(&emitter, 0x1D); // lea r11, [rip + data]
 			stubUInt32(&emitter, CALLBACK_DATA_OFFSET - 7);
 			stubByte(&emitter, 0xE9);                                                   // jmp thunk
-			long relative = (long)(nuint)chunk - (long)(nuint)slot - 12;
+			long relative = (long)(nuint)chunk - (long)(nuint)slot - 12 + (foreign ? (long)CALLBACK_WIN64_THUNK : 0);
 			stubUInt32(&emitter, (uint)relative);
 		}
 		while (emitter.length < CALLBACK_DATA_OFFSET)
@@ -249,7 +313,7 @@ public nuint createTargetCallbackTrampoline(nuint token, ulong function, void* e
 		data.token = token;
 		data.function = function;
 		data.entry = entry;
-		data.stackBytes = stackBytes;
+		data.stackBytes = configured(ARCH_X86) ? (ulong)stackBytes : foreign ? 1UL : 0UL;
 		targetCallbackSlotsUsed++;
 		return (nuint)slot;
 	}
@@ -282,14 +346,22 @@ public bool findTargetCallbackTrampoline(nuint address, out nuint token, out ulo
 	return false;
 }
 
-bool callbackReturnsMemory(const TargetFfiValue* returned)
+// Whether the caller of the callback in [block] passes its arguments as Win64 does.
+internal bool callbackWindows(const ulong* block)
+{
+	if (configured(ARCH_X86))
+		return targetStubWindows();
+	return targetStubWindows() || ((const TargetCallbackData*)(nuint)block[0]).stackBytes != 0;
+}
+
+bool callbackReturnsMemory(const TargetFfiValue* returned, bool windows)
 {
 	if (returned.kind != TargetFfiValueKind.AGGREGATE)
 		return false;
 	uint size = (uint)returned.integer;
-	if (configured(ARCH_X86) && !targetStubWindows())
+	if (configured(ARCH_X86) && !windows)
 		return true;
-	if (targetStubWindows())
+	if (windows)
 		return !(size == 1 || size == 2 || size == 4 || size == 8);
 	return size > 16;
 }
@@ -327,9 +399,9 @@ bool readTargetCallbackArgumentsX86(const ulong* block, TargetFfiValue* values, 
 {
 	TargetCallbackData* data = (TargetCallbackData*)(nuint)block[0];
 	if (!targetStubWindows())
-		data.stackBytes = callbackReturnsMemory(returned) ? 4 : 0;
+		data.stackBytes = callbackReturnsMemory(returned, false) ? 4 : 0;
 	const byte* stack = (const byte*)(nuint)block[STUB_SLOT_STACK];
-	uint offset = callbackReturnsMemory(returned) ? 4 : 0;
+	uint offset = callbackReturnsMemory(returned, targetStubWindows()) ? 4 : 0;
 	for (uint index = 0; index < count; index++)
 	{
 		TargetFfiValue* value = &values[index];
@@ -371,7 +443,7 @@ public bool readTargetCallbackArguments(
 {
 	if (configured(ARCH_X86))
 		return readTargetCallbackArgumentsX86(block, values, count, returned);
-	bool windows = targetStubWindows();
+	bool windows = callbackWindows(block);
 	uint integerLimit = windows ? 4 : 6;
 	uint sseLimit = windows ? 4 : 8;
 	uint integerUsed = 0;
@@ -379,7 +451,7 @@ public bool readTargetCallbackArguments(
 	uint stackUsed = 0;
 	uint position = 0;
 	const ulong* stack = (const ulong*)(nuint)block[STUB_SLOT_STACK];
-	if (callbackReturnsMemory(returned))
+	if (callbackReturnsMemory(returned, windows))
 	{
 		integerUsed = 1;
 		position = 1;
@@ -491,7 +563,7 @@ void writeTargetCallbackResultX86(ulong* block, const TargetFfiValue* returned)
 		return;
 	TargetCallbackData* data = (TargetCallbackData*)(nuint)block[0];
 	if (!targetStubWindows())
-		data.stackBytes = callbackReturnsMemory(returned) ? 4 : 0;
+		data.stackBytes = callbackReturnsMemory(returned, false) ? 4 : 0;
 	if (returned.kind == TargetFfiValueKind.POINTER)
 		block[STUB_SLOT_RESULT_RAX] = (ulong)(nuint)returned.pointer;
 	else if (returned.kind == TargetFfiValueKind.FP64)
@@ -510,7 +582,7 @@ void writeTargetCallbackResultX86(ulong* block, const TargetFfiValue* returned)
 	{
 		uint size = (uint)returned.integer;
 		const byte* source = (const byte*)returned.pointer;
-		if (callbackReturnsMemory(returned))
+		if (callbackReturnsMemory(returned, targetStubWindows()))
 		{
 			const uint* stack = (const uint*)(nuint)block[STUB_SLOT_STACK];
 			byte* destination = (byte*)(nuint)stack[0];
@@ -551,14 +623,15 @@ public void writeTargetCallbackResult(ulong* block, const TargetFfiValue* return
 	{
 		uint size = (uint)returned.integer;
 		const byte* source = (const byte*)returned.pointer;
-		if (callbackReturnsMemory(returned))
+		bool windows = callbackWindows(block);
+		if (callbackReturnsMemory(returned, windows))
 		{
 			byte* destination = (byte*)(nuint)block[STUB_SLOT_INT_ARGUMENTS];
 			for (uint index = 0; index < size; index++)
 				destination[index] = source[index];
 			block[STUB_SLOT_RESULT_RAX] = (ulong)(nuint)destination;
 		}
-		else if (targetStubWindows())
+		else if (windows)
 			stubCopyToBlock(block, STUB_SLOT_RESULT_RAX, source, 0, size);
 		else
 		{
