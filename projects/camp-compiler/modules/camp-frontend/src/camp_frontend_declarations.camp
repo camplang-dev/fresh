@@ -970,6 +970,25 @@ CompilerDiagnosticCode compilationExpansionCollisionCode(
 	return CompilerDiagnosticCode.NONE;
 }
 
+/// Reports whether [diagnostic] is about a written declaration and a function generated for a declaration, and
+/// writes the two symbols.
+bool compilationAuthoredAgainstGenerated(SymbolIndex* symbols, SymbolDiagnostic diagnostic, out SymbolId authored,
+	out SymbolId generated)
+{
+	authored = default;
+	generated = default;
+	if ((uint)diagnostic.symbol == 0 || (uint)diagnostic.relatedSymbol == 0)
+		return false;
+	SymbolOriginKind first = symbols.getSymbol((uint)diagnostic.symbol - 1).getContract().getOrigin();
+	SymbolOriginKind second = symbols.getSymbol((uint)diagnostic.relatedSymbol - 1).getContract().getOrigin();
+	bool firstWritten = first == SymbolOriginKind.AUTHORED && second == SymbolOriginKind.DECLARATION_EXPANSION;
+	if (!firstWritten && (first != SymbolOriginKind.DECLARATION_EXPANSION || second != SymbolOriginKind.AUTHORED))
+		return false;
+	authored = firstWritten ? diagnostic.symbol : diagnostic.relatedSymbol;
+	generated = firstWritten ? diagnostic.relatedSymbol : diagnostic.symbol;
+	return true;
+}
+
 bool collectCompilationSymbolDiagnostics(
 	CompilerDiagnosticStore* destination,
 	AbiExpansion* expansion,
@@ -982,6 +1001,22 @@ bool collectCompilationSymbolDiagnostics(
 	for (uint index = 0; index < symbols.getDiagnosticCount(); index++)
 	{
 		SymbolDiagnostic diagnostic = symbols.getDiagnostic(index);
+		// A written declaration that takes the C name of a generated function is reported for it: the two
+		// would otherwise be told apart by renaming one (5-03).
+		if (diagnostic.code == SymbolDiagnosticCode.NATIVE_NAME_COLLISION)
+		{
+			SymbolId authored = default;
+			SymbolId generated = default;
+			if (!compilationAuthoredAgainstGenerated(symbols, diagnostic, out authored, out generated))
+				continue;
+			SymbolDescriptor written = symbols.getSymbol((uint)authored - 1);
+			SymbolDescriptor helper = symbols.getSymbol((uint)generated - 1);
+			hasFatal = true;
+			if (!appendCompilationNativeCollision(destination, symbols, { written.document, written.nameSpan },
+				{ helper.document, helper.nameSpan }, authored, generated))
+				return false;
+			continue;
+		}
 		CompilerDiagnosticCode code = compilationExpansionCollisionCode(symbols, diagnostic);
 		if (code == CompilerDiagnosticCode.NONE)
 			continue;
@@ -997,23 +1032,18 @@ bool collectCompilationSymbolDiagnostics(
 		}
 		if (code == SEMANTIC_CALLABLE_NAME_COLLISION)
 		{
-			// A top-level function that takes the name of a generated lifecycle helper collides on the
-			// native symbol: it is reported at the function, as the bootstrap does.
-			SymbolDescriptor primary = symbols.getSymbol((uint)diagnostic.symbol - 1);
-			SymbolDescriptor related = symbols.getSymbol((uint)diagnostic.relatedSymbol - 1);
-			bool primaryGenerated = primary.getContract().getOrigin() == SymbolOriginKind.DECLARATION_EXPANSION;
-			SymbolDescriptor authored = primaryGenerated ? related : primary;
-			SymbolDescriptor generated = primaryGenerated ? primary : related;
-			if (authored.getContract().getOrigin() == SymbolOriginKind.AUTHORED
-				&& generated.getContract().getOrigin() == SymbolOriginKind.DECLARATION_EXPANSION
-				&& compilationSymbolIsTopLevel(symbols, authored)
-				&& (generated.getName().compareTo("create") == 0 || generated.getName().compareTo("destroy") == 0))
+			// A written function that takes the C name of a generated one collides on the native symbol: it is
+			// reported at the written function, as the bootstrap does.
+			SymbolId authored = default;
+			SymbolId generated = default;
+			if (compilationAuthoredAgainstGenerated(symbols, diagnostic, out authored, out generated)
+				&& symbols.getSymbol((uint)authored - 1).getNativeName()
+					.compareTo(symbols.getSymbol((uint)generated - 1).getNativeName()) == 0)
 			{
-				if (!appendCompilerCatalogDiagnostic(destination, SEMANTIC_NATIVE_NAME_COLLISION,
-					{ authored.document, authored.nameSpan }, { generated.document, generated.nameSpan },
-					compilationNamespaceArgument(symbols, authored.id, true),
-					compilationNamespaceArgument(symbols, generated.id, true),
-					thirdArgument: compilationTextArgument(generated.getNativeName())))
+				SymbolDescriptor written = symbols.getSymbol((uint)authored - 1);
+				SymbolDescriptor helper = symbols.getSymbol((uint)generated - 1);
+				if (!appendCompilationNativeCollision(destination, symbols, { written.document, written.nameSpan },
+					{ helper.document, helper.nameSpan }, authored, generated))
 					return false;
 				continue;
 			}
@@ -1426,6 +1456,98 @@ public CompilationPhaseOutcome compilationValidateNativeProjectionSymbols(Semant
 		return CompilationPhaseOutcome.FAILED;
 	}
 	return CompilationPhaseOutcome.CONTINUE;
+}
+
+/// Reports a written declaration that takes the C name generated for a type and an interface it declares
+/// (5-03): a member named as the class's accessor, and any declaration named as the witness pointer of an
+/// exported pair, which a consumer links to by that name.
+public CompilationPhaseOutcome compilationValidateNativeInterfaceNames(SemanticTypeSystem* types,
+	SymbolIndex* symbols, ModuleId root, CompilerDiagnosticStore* diagnostics)
+{
+	CompilationPhaseOutcome outcome = CompilationPhaseOutcome.CONTINUE;
+	for (uint index = 0; index < types.getInterfaceRelationCount(); index++)
+	{
+		SemanticTypeRelation relation = types.getInterfaceRelation(index);
+		SemanticTypeDescriptor source = types.getType(relation.getSource());
+		if ((uint)source.symbol == 0 || source.externStorage)
+			continue;
+		SymbolDescriptor owner = symbols.getSymbol((uint)source.symbol - 1);
+		if (symbols.getDocumentModule(owner.document) != root)
+			continue;
+		fixed SemanticTypeId[32] layout = default;
+		uint layoutCount = types.collectInterfaceLayout(relation.getTarget(), layout[..]);
+		for (uint layoutIndex = 0; layoutIndex < layoutCount; layoutIndex++)
+		{
+			SymbolId contract = types.getType(layout[layoutIndex]).symbol;
+			if ((uint)contract == 0)
+				continue;
+			SymbolDescriptor surface = symbols.getSymbol((uint)contract - 1);
+			// A class whose base implements the interface inherits its accessor.
+			if (owner.kind == SymbolKind.CLASS
+				&& !types.implementsInterface(types.getBaseClass(source.id), layout[layoutIndex]))
+			{
+				fixed char[COMPILER_DIAGNOSTIC_TEXT_CAPACITY] accessor = default;
+				uint accessorLength = appendCompilerDisplayText(accessor[..], 0, owner.getNativeName());
+				accessorLength = appendCompilerDisplayText(accessor[..], accessorLength, "_get");
+				accessorLength = appendCompilerDisplayText(accessor[..], accessorLength, surface.getName());
+				CompilationPhaseOutcome reported = compilationReportNativeInterfaceName(symbols, root,
+					accessor[..accessorLength], owner, surface, owner.id, diagnostics);
+				if (reported == CompilationPhaseOutcome.RESOURCE_FAILED)
+					return reported;
+				if (reported == CompilationPhaseOutcome.FAILED)
+					outcome = reported;
+			}
+			if (!semanticSymbolIsLinkable(symbols, owner.id) || !semanticSymbolIsLinkable(symbols, contract))
+				continue;
+			fixed char[COMPILER_DIAGNOSTIC_TEXT_CAPACITY] witness = default;
+			uint length = 0;
+			if ((uint)owner.owner != 0 && symbols.getSymbol((uint)owner.owner - 1).kind == SymbolKind.NAMESPACE)
+			{
+				length = appendCompilerDisplayText(witness[..], length,
+					symbols.getSymbol((uint)owner.owner - 1).getNativeName());
+				length = appendCompilerDisplayText(witness[..], length, "_");
+			}
+			length = appendCompilerDisplayText(witness[..], length, owner.getNativeName());
+			length = appendCompilerDisplayText(witness[..], length, "_");
+			length = appendCompilerDisplayText(witness[..], length, surface.getNativeName());
+			CompilationPhaseOutcome named = compilationReportNativeInterfaceName(symbols, root, witness[..length],
+				owner, surface, default, diagnostics);
+			if (named == CompilationPhaseOutcome.RESOURCE_FAILED)
+				return named;
+			if (named == CompilationPhaseOutcome.FAILED)
+				outcome = named;
+		}
+	}
+	return outcome;
+}
+
+/// Reports each written declaration of [root] named [nativeName], which is generated for [owner] and [surface].
+/// A nonzero [memberOf] reports only its members: the others collide with the generated function itself.
+CompilationPhaseOutcome compilationReportNativeInterfaceName(SymbolIndex* symbols, ModuleId root,
+	const char[] nativeName, SymbolDescriptor owner, SymbolDescriptor surface, SymbolId memberOf,
+	CompilerDiagnosticStore* diagnostics)
+{
+	CompilationPhaseOutcome outcome = CompilationPhaseOutcome.CONTINUE;
+	for (SymbolDescriptor other = symbols.findNativeName(nativeName); (uint)other.id != 0;
+		other = symbols.findNativeName(nativeName, other.id))
+	{
+		if (other.getContract().getOrigin() != SymbolOriginKind.AUTHORED
+			|| symbols.getDocumentModule(other.document) != root
+			|| ((uint)memberOf != 0 && other.owner != memberOf))
+			continue;
+		fixed char[COMPILER_DIAGNOSTIC_TEXT_CAPACITY] declared = default;
+		uint declaredLength = appendCompilerDisplayText(declared[..], 0, owner.getName());
+		declaredLength = appendCompilerDisplayText(declared[..], declaredLength, ": ");
+		declaredLength = appendCompilerDisplayText(declared[..], declaredLength, surface.getName());
+		if (!appendCompilerCatalogDiagnostic(diagnostics, SEMANTIC_NATIVE_NAME_COLLISION,
+			{ other.document, other.nameSpan }, { owner.document, owner.nameSpan },
+			compilationNamespaceArgument(symbols, other.id, true),
+			compilationTextArgument(declared[..declaredLength]),
+			thirdArgument: compilationTextArgument(nativeName)))
+			return CompilationPhaseOutcome.RESOURCE_FAILED;
+		outcome = CompilationPhaseOutcome.FAILED;
+	}
+	return outcome;
 }
 
 /// Checks final symbols so an authored source name and its own projection can share an override.
