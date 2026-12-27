@@ -392,6 +392,7 @@ tools/run-tests.sh scenario cli/03        # one scenario group
 tools/run-tests.sh scenario cli-03-07     # one scenario
 tools/run-tests.sh module camp-semantics  # one module's unit tests
 tools/run-tests.sh c-clients              # C clients of the Camp and Waystone public headers (strict C99, both headers)
+tools/run-tests.sh x86                    # the 32-bit Windows runtime tests
 tools/run-tests.sh changed                # unit tests of the modules changed since HEAD
 tools/run-tests.sh cross                  # Bootstrap still builds Camp (below)
 tools/run-tests.sh gate                   # everything this host runs
@@ -401,6 +402,9 @@ tools/run-tests.sh gate                   # everything this host runs
   `run-portability-fixtures.sh`), the
   validations and the cross-compile check. `c-clients` needs a Unix host, so on Windows `gate` says that it
   skips it.
+- `x86` runs the unit tests of `wstn-runtime`, `wstn-target` and `wstn-aot` as 32-bit Windows programs
+  (`--target msvc-windows-x86`), after building the x86 extension fixtures. `gate` includes it on Windows. Without
+  Windows or the 32-bit MSVC tools it says why and is skipped.
 - `changed` never expands to the golden suite. Add the groups your change
   concerns yourself.
 - Results are one line per group, plus a summary to paste into a commit or

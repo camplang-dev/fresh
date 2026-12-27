@@ -7,6 +7,7 @@
 #   tools/run-tests.ps1 scenario cli-03-07
 #   tools/run-tests.ps1 module camp-semantics
 #   tools/run-tests.ps1 changed
+#   tools/run-tests.ps1 x86
 #   tools/run-tests.ps1 cross
 #   tools/run-tests.ps1 gate
 param([Parameter(Position = 0)][string]$Command, [Parameter(Position = 1)][string]$Argument)
@@ -91,7 +92,7 @@ function Invoke-CampcTest([string]$Dir, [string]$Build, [string[]]$Options = @()
 		else { Write-Output 'run-tests: cl.exe is not on PATH (no Visual Studio environment); the MSVC tests are skipped' }
 	}
 	# The build compiler builds WIR by default; unit tests run as native programs.
-	if ($compiler -eq $tool) { $Options = @(Get-NativeTargetOptions $compiler) + $Options }
+	if ($compiler -eq $tool -and $Options -notcontains '--target') { $Options = @(Get-NativeTargetOptions $compiler) + $Options }
 	Write-Output "+ (cd $Dir; $compiler test $Build $($Options -join ' '))"
 	$hadHome = Test-Path Env:CAMP_HOME
 	$savedHome = $env:CAMP_HOME
@@ -116,6 +117,36 @@ function Invoke-CampcTest([string]$Dir, [string]$Build, [string[]]$Options = @()
 	if ($summary) { Write-Output "${Dir}: $summary" }
 	$script:lines += "$Dir $($Options -join ' '): $(if ($summary) { $summary } else { "no summary (status $status)" })"
 	if ($status -ne 0) { $script:failed++; Write-Output "  full output: $log" }
+}
+
+# The 32-bit x86 compiler of the Visual Studio that campc and the fixture builder use, or nothing without one.
+function Find-X86Compiler {
+	$installation = $env:WSTN_VSINSTALLDIR
+	if (-not $installation) {
+		$locator = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+		if (-not (Test-Path -LiteralPath $locator)) { return }
+		$installation = & $locator -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+	}
+	if ($installation) {
+		Get-ChildItem -Path (Join-Path $installation 'VC\Tools\MSVC\*\bin\Host*\x86\cl.exe') -ErrorAction SilentlyContinue | Select-Object -First 1
+	}
+}
+
+# The runtime tests of the Waystone modules whose native code differs on 32-bit Windows, built and run as x86 programs.
+function Invoke-X86Tests {
+	$reason = $null
+	if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) { $reason = 'they run on Windows' }
+	elseif (-not (Find-X86Compiler)) { $reason = 'no 32-bit MSVC tools were found' }
+	if ($reason) {
+		Write-Output "run-tests: the 32-bit tests are skipped ($reason)"
+		$script:lines += "x86: skipped ($reason)"
+		return
+	}
+	$builder = Join-Path $repoRoot 'projects/wstn-waystone/modules/wstn-target/tools/build-extension-fixtures.ps1'
+	Invoke-Step 'x86 fixtures' { & powershell -NoProfile -ExecutionPolicy Bypass -File $builder -Architecture x86 }
+	foreach ($name in @('wstn-runtime', 'wstn-target', 'wstn-aot')) {
+		Invoke-CampcTest "projects/wstn-waystone/modules/$name" "$name.campbuild" @('--target', 'msvc-windows-x86')
+	}
 }
 
 function Write-Summary {
@@ -171,6 +202,10 @@ switch ($Command) {
 		Write-Output "(the golden suite is never part of 'changed'; add the groups your change concerns)"
 		Write-Summary
 	}
+	'x86' {
+		Invoke-X86Tests
+		Write-Summary
+	}
 	'cross' {
 		. (Join-Path $PSScriptRoot 'find-bash.ps1')
 		Set-Location -LiteralPath $repoRoot
@@ -199,11 +234,12 @@ switch ($Command) {
 		Invoke-CampcTest $suite 'camp-testsuite.campbuild'
 		Invoke-CampcTest $scenarios 'camp-scenarios.campbuild'
 		if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
+			Invoke-X86Tests
 			$script:lines += 'c-clients: skipped on Windows (test_clients.py needs a Unix host)'
 		} else {
 			Invoke-Step 'c-clients' { & bash (Join-Path $repoRoot 'tools/run-tests.sh') c-clients }
 		}
 		Write-Summary
 	}
-	default { Get-Content $PSCommandPath | Select-Object -Skip 1 -First 10 | ForEach-Object { $_ -replace '^# ?', '' }; exit 2 }
+	default { Get-Content $PSCommandPath | Select-Object -Skip 1 -First 11 | ForEach-Object { $_ -replace '^# ?', '' }; exit 2 }
 }

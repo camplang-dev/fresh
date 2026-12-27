@@ -9,6 +9,7 @@
 #   tools/run-tests.sh module camp-semantics  one module's unit tests
 #   tools/run-tests.sh changed                unit tests of the modules changed since HEAD (never the golden suite)
 #   tools/run-tests.sh c-clients              the C clients of the Camp and Waystone public headers, strict C99
+#   tools/run-tests.sh x86                    the 32-bit Windows runtime tests (Windows only, through run-tests.ps1)
 #   tools/run-tests.sh cross [CAMPC]          Bootstrap still builds Fresh (tools/cross-compile-check.sh)
 #   tools/run-tests.sh gate                   everything this host runs; only when steering asks
 #
@@ -30,7 +31,7 @@ log="$logdir/LAST.log"
 failed_groups=0
 passed_lines=()
 
-usage() { sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+usage() { sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 source "$repo_root/tools/native-target.sh"
 need_tool() { [ -x "$tool" ] || { echo "run-tests: no build compiler (set CAMP_BOOTSTRAP_TOOL, or write its path in local/bootstrap-tool; TESTING.md section 7)" >&2; exit 2; }; }
 
@@ -196,6 +197,11 @@ case "$command" in
 			passed_lines+=("c-clients: FAILED"); failed_groups=$((failed_groups + 1)); echo "  full output: $log"
 		fi
 		summary ;;
+	x86)
+		case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) ;; *) echo "run-tests: the 32-bit tests are skipped (they run on Windows)"; exit 0 ;; esac
+		need_tool
+		# One implementation: the PowerShell twin builds the fixtures and finds the 32-bit tools.
+		CAMP_BOOTSTRAP_TOOL="$(cygpath -w "$tool")" exec powershell -NoProfile -ExecutionPolicy Bypass -File "$(cygpath -w "$repo_root/tools/run-tests.ps1")" x86 ;;
 	cross)
 		[ $# -le 1 ] || usage
 		exec "$repo_root/tools/cross-compile-check.sh" "$@" ;;
@@ -226,6 +232,7 @@ case "$command" in
 		campc_test "$scenarios" camp-scenarios.campbuild
 		case "$(uname -s)" in
 			Darwin|Linux) step c-clients "$repo_root/tools/run-tests.sh" c-clients ;;
+			MINGW*|MSYS*|CYGWIN*) step x86 "$repo_root/tools/run-tests.sh" x86 ;;
 		esac
 		summary ;;
 	*) usage ;;
