@@ -42,6 +42,22 @@ TargetSpecEntryDeclaration[] entries = {
 };
 ```
 
+## The C spelling
+
+A C tree and a public header define `WSTN_CDECL` and `WSTN_STDCALL` by the C
+compiler, the same way for every library. The built-in entries agree with that.
+
+- An entry that spells `_cdecl` or `_stdcall` differently wins on its target. A
+  tree redefines the macro there, and a public header uses a macro of its own,
+  such as `HL_STDCALL_CALL`. An entry without a spelling changes nothing.
+- Any other specification has its own macro, `WSTN_REGCALL` for `_regcall` in a
+  tree and `HL_REGCALL_CALL` in a public header. It is defined only on targets
+  whose entry gives a spelling, or has the C convention without one. A function
+  with it on another target is refused.
+
+A C tree is written for the built-in targets only, so an entry matters to C when
+it is for one of them.
+
 ## Built-in Windows specifications
 
 The built-in extension declares `_near`, `_far`, and `_huge`, plus `_cdecl`,

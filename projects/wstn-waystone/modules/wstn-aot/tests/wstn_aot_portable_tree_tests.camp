@@ -201,18 +201,45 @@ internal WirAotStreamResult streamAotPortableTreeInputs(const WirAotPortableInpu
 	return streamAotPortableTreeOnTargets(inputs, entry, kind, capture, chosen[first..]);
 }
 
-internal WirAotStreamResult streamAotPortableTreeOnTargets(const WirAotPortableInput[] inputs, const byte[] entry,
-	TargetAotArtifactKind kind, AotTreeCapture* capture, const TargetAotText[] requested,
-	within Allocator* allocator, thrown Assertion*)
+// A catalog of the built-in targets, with [extension] when one is given. The caller releases it.
+internal escaped TargetCatalog* makeAotBuiltInCatalog(const TargetExtensionRegistration* extension = null,
+	within allocator, thrown Assertion*)
 {
 	TargetCatalogBuilderCreateResult begun = TargetCatalogBuilder.begin(null);
 	assert(begun.succeeded());
 	TargetCatalogBuilder* builder = begun.builder;
 	finally releaseTargetCatalogBuilder(builder);
+	if (extension != null)
+	{
+		TargetCatalogError catalogError;
+		assert(builder.registerExtension(extension, out catalogError) == TargetCatalogStatus.OK);
+	}
 	TargetCatalogCreateResult frozen = builder.freeze();
 	assert(frozen.succeeded());
-	TargetCatalog* catalog = frozen.catalog;
-	finally releaseTargetCatalog(catalog);
+	return frozen.catalog;
+}
+
+// Adds `_regcall` to 64-bit Linux, and there a `_stdcall` that C spells its own way.
+internal escaped TargetCatalog* makeAotSpellingCatalog(within allocator, thrown Assertion*)
+{
+	fixed TargetExtensionEntityDeclaration[1] entities = { { TargetExtensionEntityKind.CALL_SPEC, "_regcall" } };
+	fixed TargetSpecEntryDeclaration[2] entries = {
+		{ .kind = CALL, .spec = "_regcall", .target = "linux-x64-glibc", .flags = (uint)TargetCallingConvention.CDECL,
+			.spelling = "__attribute__((__regcall__))" },
+		{ .kind = CALL, .spec = "_stdcall", .target = "linux-x64-glibc", .flags = (uint)TargetCallingConvention.STDCALL,
+			.spelling = "__attribute__((__ms_abi__))" },
+	};
+	TargetExtensionRegistration extension = { .identity = "aot.spelling", .entities = entities, .specEntries = entries };
+	return makeAotBuiltInCatalog(&extension);
+}
+
+internal WirAotStreamResult streamAotPortableTreeOnTargets(const WirAotPortableInput[] inputs, const byte[] entry,
+	TargetAotArtifactKind kind, AotTreeCapture* capture, const TargetAotText[] requested, TargetCatalog* extended = null,
+	within Allocator* allocator, thrown Assertion*)
+{
+	TargetCatalog* builtIn = extended == null ? makeAotBuiltInCatalog() : null;
+	finally releaseTargetCatalog(builtIn);
+	TargetCatalog* catalog = extended == null ? builtIn : extended;
 	TargetAotImage[] images = { { entry.elements, (uint)entry.length } };
 	ToolchainTargetSetResult selected = computeToolchainTargetSet(catalog, images, requested);
 	assert(selected.status == ToolchainTargetSetStatus.OK);
@@ -871,4 +898,64 @@ escaped byte[] makeAotPortableDeclaredLineFixture(within allocator, thrown Asser
 	assert(portableSizeHasText(text, "#line 3 \"src/main.camp\"\n{\n"));
 	assert(portableSizeHasText(text, "#line 3 \"src/main.camp\"\n    int _r0 = 0;\n"));
 	assert(portableSizeHasText(text, "#line 5 \"src/main.camp\"\n_r0 = "));
+}
+
+@test void aotPortableTreeWritesTheCSpellingOfAnEntry(within Allocator* allocator, thrown Assertion*)
+{
+	TargetCatalog* extended = makeAotSpellingCatalog();
+	finally releaseTargetCatalog(extended);
+	TargetAotText[] linux = { aotCompileText("linux-x64-glibc") };
+	TargetAotText[] mac = { aotCompileText("macos-x64") };
+	TargetAotText[] windows = { aotCompileText("windows-x86") };
+	byte[] own = makeAotPortableProviderWithSignature(false, true, "_regcall") finally delete;
+	WirAotPortableInput[] inputs = { { aotCompileText("lib"), { own.elements, (uint)own.length } } };
+	AotTreeCapture accepted = { .bytes = new List<byte>() finally delete };
+	assert(streamAotPortableTreeOnTargets(inputs, own, STATIC_LIBRARY, &accepted, linux, extended).status == OK);
+	byte[] output = accepted.bytes.takeBuffer() finally delete;
+	assert(portableSizeHasText(output, "#define WSTN_REGCALL __attribute__((__regcall__))"));
+	assert(portableSizeHasText(output, " WSTN_REGCALL "));
+	// A target without an entry for it can't have the function.
+	TargetAotImage[] images = { { own.elements, (uint)own.length } };
+	ToolchainTargetSetResult refused = computeToolchainTargetSet(extended, images, mac);
+	finally delete refused.set;
+	assert(refused.status != ToolchainTargetSetStatus.OK);
+
+	byte[] standard = makeAotPortableProviderWithSignature(false, true, "_stdcall") finally delete;
+	inputs[0] = { aotCompileText("lib"), { standard.elements, (uint)standard.length } };
+	assert(streamAotPortableTreeOnTargets(inputs, standard, STATIC_LIBRARY, &accepted, linux, extended).status == OK);
+	byte[] overridden = accepted.bytes.takeBuffer() finally delete;
+	assert(portableSizeHasText(overridden, "#undef WSTN_STDCALL\n#define WSTN_STDCALL __attribute__((__ms_abi__))"));
+	// The built-in entries mean what the fixed block does, so nothing redefines it.
+	AotTreeCapture builtIn = { .bytes = new List<byte>() finally delete };
+	assert(streamAotPortableTreeOnTargets(inputs, standard, STATIC_LIBRARY, &builtIn, windows).status == OK);
+	byte[] unchanged = builtIn.bytes.takeBuffer() finally delete;
+	assert(!portableSizeHasText(unchanged, "#undef WSTN_"));
+}
+
+@test void aotBuiltInSpellingsAgreeWithTheFixedBlock(within Allocator* allocator, thrown Assertion*)
+{
+	TargetCatalog* catalog = makeAotBuiltInCatalog();
+	finally releaseTargetCatalog(catalog);
+	uint spelled = 0;
+	for (uint index = 0; index < catalog.targetCount(); index++)
+	{
+		TargetInfo target;
+		assert(catalog.targetAt(index, out target));
+		TargetContextCreateResult selected = catalog.createContext(target.identifier());
+		assert(selected.succeeded());
+		TargetContext* context = selected.context;
+		finally releaseTargetContext(context);
+		fixed char[TARGET_SPEC_TEXT_CAPACITY] spelling;
+		uint length;
+		TargetCallingConvention convention;
+		if (context.findCallSpelling("_cdecl", spelling[..], out length, out convention))
+			assert(isWirAotBlockSpelling("_cdecl", spelling[..length], context.factEnabled("ARCH_X86")));
+		if (context.findCallSpelling("_stdcall", spelling[..], out length, out convention))
+		{
+			assert(isWirAotBlockSpelling("_stdcall", spelling[..length], context.factEnabled("ARCH_X86")));
+			if (length != 0)
+				spelled++;
+		}
+	}
+	assert(spelled != 0);
 }
