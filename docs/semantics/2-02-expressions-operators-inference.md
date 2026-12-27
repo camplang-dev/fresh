@@ -266,7 +266,7 @@ Why reserve a name inside an unrelated function? A native header can expose the 
 
 ## 2.7 Arithmetic operators
 
-Unary `+` and `-` take the promoted numeric value and preserve or reverse its sign. Binary `+`, `-`, `*` and `/` add, subtract, multiply and divide. Integer division truncates toward zero. `%` gives the integer remainder, with the dividend’s sign when nonzero. Narrow signed integers keep their sign when promoted.
+Unary `+` and `-` take the promoted numeric value and preserve or reverse its sign. Binary `+`, `-`, `*` and `/` add, subtract, multiply and divide. Integer division truncates toward zero. `%` gives the integer remainder, with the dividend’s sign when nonzero. Narrow signed integers keep their sign when promoted. No arithmetic operator, compound assignment, `++` or `--` accepts a pointer operand. Write `&pointer[index]` to reach another element.
 
 ```camp
 export int main()
