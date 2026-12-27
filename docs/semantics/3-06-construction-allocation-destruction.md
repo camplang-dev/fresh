@@ -253,6 +253,8 @@ This returns `7`. Both allocation and release occur inside the selection.
 
 Use ordinary conversion first. For an allocator slot only, an interface with a compatible leading sequence of slots can supply the allocator. Compare in order after inheritance and substitution, including receivers, conventions, parameter and result types and extra native arguments. Names can differ and trailing slots are allowed. First convert a class to its supplying interface. This permission does not apply to ordinary interface assignment.
 
+A context that cannot supply the allocator an operation needs is an error at the context expression, whether it selects for one expression or for a block. A context used only for `within` parameters of another type needs to convert only to those types.
+
 [Lifetime rules][parameters-receivers] still apply. A plain allocator input is scoped unless its type requires escape. A declared relationship can depend on ordinary inputs or the receiver. Ensure the allocator lives through every use, including cleanup of saved contexts.
 
 <a id="retained-allocators"></a>
