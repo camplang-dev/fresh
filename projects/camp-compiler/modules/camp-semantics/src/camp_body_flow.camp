@@ -532,8 +532,9 @@ internal void validateSemanticSuspendedStackalloc(SemanticBodyBindState* state)
 		if (!local.stackallocStorage || local.type.isNone())
 			continue;
 		SemanticTypeKind kind = state.types.typeKind(local.type);
-		if (!classIterator && (kind == SemanticTypeKind.POINTER || kind == SemanticTypeKind.ARRAY))
-			continue;
+		// A `struct iter` keeps its own stack arrays and pointers across a resume, but not a cleanup that uses them.
+		bool reads = classIterator || kind != SemanticTypeKind.POINTER && kind != SemanticTypeKind.ARRAY;
+		bodyCheckStackallocDeclarationCleanup(state, local.declarationSpan);
 		uint tokenEnd5326 = bodyTokenIndexAtOrAfter(document, state.body.span.start + state.body.span.length);
 		for (uint tokenIndex = bodyNameFirst(state, local.name(),
 				bodyTokenIndexAtOrAfter(document, local.declarationSpan.start + local.declarationSpan.length));
@@ -547,12 +548,13 @@ internal void validateSemanticSuspendedStackalloc(SemanticBodyBindState* state)
 				|| bodyTokenIsMemberName(state.tree, document, tokenIndex)
 				|| bodyTokenIsSimpleAssignmentDestination(state.tree, document, tokenIndex))
 				continue;
-			if (!bodyStackallocReadSuspended(state, document, local, token.span)
-				&& !(classIterator && bodyReadCapturedAcrossYield(state, token.span)))
-				continue;
-			reportBodyDiagnostic(state,
-				SemanticBodyDiagnosticCode.STACKALLOC_UNASSIGNED_AFTER_SUSPENSION,
-				bodyReadExpressionSpan(state, token.span));
+			if (bodyCleanupSuspended(state, token.span))
+				reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.STACKALLOC_CLEANUP_AFTER_SUSPENSION,
+					bodyReadExpressionSpan(state, token.span));
+			else if (reads && bodyStackallocReadSuspended(state, document, local, token.span))
+				reportBodyDiagnostic(state,
+					SemanticBodyDiagnosticCode.STACKALLOC_UNASSIGNED_AFTER_SUSPENSION,
+					bodyReadExpressionSpan(state, token.span));
 		}
 	}
 }
@@ -597,27 +599,75 @@ internal void validateSemanticScopedAcrossAwait(SemanticBodyBindState* state)
 	}
 }
 
-/// Reports whether [read] sits in a `finally` statement that a later `yield` of a value can follow. The
-/// statement registers the cleanup with its captured values, so those values must last across the
-/// suspension.
-bool bodyReadCapturedAcrossYield(SemanticBodyBindState* state, TextSpan read)
+/// Reports the `finally` clause on the declaration at [declared] of a `stackalloc` local, when a suspension can
+/// come while it is pending. The clause holds the storage it was given, so assigning the local again changes nothing.
+void bodyCheckStackallocDeclarationCleanup(SemanticBodyBindState* state, TextSpan declared)
 {
-	for (uint index = 0; index < state.tree.getNodeCount(); index++)
+	SyntaxNodeDescriptor declaration = bodyInnermostNodeAt(state.tree, declared);
+	while (declaration.id != (SyntaxId)0 && declaration.id != state.body.id
+		&& declaration.kind != SyntaxNodeKind.DECLARATION_STATEMENT)
+		declaration = state.tree.getParent(declaration.id);
+	if (declaration.kind != SyntaxNodeKind.DECLARATION_STATEMENT)
+		return;
+	uint first = 0;
+	uint end = 0;
+	state.tree.nodeIndexWindow(declaration.span, out first, out end);
+	for (uint index = first; index < end; index++)
 	{
-		if (state.tree.getNodeKindAt(index) != SyntaxNodeKind.KEYWORD_STATEMENT)
+		SyntaxNodeDescriptor cleanup = default;
+		if (!state.tree.getNode(index, out cleanup) || cleanup.kind != SyntaxNodeKind.FINALLY_EXPRESSION
+			|| !bodySpanContains(declaration.span, cleanup.span)
+			|| !state.tree.nodeContainsWord(cleanup.id, SyntaxWord.STACKALLOC))
 			continue;
-		SyntaxNodeDescriptor statement = default;
-		if (!state.tree.getNode(index, out statement)
-			|| statement.kind != SyntaxNodeKind.KEYWORD_STATEMENT
-			|| !bodySpanContains(statement.span, read)
-			|| !bodyKeywordEquals(state.tree, statement, "finally"))
-			continue;
-		uint end = statement.span.start + statement.span.length;
-		TextSpan after = { end, state.body.span.start + state.body.span.length - end };
-		if (lifetimeSpanYields(state, after))
+		if (bodyCleanupPendingSuspends(state, cleanup))
+			reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.STACKALLOC_CLEANUP_AFTER_SUSPENSION,
+				cleanup.span);
+	}
+}
+
+/// Reports whether [read] is part of a cleanup that a suspension can come before the end of.
+bool bodyCleanupSuspended(SemanticBodyBindState* state, TextSpan read)
+{
+	for (SyntaxNodeDescriptor node = bodyInnermostNodeAt(state.tree, read);
+		node.id != (SyntaxId)0 && node.id != state.body.id; node = state.tree.getParent(node.id))
+	{
+		bool statement = node.kind == SyntaxNodeKind.KEYWORD_STATEMENT
+			&& bodyKeywordEquals(state.tree, node, "finally");
+		if ((statement || node.kind == SyntaxNodeKind.FINALLY_EXPRESSION)
+			&& bodyCleanupPendingSuspends(state, node))
 			return true;
 	}
 	return false;
+}
+
+/// Reports whether a `yield` or `await` can come while [cleanup], a `finally` clause or statement, is pending:
+/// after it in its block, or, for the `finally` of a `try`, in the `try` and its handlers.
+bool bodyCleanupPendingSuspends(SemanticBodyBindState* state, SyntaxNodeDescriptor cleanup)
+{
+	uint tried = 0;
+	bool protects = false;
+	SyntaxNodeDescriptor parent = state.tree.getParent(cleanup.id);
+	for (uint index = 0; cleanup.kind == SyntaxNodeKind.KEYWORD_STATEMENT && index < parent.childCount; index++)
+	{
+		SyntaxChildDescriptor child = default;
+		if (!state.tree.getChild(parent.id, index, out child) || child.kind != SyntaxChildKind.NODE)
+			continue;
+		if (child.node.id == cleanup.id)
+			break;
+		bool keyword = child.node.kind == SyntaxNodeKind.KEYWORD_STATEMENT;
+		if (keyword && bodyKeywordEquals(state.tree, child.node, "try"))
+		{
+			protects = true;
+			tried = child.node.span.start;
+		}
+		else if (!keyword || !bodyKeywordEquals(state.tree, child.node, "catch"))
+			protects = false;
+	}
+	if (protects)
+		return lifetimeSpanYields(state, { tried, cleanup.span.start - tried });
+	uint start = cleanup.span.start + cleanup.span.length;
+	uint end = semanticExecutableScopeEnd(state.tree, cleanup);
+	return end > start && lifetimeSpanYields(state, { start, end - start });
 }
 
 /// Reports whether the read of [local] at [read] can follow a suspension with no assignment in
