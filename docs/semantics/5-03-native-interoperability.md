@@ -255,7 +255,22 @@ A function or method takes its callspec before the result type. A type declarati
 
 Only one callspec is allowed per declaration or concrete callable. Two leading specifiers cannot stand for a call convention and a carrier. A variable cannot take a leading callspec. Its type can contain a callable with a callspec of its own.
 
-The built-in Windows conventions are `_cdecl`, `_stdcall` and `_pascal`. Each requires `OS_WINDOWS`. [`_winapi`](#specifier-aliases-defaults) is a library alias. Whether the target implements two conventions identically does not remove the requirement to check the declaration against the contract it implements.
+These are the built-in callspecs. Each use needs a proof of the requirement beside it.
+
+| Callspec | Requirement |
+|---|---|
+| `_cdecl` | `OS_WINDOWS \|\| (OS_LINUX && ARCH_X86)` |
+| `_stdcall` | `OS_WINDOWS` |
+| `_fastcall` | `OS_WINDOWS && !ARCH_X16` |
+| `_pascal` | `OS_WINDOWS && ARCH_X16` |
+| `_sysv` | `ARCH_X64 && (OS_LINUX \|\| OS_MACOSX)` |
+| `_msabi` | `ARCH_X64` |
+
+A requirement says where source can name a callspec. It does not say that the convention differs there from the default: on x64 Windows `_cdecl`, `_stdcall`, `_fastcall` and `_msabi` all call as a function without a callspec does, and code shared with 32-bit Windows still writes them.
+
+A target description can add callspecs of its own, and can offer a built-in one on a target of its own. A use then needs a proof of any one of the requirements under which the callspec is offered. When a target is selected, it must also offer every callspec that active code uses.
+
+[`_winapi`](#specifier-aliases-defaults) is a library alias. Whether the target implements two conventions identically does not remove the requirement to check the declaration against the contract it implements.
 
 <a id="type-specifiers"></a>
 
