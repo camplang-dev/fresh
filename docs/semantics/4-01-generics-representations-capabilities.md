@@ -348,7 +348,7 @@ This returns `4`. The integer representation supplies its own size even though t
 
 For void representation the operation must have access to the exact capability. Indexing, taking an element address, slicing, allocating, enumerating, copying, zero filling and computing byte extents all need the element’s size where they depend on its stride. Even a zero count cannot supply the missing proof. Storage must be aligned as for an array of that element type.
 
-A byte count, the size of a pointer or the size of an array view cannot supply the element capability. Knowing the layout of a `void[]` value lets a function copy the view. Its individual elements still have no known stride. Missing evidence is an error at the operation requiring it.
+A byte count, the size of a pointer or the size of an array view cannot supply the element capability. Knowing the layout of a `void[]` value lets a function copy the view. Its individual elements still have no known stride. Missing evidence is an error at the operation requiring it, whether or not anything calls the function.
 
 **INVALID EXAMPLE:** The body needs the stride of `T` to read the element and permission to copy it into the result.
 
