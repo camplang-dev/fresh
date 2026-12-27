@@ -224,27 +224,20 @@ internal CompilerDiagnosticCode checkDirectReferenceKind(const ProjectProvider* 
 		? CompilerDiagnosticCode.NONE : CompilerDiagnosticCode.BUILD_REFERENCE_LIBRARY_MISSING;
 }
 
-internal escaped ProjectProviderSet* loadProjectProviders(const Project* project, bool verify,
-	const Wstn::WaystoneTargetContext* target, CompilerDiagnosticStore* diagnostics, out OperationStatus status,
-	bool includeStaticPackages = false, within allocator)
+/// Loads the `--reference` files of [module], resolved from [directory], its build file's folder.
+OperationStatus loadModuleWirReferences(const Project* project, uint module, const char[] directory, bool verify,
+	const Wstn::WaystoneTargetContext* target, ConfigurationAtomValueInput[] imports, CompilerDiagnosticStore* diagnostics,
+	ProjectProviderSet** providers, within allocator)
 {
-	status = OK;
-	ProjectProviderSet* providers = null;
-	fixed ConfigurationAtomValueInput[128] imports = default;
-	uint importedCount;
-	if (!fillProjectReferenceFacts(project.configuration, target, imports[..], out importedCount))
-	{
-		status = RESOURCE_LIMIT;
-		return null;
-	}
-	uint count = project.graph.getDirectiveCount(project.rootModule);
+	OperationStatus status = OK;
+	uint count = project.graph.getDirectiveCount(module);
 	for (uint index = 0; index < count; index++)
 	{
-		BuildDirectiveDescriptor directive = project.graph.getDirective(project.rootModule, index);
+		BuildDirectiveDescriptor directive = project.graph.getDirective(module, index);
 		if (directive.kind != WIR_REFERENCE)
 			continue;
 		bool active;
-		if (!selectProjectReference(project.configuration, directive.condition, imports[..importedCount], out active))
+		if (!selectProjectReference(project.configuration, directive.condition, imports, out active))
 		{
 			status = INCOMPATIBLE;
 			appendCompilerCatalogDiagnostic(diagnostics, CompilerDiagnosticCode.SEMANTIC_INVALID, directive.location,
@@ -253,21 +246,21 @@ internal escaped ProjectProviderSet* loadProjectProviders(const Project* project
 		}
 		if (!active)
 			continue;
-		if (project.physicalRoot.physicalInitialDirectory == null)
+		if (directory.length == 0)
 		{
 			status = INCOMPLETE;
 			break;
 		}
-		if (providers == null)
+		if (*providers == null)
 		{
-			providers = new ProjectProviderSet();
-			if (providers == null)
+			*providers = new ProjectProviderSet();
+			if (*providers == null)
 			{
 				status = RESOURCE_LIMIT;
 				break;
 			}
 		}
-		if (providers.entries.count == 64)
+		if ((*providers).entries.count == 64)
 		{
 			status = RESOURCE_LIMIT;
 			appendCompilerCatalogDiagnostic(diagnostics, BUILD_REFERENCE_LIMIT, directive.location);
@@ -277,7 +270,7 @@ internal escaped ProjectProviderSet* loadProjectProviders(const Project* project
 		const char[] written = default;
 		DependencyLinkMode link = default;
 		splitDependencyLinkMode(directive.value, out written, out link);
-		string path = lexicalBuildFilePath(project.physicalRoot.physicalInitialDirectory, written);
+		string path = lexicalBuildFilePath(directory, written);
 		if (path == null)
 		{
 			status = INVALID_ARGUMENT;
@@ -292,13 +285,19 @@ internal escaped ProjectProviderSet* loadProjectProviders(const Project* project
 		// The build can't decide this reference's condition, so the provider keeps it.
 		ConfigurationDecision decision = NEVER;
 		bool open = directive.hasCondition()
-			&& project.configuration.decideExpression(directive.condition, imports[..importedCount], out decision) && decision == OPEN;
+			&& project.configuration.decideExpression(directive.condition, imports, out decision) && decision == OPEN;
+		// Two static projects, or one and the program, may name the same file.
+		if (module != project.rootModule && *providers != null && path != null && (*providers).containsPath(path))
+		{
+			delete path;
+			continue;
+		}
 		OperationStatus opened = OK;
 		ProjectProvider* taken = null;
-		status = providers.append(path, verify, opened: &opened, shared: link == DependencyLinkMode.SHARED, taken: &taken);
+		status = (*providers).append(path, verify, opened: &opened, shared: link == DependencyLinkMode.SHARED, taken: &taken);
 		if (status == OK)
 		{
-			CompilerDiagnosticCode refused = checkDirectReferenceKind(providers.entries.at(providers.entries.count - 1),
+			CompilerDiagnosticCode refused = checkDirectReferenceKind((*providers).entries.at((*providers).entries.count - 1),
 				link == DependencyLinkMode.SHARED, target);
 			if (refused != NONE)
 			{
@@ -316,7 +315,7 @@ internal escaped ProjectProviderSet* loadProjectProviders(const Project* project
 		}
 		if (status == OK && open)
 		{
-			ProjectProvider* conditional = providers.entries.at(providers.entries.count - 1);
+			ProjectProvider* conditional = (*providers).entries.at((*providers).entries.count - 1);
 			conditional.condition = new $"({directive.condition})";
 			if (conditional.condition == null)
 				status = RESOURCE_LIMIT;
@@ -332,6 +331,10 @@ internal escaped ProjectProviderSet* loadProjectProviders(const Project* project
 					firstArgument: compilationTextArgument(projectBuildPathRelativeTo(taken.path,
 						project.physicalRoot.physicalInitialDirectory)),
 					secondArgument: compilationTextArgument(display), thirdArgument: compilationTextArgument(taken.name));
+			else if (opened == NOT_FOUND && module != project.rootModule)
+				appendCompilerCatalogDiagnostic(diagnostics, CompilerDiagnosticCode.BUILD_WIR_REFERENCE_UNREADABLE_IN_PROJECT,
+					directive.location, firstArgument: compilationTextArgument(buildFileName(project.graph.getModule(module).buildPath)),
+					secondArgument: compilationTextArgument(display));
 			else if (opened == NOT_FOUND || opened == INCOMPATIBLE)
 			{
 				CompilerDiagnosticCode code = opened == NOT_FOUND ? BUILD_WIR_REFERENCE_UNREADABLE : BUILD_WIR_REFERENCE_INVALID_IMAGE;
@@ -343,6 +346,77 @@ internal escaped ProjectProviderSet* loadProjectProviders(const Project* project
 			break;
 		}
 	}
+	return status;
+}
+
+/// Loads the `--reference` files of the static projects that [project] compiles as part of itself, through any depth.
+OperationStatus loadStaticModuleWirReferences(const Project* project, bool verify, const Wstn::WaystoneTargetContext* target,
+	ConfigurationAtomValueInput[] imports, CompilerDiagnosticStore* diagnostics, ProjectProviderSet** providers,
+	within allocator)
+{
+	uint count = project.graph.getModuleCount();
+	if (count <= 1)
+		return OK;
+	bool[] selected = new bool[count] {} finally delete;
+	uint[] pending = new uint[count] finally delete;
+	if (selected.elements == null || pending.elements == null)
+		return RESOURCE_LIMIT;
+	pending[0] = project.rootModule;
+	selected[project.rootModule] = true;
+	uint found = 1;
+	for (uint index = 0; index < found; index++)
+	{
+		uint module = pending[index];
+		for (uint edge = 0; edge < project.graph.getReferenceCount(module); edge++)
+		{
+			if (project.graph.getReferenceMode(module, edge) != DependencyLinkMode.STATIC)
+				continue;
+			string condition = project.graph.getReferenceCondition(module, edge);
+			bool active;
+			if (condition != null && (!selectProjectReference(project.configuration, condition, imports, out active) || !active))
+				continue;
+			int child = findBuildModule(project.graph, project.graph.getReference(module, edge));
+			if (child >= 0 && !selected[(uint)child])
+			{
+				selected[(uint)child] = true;
+				pending[found++] = (uint)child;
+			}
+		}
+	}
+	for (uint index = 1; index < found; index++)
+	{
+		const char[] buildPath = project.graph.getModule(pending[index]).buildPath;
+		// A project that was built on its own has read its references then.
+		if (*providers != null && (*providers).findBuildReference(buildPath) != null)
+			continue;
+		string manifest = project.physicalPath(buildPath) finally delete;
+		if (manifest == null)
+			return RESOURCE_LIMIT;
+		OperationStatus status = loadModuleWirReferences(project, pending[index], Path.directoryNameSpan(manifest), verify,
+			target, imports, diagnostics, providers);
+		if (status != OK)
+			return status;
+	}
+	return OK;
+}
+
+internal escaped ProjectProviderSet* loadProjectProviders(const Project* project, bool verify,
+	const Wstn::WaystoneTargetContext* target, CompilerDiagnosticStore* diagnostics, out OperationStatus status,
+	bool includeStaticPackages = false, bool includeStaticReferences = false, within allocator)
+{
+	status = OK;
+	ProjectProviderSet* providers = null;
+	fixed ConfigurationAtomValueInput[128] imports = default;
+	uint importedCount;
+	if (!fillProjectReferenceFacts(project.configuration, target, imports[..], out importedCount))
+	{
+		status = RESOURCE_LIMIT;
+		return null;
+	}
+	status = loadModuleWirReferences(project, project.rootModule, project.physicalRoot.physicalInitialDirectory, verify, target,
+		imports[..importedCount], diagnostics, &providers);
+	if (status == OK && includeStaticReferences)
+		status = loadStaticModuleWirReferences(project, verify, target, imports[..importedCount], diagnostics, &providers);
 	if (status == OK)
 		status = loadProjectPackages(project, project.rootModule, target, verify, imports[..importedCount], diagnostics, &providers);
 	if (status == OK)
