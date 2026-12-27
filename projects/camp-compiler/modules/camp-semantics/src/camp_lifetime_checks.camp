@@ -828,6 +828,88 @@ bool lifetimeInsideLoop(SemanticBodyBindState* state, SyntaxNodeDescriptor node)
 	return false;
 }
 
+/// Reports whether control can come back to the statement holding [node]: it is inside a loop, and no statement
+/// after it in its own block surely leaves that loop.
+/// @remarks Deliberately conservative: only a `return`, a `throw` or a `break` that declarations and expressions
+/// alone separate from the site counts, and a `try` around it, or a `switch` around a `break`, keeps the loop.
+bool lifetimeAllocationRepeats(SemanticBodyBindState* state, SyntaxNodeDescriptor node)
+{
+	if (!lifetimeInsideLoop(state, node))
+		return false;
+	SyntaxNodeDescriptor statement = node;
+	for (uint depth = 0; depth < 128 && (uint)statement.id != 0 && statement.id != state.body.id; depth++)
+	{
+		if (statement.kind == SyntaxNodeKind.DECLARATION_STATEMENT
+			|| statement.kind == SyntaxNodeKind.EXPRESSION_STATEMENT)
+			break;
+		statement = state.tree.getParent(statement.id);
+	}
+	SyntaxNodeDescriptor block = state.tree.getParent(statement.id);
+	if (block.kind != SyntaxNodeKind.BLOCK_STATEMENT)
+		return true;
+	bool after = false;
+	for (uint index = 0; index < block.childCount; index++)
+	{
+		SyntaxChildDescriptor child = default;
+		if (!state.tree.getChild(block.id, index, out child) || child.kind != SyntaxChildKind.NODE)
+			continue;
+		if (!after)
+		{
+			after = child.node.id == statement.id;
+			continue;
+		}
+		if (child.node.kind == SyntaxNodeKind.DECLARATION_STATEMENT
+			|| child.node.kind == SyntaxNodeKind.EXPRESSION_STATEMENT
+			|| child.node.kind == SyntaxNodeKind.EMPTY_STATEMENT)
+			continue;
+		bool breaks = bodyKeywordIs(state.tree, child.node, "break");
+		if (!breaks && !bodyKeywordIs(state.tree, child.node, "return")
+			&& !bodyKeywordIs(state.tree, child.node, "throw"))
+			return true;
+		return lifetimeExitStaysInside(state, block, breaks);
+	}
+	return true;
+}
+
+/// Reports whether an exit from [block] can leave control in a loop that comes back to it: a `break` leaves only
+/// the nearest loop, and a `try` may catch what a statement before the exit throws.
+bool lifetimeExitStaysInside(SemanticBodyBindState* state, SyntaxNodeDescriptor block, bool breaks)
+{
+	uint loops = 0;
+	SyntaxNodeDescriptor walk = state.tree.getParent(block.id);
+	for (uint depth = 0; depth < 128 && (uint)walk.id != 0 && walk.id != state.body.id; depth++)
+	{
+		if (walk.kind == SyntaxNodeKind.KEYWORD_STATEMENT)
+		{
+			if (bodyKeywordEquals(state.tree, walk, "try") || bodyKeywordEquals(state.tree, walk, "catch")
+				|| breaks && loops == 0 && bodyKeywordEquals(state.tree, walk, "switch"))
+				return true;
+			if (bodyKeywordEquals(state.tree, walk, "for") || bodyKeywordEquals(state.tree, walk, "while")
+				|| bodyKeywordEquals(state.tree, walk, "do") || bodyKeywordEquals(state.tree, walk, "foreach"))
+				loops++;
+		}
+		walk = state.tree.getParent(walk.id);
+	}
+	return breaks && loops > 1;
+}
+
+/// Reports whether [node] initializes a fixed array local, into whose storage its text is written.
+bool lifetimeInitializesFixedArray(SemanticBodyBindState* state, SyntaxNodeDescriptor node)
+{
+	SyntaxNodeDescriptor assignment = state.tree.getParent(node.id);
+	SyntaxNodeDescriptor declaration = state.tree.getParent(assignment.id);
+	if (assignment.kind != SyntaxNodeKind.ASSIGNMENT || declaration.kind != SyntaxNodeKind.DECLARATION_STATEMENT)
+		return false;
+	SyntaxNodeDescriptor target = bodyDirectNode(state.tree, declaration, SyntaxNodeKind.DECLARATION_TARGET, 0);
+	for (uint index = 0; index < state.locals.count; index++)
+	{
+		if (state.locals.at(index).declarationSpan.start == target.span.start
+			&& state.locals.at(index).declarationSpan.length == target.span.length)
+			return lifetimeTypeIs(state, state.locals.at(index).type, SemanticTypeKind.FIXED_ARRAY);
+	}
+	return false;
+}
+
 /// Reports an interpolated string with holes inside a loop that leaves the stack storage of its text implicit.
 internal void lifetimeCheckInterpolationLoop(SemanticBodyBindState* state, SyntaxNodeDescriptor node)
 {
@@ -842,7 +924,8 @@ internal void lifetimeCheckInterpolationLoop(SemanticBodyBindState* state, Synta
 			hole = true;
 	}
 	SyntaxNodeDescriptor parent = state.tree.getParent(node.id);
-	if (hole && lifetimeInsideLoop(state, node)
+	// Text written into a fixed array is formatted in place, with no allocation.
+	if (hole && lifetimeAllocationRepeats(state, node) && !lifetimeInitializesFixedArray(state, node)
 		&& !((uint)parent.id != 0 && parent.kind == SyntaxNodeKind.UNARY_EXPRESSION))
 		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.LIFETIME_INTERPOLATION_IN_LOOP, node.span);
 }
@@ -859,18 +942,8 @@ internal void lifetimeCheckPrepLoop(SemanticBodyBindState* state, SyntaxNodeDesc
 		if ((uint)prefix.id != 0 && (lifetimeOwnToken(state, prefix, SyntaxWord.NEW) || lifetimeOwnToken(state, prefix, SyntaxWord.STACKALLOC)))
 			return;
 	}
-	SyntaxNodeDescriptor walk = parent;
-	for (uint depth = 0; depth < 128 && (uint)walk.id != 0 && walk.id != state.body.id; depth++)
-	{
-		if (walk.kind == SyntaxNodeKind.KEYWORD_STATEMENT && (bodyKeywordEquals(state.tree, walk, "for")
-			|| bodyKeywordEquals(state.tree, walk, "while") || bodyKeywordEquals(state.tree, walk, "do")
-			|| bodyKeywordEquals(state.tree, walk, "foreach")))
-		{
-			reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.PREP_IMPLICIT_STACK_IN_LOOP, node.span);
-			return;
-		}
-		walk = state.tree.getParent(walk.id);
-	}
+	if (lifetimeAllocationRepeats(state, node))
+		reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.PREP_IMPLICIT_STACK_IN_LOOP, node.span);
 }
 
 /// Checks the receiver of a call whose method writes `unscoped(anchor) this`: the receiver must
