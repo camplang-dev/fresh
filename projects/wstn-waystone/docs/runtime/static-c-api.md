@@ -79,7 +79,7 @@ failure has no handle on which to retain an error; inspect its return value.
 | `__WSTN_RUNTIME_FUNCTION_NOT_FOUND` | -5 | The requested export name or function ID was not found. |
 | `__WSTN_RUNTIME_EXECUTION_STOPPED` | -6 | Execution stopped without a runtime trap. |
 | `__WSTN_RUNTIME_SIGNATURE_MISMATCH` | -7 | An import's signature differs from the supplied text. |
-| `__WSTN_RUNTIME_CALLING_CONVENTION` | -8 | An import requests a non-default convention or call specification. |
+| `__WSTN_RUNTIME_CALLING_CONVENTION` | -8 | An import requests a non-default convention or call specification, or the image uses a specification that the host target doesn't have. |
 | `__WSTN_RUNTIME_UNCHECKABLE_SIGNATURE` | -9 | An import's signature cannot be rendered or contains `?`. |
 
 Positive results are the `WirDiagnosticCode` numbers in

@@ -10,8 +10,8 @@ one kind of pointer. Nothing translates a pointer when a native call is made.
 `TargetContext`. The runtime derives the physical argument and result shapes
 from the bound WIR function signature and sends a typed `TargetFfiInvokeRequest`
 to the target that owns library lookup, calling-convention selection, and
-invocation. When a portable native import retains a symbolic call-spec, the
-runtime reselects that rule in the current target context and invokes
+invocation. When a portable native import names a call specification, the
+runtime selects that rule in the current target context and invokes
 `TargetContext.invokeFfi(rule, ...)`. The concrete runtime plan key remains a
 full-width target-owned `uint`; it is never packed into portable WIR. That keeps
 the extension provider selected by the rule authoritative instead of silently

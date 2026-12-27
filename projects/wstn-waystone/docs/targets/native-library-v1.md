@@ -117,13 +117,13 @@ invalidates the partial enumeration.
 | Primitive | its name: `b1`, `c_char`, `c_short`, `c_int`, `c_long`, `c_llong`, `uchar`, `ushort`, `uint`, `ulong`, `ullong`, `void`, `f32`, `f64`, `nint`, `nuint` |
 | Data pointer | `*` and the pointee, as in `*c_char` |
 | Code pointer | `^` and its function type: `^RETURN(PARAMETERS)`; a non-default convention precedes the return type, e.g. `^stdcall:c_int(c_int)` |
-| Function type | `RETURN(PARAMETERS)`; `sysv:`, `win64:`, `stdcall:` or `pascal:` precedes it for a non-default convention; a variadic list ends in `...` |
+| Function type | `RETURN(PARAMETERS)`; a call specification other than `_cdecl` precedes it, without its `_`, as in `stdcall:`; a variadic list ends in `...` |
 | Array | the element and `[]` |
 | Struct, union | `struct:NAME` or `union:NAME`, with the name from `STRINGS` |
 | Anything else (a bound-width type, a chain deeper than eight) | `?` |
 
 Pointers, arrays and function types each count toward the depth-eight limit.
-The default C convention writes no prefix. Callback types nest, for example
+The default convention and `_cdecl` write no prefix. Callback types nest, for example
 `void(^void(^c_int(c_int)))`.
 
 Top-level variadic signatures also end in `...`, as in `c_int(*c_char,...)`

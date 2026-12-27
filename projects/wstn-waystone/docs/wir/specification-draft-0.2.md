@@ -3993,6 +3993,10 @@ Format 0.15 gives two more bits of the `flags` column of the Camp compiler's `ca
 
 Format 0.16 changes the interface tables that the Camp compiler writes, not a record of the format. A witness no longer starts with the size of the implementing type, the slot of a constructor allocates the object as well as constructing it and returns its address, and the slot of a destructor releases the object as well. Code of an older image would call such a slot in the old way, so the minor moved and older images are refused. It also adds the `PUBLIC_DECLARATIONS` section (kind 42) of [container-v1.md](container-v1.md#public-declarations).
 
+Format 0.17 names type and call specifications by their spelling, in the `SPECS` section (kind 43) of
+[container-v1.md](container-v1.md#specifications). A record that held a calling convention number now names a call
+specification, and what it does comes from the selected target.
+
 ## 48.2 Feature declarations
 
 Modules declare required and optional features. A consumer must reject an unknown required feature before executing or compiling the module.

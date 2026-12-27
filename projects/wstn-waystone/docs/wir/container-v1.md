@@ -11,7 +11,7 @@ Producer order is the canonical v1 section order. Padding is zero. The 32-byte
 content hash is SHA-256 over the complete image with bytes 60–91 treated as
 zero, together with the payload of the optional fixed-size `BUILD_RECORD` section below.
 The flags field, directory, padding, and all other section bytes remain in the
-hash domain. This producer and both reader paths use format 0.16. Other format versions are rejected;
+hash domain. This producer and both reader paths use format 0.17. Other format versions are rejected;
 there is no compatibility reader for the former inline function-signature records or build-record-free hash domain. An unknown
 required feature or required section, or a record size a section's kind does not
 allow, rejects the image; an unknown optional section is ignored by an
@@ -162,7 +162,7 @@ packed pool of little-endian parameter TypeIds as `u32`.
 
 Each header stores the owner TypeId, return TypeId, fixed parameter count and
 zero-based first parameter index as `u32` at offsets 0, 4, 8 and 12. Bytes 16
-through 18 give the calling convention, code address space and pointer flavor.
+through 18 give the [call specification](#specifications), code address space and pointer flavor.
 Byte 19 is reserved and zero. A `u32` at offset 20 holds the flags, with bit 0
 meaning variadic. Parameter lists are consecutive in header order and use the
 entire pool. An empty list starts at the current pool index. A pointer to a
@@ -171,19 +171,41 @@ Variadic metadata may have zero fixed parameters, including `void(...)`.
 The C99 backend refuses that shape because C99 requires a named fixed parameter.
 
 `FUNCTION_CONVENTION_ARMS` (kind 39) is a required semantic section when any
-function type chooses its calling convention at target selection. It requires
-feature 7 `CONDITIONAL_CALL_CONVENTIONS`. The function type header uses convention
-zero. An arm record is 12 bytes, aligned to four bytes. It contains the function
-TypeId at offset 0, the one-based arm ordinal at offset 4, the convention byte
-at offset 8, and three zero reserved bytes. Records sort by TypeId, then ordinal.
+function type chooses its call specification at target selection. It requires
+feature 7 `CONDITIONAL_CALL_CONVENTIONS`. The function type header names no
+specification. An arm record is 12 bytes, aligned to four bytes. It contains the
+function TypeId at offset 0, the one-based arm ordinal at offset 4, the
+specification byte at offset 8, and three zero reserved bytes. Records sort by TypeId, then ordinal.
 Every list starts at ordinal one and has at least one guarded arm followed by
 one unconditional fallback. Guard attachments use condition entity kind 19.
 
 Target selection evaluates the guards in order and uses the first true arm,
 or the fallback if every guard is false. An unknown fact in a guard reached
-during selection rejects the binding. Convention zero in an arm selects the
-target default. A zero convention byte in a type with no arm list retains its
-ordinary fixed default meaning. A fixed-only image omits kind 39 and feature 7.
+during selection rejects the binding. Specification zero in an arm selects the
+target default. A zero specification byte in a type with no arm list means the
+target default too. A fixed-only image omits kind 39 and feature 7.
+
+### Specifications
+
+`SPECS` (kind 43) is a required semantic section, present only when the image
+uses a type or call specification, that names the ones it uses. Each record is 8
+bytes, four-byte-aligned: the spelling's StringId (4), the kind (1; 1 for a type
+specification, 2 for a call specification) and three zero bytes. Other records
+name a specification by the record's one-based position, and zero names none. An
+image has at most 255 records, and no two with both the same kind and spelling.
+
+A function type, a convention arm and a native import name a call specification.
+A primitive, pointer or bound-integer `TYPES` record names its type
+specification at offset 12.
+
+An image says only which specification it uses. What it does comes from the
+selected target's entries (see
+[specs-and-conversions.md](../targets/specs-and-conversions.md)). Binding an
+image for a target with no entry for a specification used in active code fails
+with `SPEC_UNAVAILABLE`. A use is a function declared with it, a call through a pointer
+of it or a native import that names it. A pointer that active code only holds or
+passes on needs nothing, since a function's registers include those of code the
+target leaves out.
 
 ### Named values
 
@@ -257,19 +279,23 @@ class and three marks an interface dispatch table whose fields are callable
 slots. Only structures use values two and three. This annotation changes no
 WIR size or field layout.
 
-An `IMPORTS` record is 32 bytes. Its final three `u32` string IDs at offsets
-20, 24, and 28 name the library, module/call-spec, and entry point. For a native
-library import, flag bit 1 means the offset-24 field is a symbolic call-spec
-name. The selected target context re-queries that name when invoking the import;
-no concrete invocation-plan key is stored in the record or packed into flags,
-so target-owned plan keys retain their complete unsigned 32-bit width. For a
-WIR-module import, the same offset-24 field keeps its ordinary module name. The offset-20 field of a WIR-module import is zero or a string ID: the version of the provider the importer was built against (Camp writes the provider's interface fingerprint). The loader's caller compares it with the provider's own version; the verifier only requires the string to exist. An import record of kind
+An `IMPORTS` record is 32 bytes. Byte 6 names the call specification of a
+native function import, the one of its static function type, or zero. Its final
+three `u32` string IDs at offsets 20, 24, and 28 name the library, the module and
+the entry point. A native library import has no module, and its only flag is bit
+0, for a variadic function. The selected target context looks the specification
+up when invoking the import; no invocation-plan key is stored in the record, so
+target-owned plan keys keep their complete unsigned 32-bit width. The offset-20 field of a WIR-module import is zero or a string ID: the version of the provider the importer was built against (Camp writes the provider's interface fingerprint). The loader's caller compares it with the provider's own version; the verifier only requires the string to exist. An import record of kind
 `SYMBOL_GLOBAL` names a global of the importing module in its `global` field
 (offset 16) and no function; that global has no initializer and takes the storage of the provider's export of
 that name (source `WIR_MODULE`) or of the data symbol of that name in a native library (source `NATIVE_LIBRARY`: the
-offset-20 field names the library, the offset-28 field the symbol, the calling convention is `CDECL`, the offset-24
+offset-20 field names the library, the offset-28 field the symbol, and the specification, the offset-24
 field and the flags are zero). An `EXPORTS` record of kind `SYMBOL_GLOBAL` names the exported global in its `global` field
 (offset 16).
+
+Format 0.17 names specifications in the `SPECS` section ([above](#specifications)). A function type, a convention arm and
+a native import name one instead of a convention number, a native import keeps none in its module field, and a type names
+its specification there too. Both readers accept exactly 0.17; old images must be rebuilt, without a compatibility path.
 
 | Case | Reader result |
 |---|---|

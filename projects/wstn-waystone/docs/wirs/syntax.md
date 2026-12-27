@@ -133,10 +133,10 @@ example shows the minimal portable section shape.
 
 ## Type specs, call specs, and compatible extensions
 
-Target extensions own recognized typespec and callspec atoms and the rules that
-bind them. Portable WIR retains those atoms in extension and semantic-profile
-records; complete-image WIRS preserves the corresponding sections byte for
-byte. WIRS deliberately does not define target conversions or FFI behavior.
+A type or call specification is written by its spelling, which starts with `_`.
+The image lists the ones it uses in `SPECS`, and the selected target says what
+each does. Target extensions declare spellings and give their entries; binding
+fails for a target that has no entry for a specification in use. WIRS deliberately does not define target conversions or FFI behavior.
 Use the target inspection commands to understand the selected target, and use
 `section` directives to inspect or round-trip records whose semantic spelling
 has not been standardized.
@@ -428,12 +428,13 @@ addOne ENDP
 
 `PROC` creates the WIR function and function-signature records. Parameters are a
 comma-separated list of declared types. The return type after `->` is mandatory.
-An optional convention between `PROC` and `(` selects `cdecl` (the default),
-`stdcall`, `sysv`, or `win64`. A final `...` marks a variadic signature.
+An optional [call specification](#type-specs-call-specs-and-compatible-extensions)
+between `PROC` and `(`, such as `_stdcall`, selects the convention; without one the
+function uses the target's default. A final `...` marks a variadic signature.
 The signature's static function type carries these properties in WIR 0.5.
 
 Function types can also be named explicitly, for example
-`Callback TYPE FN stdcall (Int) -> Int`, then used as the target of a `PTR`
+`Callback TYPE FN _stdcall (Int) -> Int`, then used as the target of a `PTR`
 type. This semantic form describes DATA address space and DATA pointer flavor,
 with up to 16 fixed parameters. Other function-type facets or longer signatures
 use the complete-image form so disassembly preserves their information.
@@ -455,11 +456,11 @@ Int TYPE c_int
 CharPointer TYPE PTR(DATA, DATA) Char
 
 library libc = "c"
-extern printf : cdecl (CharPointer, ...) -> Int = libc."printf"
+extern printf : (CharPointer, ...) -> Int = libc."printf"
 ```
 
-Released calling conventions are `cdecl`, `sysv`, `win64`, and
-`stdcall`. `...` is accepted only as the final item of an imported signature.
+A call specification is written before the parameter list, as in `: _stdcall (`.
+`...` is accepted only as the final item of an imported signature.
 The library alias must be declared first. Native imports map directly to WIR
 native-library import records.
 

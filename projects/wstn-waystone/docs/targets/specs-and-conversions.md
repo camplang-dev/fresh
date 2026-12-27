@@ -30,7 +30,7 @@ fails, and takes back everything it added, when two entries hold for one target,
 when a guard is malformed, or when it names a fact that no extension declares.
 
 A known spelling without an entry for the selected target is inapplicable, not
-unknown. Queries also report malformed, const-required, volatile-required,
+unknown. A specification with no entry on any target can't be used anywhere. Queries also report malformed, const-required, volatile-required,
 const-forbidden, and volatile-forbidden uses. A conversion query whose operand
 shape differs from the entry is malformed rather than silently reclassified.
 

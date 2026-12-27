@@ -119,6 +119,9 @@ static const WstnFixtureSpecEntry fixture_spec_entries[] = {
 	{ sizeof(WstnFixtureSpecEntry), 1, "_fixture_const", sizeof("_fixture_const") - 1, NULL, 0, NULL, 0,
 		"OS_WINDOWS", sizeof("OS_WINDOWS") - 1, NULL, 0, 4104,
 		fixture_no_op | fixture_require_const | fixture_forbid_volatile },
+	/* A call specification of the extension's own, which its FFI hook calls with the key 4102. */
+	{ sizeof(WstnFixtureSpecEntry), 2, "_fixture_call", sizeof("_fixture_call") - 1, NULL, 0, NULL, 0,
+		"OS_WINDOWS", sizeof("OS_WINDOWS") - 1, NULL, 0, 4102, 0 },
 };
 #else
 static const WstnFixtureEntity fixture_entities[] = {

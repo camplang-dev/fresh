@@ -34,9 +34,12 @@ public struct WirBoundType
 	/// Set on a bound floating-point type the target gave `double` and whose arm list also holds `float`: a literal of the
 	/// type is stored as `float` bits and widens exactly when it is read.
 	bool narrowFloatLiteral;
-	/// The selected arm for a function type with a portable convention, which may itself be NONE.
-	WirCallingConvention selectedCallingConvention;
-	bool hasSelectedCallingConvention;
+	/// The call specification of a function type, after its arms are selected. Zero is the target's default.
+	WirSpecId callSpec;
+	/// What [callSpec] means on the target. NONE stands for one that only a target extension can call.
+	WirCallingConvention callingConvention;
+	/// Reports whether the target has [callSpec].
+	bool hasCallingConvention;
 }
 
 public struct WirBoundField
@@ -59,6 +62,8 @@ public struct WirBoundImport
 	WirImportId id;
 	WirFunctionId function;
 	WirCallingConvention callingConvention;
+	/// The call specification the function is declared with, or zero for the target's default.
+	WirSpecId callSpec;
 	uint flags;
 	fixed char[64] libraryNameChars;
 	nuint libraryNameLength;
@@ -215,7 +220,7 @@ public struct WirBinder
 		validateBoundInitializerSources(image, &selector, &result.module, &result.diagnostics);
 		if (options.evaluateConstraints)
 			evaluateConstraints(image, &selector, &result.module, &result.diagnostics);
-		if (image.requiresFeature(WirFeature.CONDITIONAL_CALL_CONVENTIONS))
+		if (wirImageUsesSpecs(image))
 			validateBoundConventionInitializers(image, &result.module, &result.diagnostics);
 		validateTargetInstructions(image, &selector, &result.module, &options, &result.diagnostics);
 	}
@@ -389,12 +394,12 @@ void validateTargetInstructions(
 	if (!image.findSection(CODE, out codeSection))
 		return;
 	WirCodeView code = image.codeView(codeSection);
-	bool portableConventions = image.requiresFeature(WirFeature.CONDITIONAL_CALL_CONVENTIONS);
+	bool usesSpecs = wirImageUsesSpecs(image);
 	WirSectionView functionSection;
 	if (!image.findSection(FUNCTIONS, out functionSection))
 	{
 		validateTargetInstructionRange(image, module, code, (WirFunctionId)0, 0, (uint)code.instructionCount(),
-			portableConventions, diagnostics);
+			usesSpecs, diagnostics);
 		return;
 	}
 	const byte[] functionBytes = functionSection.payload();
@@ -405,6 +410,10 @@ void validateTargetInstructions(
 		if (!bindFunctionActive(functionId, options.activeFunctions)
 			|| !bindEntityActive(selector, WirConditionEntityKind.FUNCTION, 0, functionId, diagnostics))
 			continue;
+		WirFunctionTypeView declared;
+		if (usesSpecs && findWirDefinedFunctionType(image, (WirFunctionId)functionId, out declared)
+			&& !validateFunctionTypeSpec(module, &declared, diagnostics))
+			continue;
 		validateTargetInstructionRange(
 			image,
 			module,
@@ -412,9 +421,18 @@ void validateTargetInstructions(
 			(WirFunctionId)functionId,
 			readBindU32(functionBytes, offset + 12),
 			readBindU32(functionBytes, offset + 16),
-			portableConventions,
+			usesSpecs,
 			diagnostics);
 	}
+}
+
+bool validateFunctionTypeSpec(WirBoundModule* module, const WirFunctionTypeView* shape, WirDiagnosticList* diagnostics)
+{
+	WirBoundType type;
+	if (!findBoundTypeRef(module, shape.getId(), out type) || type.hasCallingConvention)
+		return true;
+	diagnostics.add(bindErrorWithValue(SPEC_UNAVAILABLE, type.callSpec.raw()));
+	return false;
 }
 
 void validateTargetInstructionRange(
@@ -424,7 +442,7 @@ void validateTargetInstructionRange(
 	WirFunctionId function,
 	uint first,
 	uint count,
-	bool portableConventions,
+	bool usesSpecs,
 	WirDiagnosticList* diagnostics)
 {
 	WirBlockScan scan = default;
@@ -437,10 +455,24 @@ void validateTargetInstructionRange(
 			&& !scan.isActive(code, first, count, relativePc,
 				!boundEntityActive(module, WirConditionEntityKind.BLOCK, function.raw(), relativePc + 1)))
 			continue;
-		if (portableConventions && opcode == (byte)WirOpcode.ADDR_FUNC
+		// A pointer needs the target to have its specification only where active code calls through it.
+		if (usesSpecs && (opcode == (byte)WirOpcode.CALL_I || opcode == (byte)WirOpcode.CALL_I_W
+				|| opcode == (byte)WirOpcode.TAILCALL_I))
+		{
+			uint pointerRegister = instruction.b();
+			WirCallsiteView site;
+			if (opcode == (byte)WirOpcode.CALL_I_W && findWirCallsite(image, (WirCallsiteId)instruction.ax(), out site))
+				pointerRegister = site.getPointerRegister();
+			WirFunctionTypeView called;
+			if (findWirPointeeFunctionType(image, bindRegisterType(image, function, pointerRegister), out called)
+				&& !validateFunctionTypeSpec(module, &called, diagnostics))
+				continue;
+		}
+		if (usesSpecs && opcode == (byte)WirOpcode.ADDR_FUNC
 			&& !boundFunctionAddressConventionMatches(image, module, bindRegisterType(image, function, instruction.a()),
 				(WirFunctionId)instruction.bx()))
-			diagnostics.add(bindInstructionError(POINTER_TYPE_MISMATCH, function, relativePc, pc));
+			diagnostics.add(bindFunctionAddressMismatch(image, module, bindRegisterType(image, function, instruction.a()),
+				(WirFunctionId)instruction.bx(), bindInstructionError(POINTER_TYPE_MISMATCH, function, relativePc, pc)));
 		if (opcode == (byte)WirOpcode.ATOMIC_XCHG
 			|| opcode == (byte)WirOpcode.ATOMIC_CMPXCHG)
 		{
@@ -473,10 +505,27 @@ bool boundFunctionAddressConventionMatches(
 		return false;
 	WirCallingConvention expected;
 	WirCallingConvention actual;
-	if (!boundWirFunctionCallingConvention(image, module, &pointee, out expected)
-		|| !boundWirFunctionCallingConvention(image, module, &target, out actual))
+	if (!boundWirFunctionCallingConvention(module, &pointee, out expected)
+		|| !boundWirFunctionCallingConvention(module, &target, out actual))
 		return false;
 	return (expected == NONE ? CDECL : expected) == (actual == NONE ? CDECL : actual);
+}
+
+// Adds the two specifications that differ to [diagnostic], for the message that names them.
+WirDiagnostic bindFunctionAddressMismatch(
+	WirImageView image,
+	WirBoundModule* module,
+	WirTypeId pointer,
+	WirFunctionId function,
+	WirDiagnostic diagnostic)
+{
+	WirFunctionTypeView shape;
+	WirBoundType bound;
+	if (findWirPointeeFunctionType(image, pointer, out shape) && findBoundTypeRef(module, shape.getId(), out bound))
+		diagnostic.expectedSpec = bound.callSpec;
+	if (findWirDefinedFunctionType(image, function, out shape) && findBoundTypeRef(module, shape.getId(), out bound))
+		diagnostic.actualSpec = bound.callSpec;
+	return diagnostic;
 }
 
 void validateBoundConventionInitializers(
@@ -504,8 +553,9 @@ void validateBoundConventionInitializers(
 			if (kind == INIT_FUNCTION_ADDRESS && boundEntityActive(module, WirConditionEntityKind.INITIALIZER, 0, step)
 				&& !boundFunctionAddressConventionMatches(image, module, (WirTypeId)readBindU32(exprBytes, at + 8),
 					(WirFunctionId)readBindU32(exprBytes, at + 12)))
-				diagnostics.add({ ERROR, POINTER_TYPE_MISMATCH, { RECORD, CONST_EXPR, (WirFunctionId)0,
-					step - 1, expressions.offset() + (ulong)at } });
+				diagnostics.add(bindFunctionAddressMismatch(image, module, (WirTypeId)readBindU32(exprBytes, at + 8),
+					(WirFunctionId)readBindU32(exprBytes, at + 12), { ERROR, POINTER_TYPE_MISMATCH,
+						{ RECORD, CONST_EXPR, (WirFunctionId)0, step - 1, expressions.offset() + (ulong)at } }));
 			step = readBindU32(exprBytes, at + 16);
 		}
 	}
@@ -605,16 +655,23 @@ void loadImports(
 		WirBoundImport import = default;
 		import.id = (WirImportId)importId;
 		import.function = function;
-		import.callingConvention = (WirCallingConvention)bytes[offset + 6];
-		if (import.callingConvention == WirCallingConvention.NONE
-			&& !bindNativeImportConvention(image, module, function, out import.callingConvention))
+		WirFunctionTypeView declared;
+		WirBoundType shape;
+		import.callingConvention = CDECL;
+		if (findWirDefinedFunctionType(image, function, out declared) && findBoundTypeRef(module, declared.getId(), out shape))
 		{
-			diagnostics.add(bindErrorWithValue(UNSUPPORTED_CALLING_CONVENTION, importId));
-			continue;
+			if (!shape.hasCallingConvention)
+			{
+				diagnostics.add(bindErrorWithValue(SPEC_UNAVAILABLE, shape.callSpec.raw()));
+				continue;
+			}
+			import.callSpec = shape.callSpec;
+			if (shape.callingConvention != NONE)
+				import.callingConvention = shape.callingConvention;
 		}
 		import.flags = readBindU32(bytes, offset + 8);
 		copyStringById(image, (WirStringId)readBindU32(bytes, offset + 20), import.libraryNameChars, out import.libraryNameLength);
-		copyStringById(image, (WirStringId)readBindU32(bytes, offset + 24), import.callSpecNameChars, out import.callSpecNameLength);
+		copyStringById(image, wirSpecName(image, import.callSpec), import.callSpecNameChars, out import.callSpecNameLength);
 		copyStringById(image, (WirStringId)readBindU32(bytes, offset + 28), import.entryNameChars, out import.entryNameLength);
 		WirFunctionSignatureInfo signature = functionSignatureInfo(image, function);
 		import.parameterCount = signature.parameterCount;
@@ -626,17 +683,11 @@ void loadImports(
 	}
 }
 
-bool bindNativeImportConvention(WirImageView image, WirBoundModule* module,
-	WirFunctionId function, out WirCallingConvention convention)
+/// Returns the name of the specification [id] of [image], or none for zero.
+public WirStringId wirSpecName(WirImageView image, WirSpecId id)
 {
-	convention = WirCallingConvention.NONE;
-	WirFunctionTypeView type;
-	if (!findWirDefinedFunctionType(image, function, out type) || !wirFunctionConventionIsDeferred(image, &type)
-		|| !boundWirFunctionCallingConvention(image, module, &type, out convention))
-		return false;
-	if (convention == WirCallingConvention.NONE)
-		convention = CDECL;
-	return true;
+	WirSpec spec;
+	return findWirSpec(image, id, out spec) ? spec.name : (WirStringId)0;
 }
 
 /// Appends [text] to [buffer] at [length]; clears [ok] when it does not fit.
@@ -723,6 +774,65 @@ public bool describeWirModuleRequirementFailure(
 	return true;
 }
 
+/// Writes what a binding failure over call specifications in [diagnostics] is about, naming them and [target].
+/// @remarks Writes nothing and returns false when the first error is not about call specifications, or when the text
+/// doesn't fit [buffer].
+public bool describeWirSpecFailure(
+	WirImageView image,
+	const WirDiagnosticList* diagnostics,
+	const char[] target,
+	char[] buffer,
+	out nuint length)
+{
+	length = 0;
+	for (nuint index = 0; index < diagnostics.count; index++)
+	{
+		const WirDiagnostic* failure = &diagnostics.items[index];
+		if (failure.severity != ERROR)
+			continue;
+		bool ok = true;
+		nuint written = 0;
+		if (failure.code == SPEC_UNAVAILABLE)
+		{
+			appendRequirementText(buffer, &written, &ok, "the target '");
+			appendRequirementText(buffer, &written, &ok, target);
+			appendRequirementText(buffer, &written, &ok, "' doesn't have ");
+			appendSpecDescription(image, (WirSpecId)failure.location.byteOffset, buffer, &written, &ok);
+			appendRequirementText(buffer, &written, &ok, ", which the program uses");
+		}
+		else if (failure.code == POINTER_TYPE_MISMATCH && !(failure.expectedSpec.isNone() && failure.actualSpec.isNone()))
+		{
+			appendRequirementText(buffer, &written, &ok, "on the target '");
+			appendRequirementText(buffer, &written, &ok, target);
+			appendRequirementText(buffer, &written, &ok, "', a function with ");
+			appendSpecDescription(image, failure.actualSpec, buffer, &written, &ok);
+			appendRequirementText(buffer, &written, &ok, " can't be used through a pointer to a function with ");
+			appendSpecDescription(image, failure.expectedSpec, buffer, &written, &ok);
+		}
+		else
+			return false;
+		if (!ok)
+			return false;
+		length = written;
+		return true;
+	}
+	return false;
+}
+
+void appendSpecDescription(WirImageView image, WirSpecId id, char[] buffer, nuint* written, bool* ok)
+{
+	WirSpec spec;
+	const byte[] name;
+	if (id.isNone() || !findWirSpec(image, id, out spec) || !findWirStringBytes(image, spec.name, out name))
+	{
+		appendRequirementText(buffer, written, ok, "the default calling convention");
+		return;
+	}
+	appendRequirementText(buffer, written, ok, "the call specification '");
+	appendRequirementText(buffer, written, ok, { .elements = (const char*)name.elements, .length = name.length });
+	appendRequirementText(buffer, written, ok, "'");
+}
+
 public escaped WirBindResult bindWirImage(const byte[] bytes, WirTarget target, WirBindOptions options, within allocator)
 {
 	WirReadResult read = readWirImage(bytes);
@@ -787,8 +897,6 @@ void loadTypes(WirImageView image, WirEntitySelector* selector, WirTarget* targe
 	WirSectionView section;
 	if (!image.findSection(TYPES, out section))
 		return;
-	WirSectionView conventionArms;
-	bool hasConventionArms = image.findSection(FUNCTION_CONVENTION_ARMS, out conventionArms);
 	const byte[] bytes = section.payload();
 	for (uint i = 0; i < section.entryCount(); i++)
 	{
@@ -815,8 +923,11 @@ void loadTypes(WirImageView image, WirEntitySelector* selector, WirTarget* targe
 			type.firstField = 0;
 			type.fieldCount = 0;
 		}
-		if (type.kind == FUNCTION && hasConventionArms)
-			bindFunctionConvention(&type, conventionArms, selector, diagnostics);
+		// These kinds keep their type specification where an array keeps its count.
+		if (type.kind == PRIMITIVE || type.kind == POINTER || type.kind == BOUND_INT)
+			type.countExpr = (WirConstExprId)0;
+		if (type.kind == FUNCTION)
+			bindFunctionConvention(image, &type, target, selector, diagnostics);
 		// A bound-width integer binds as the primitive of its first active arm; an arm is never bound itself.
 		if (type.kind == BOUND_ARM || type.kind == BOUND_STRUCT_ARM)
 			continue;
@@ -907,50 +1018,84 @@ void loadTypes(WirImageView image, WirEntitySelector* selector, WirTarget* targe
 	}
 }
 
-void bindFunctionConvention(
-	WirBoundType* type, WirSectionView arms, WirEntitySelector* selector, WirDiagnosticList* diagnostics)
+void bindFunctionConvention(WirImageView image, WirBoundType* type, const WirTarget* target, WirEntitySelector* selector,
+	WirDiagnosticList* diagnostics)
 {
-	uint first;
-	if (!findWirFunctionConventionArm(arms, type.id, 1, out first))
+	WirFunctionTypeView shape;
+	if (!findWirFunctionType(image, type.id, out shape))
 		return;
-	WirCallingConvention selected;
-	WirPredicateEvaluationStatus status = selector.selectFunctionConvention(arms, first, out selected);
-	if (status == WirPredicateEvaluationStatus.TRUE)
+	type.callSpec = shape.getCallSpec();
+	WirSectionView arms;
+	uint first;
+	if (type.callSpec.isNone() && image.findSection(FUNCTION_CONVENTION_ARMS, out arms)
+		&& findWirFunctionConventionArm(arms, type.id, 1, out first))
 	{
-		type.selectedCallingConvention = selected;
-		type.hasSelectedCallingConvention = true;
+		WirPredicateEvaluationStatus status = selector.selectFunctionConvention(arms, first, out type.callSpec);
+		if (status != WirPredicateEvaluationStatus.TRUE)
+		{
+			diagnostics.add(bindErrorWithValue(status == WirPredicateEvaluationStatus.UNKNOWN_FACT ? PREDICATE_UNKNOWN_FACT
+				: status == WirPredicateEvaluationStatus.RESOURCE_LIMIT ? RESOURCE_LIMIT : PREDICATE_MALFORMED, type.id.raw()));
+			return;
+		}
 	}
-	else if (status == WirPredicateEvaluationStatus.UNKNOWN_FACT)
-		diagnostics.add(bindErrorWithValue(PREDICATE_UNKNOWN_FACT, type.id.raw()));
-	else if (status == WirPredicateEvaluationStatus.RESOURCE_LIMIT)
-		diagnostics.add(bindErrorWithValue(RESOURCE_LIMIT, type.id.raw()));
-	else
-		diagnostics.add(bindErrorWithValue(PREDICATE_MALFORMED, type.id.raw()));
+	type.hasCallingConvention = wirTargetCallConvention(image, type.callSpec, target.specs, out type.callingConvention);
 }
 
-/// Gets the fixed calling convention or the arm bound for [function].
-/// @returns False when a portable calling convention has no selected arm in [module].
-public bool boundWirFunctionCallingConvention(
-	WirImageView image, WirBoundModule* module, const WirFunctionTypeView* function, out WirCallingConvention convention)
+/// Finds what the call specification [id] of [image] means on a target with [specs]. Zero is the C default, CDECL.
+/// @returns False when the target doesn't have it.
+public bool wirTargetCallConvention(WirImageView image, WirSpecId id, const WirTargetSpec[] specs,
+	out WirCallingConvention convention)
 {
-	convention = function.getCallingConvention();
-	if (!wirFunctionConventionIsDeferred(image, function))
+	convention = CDECL;
+	const byte[] name;
+	if (id.isNone())
 		return true;
-	WirBoundType type;
-	if (module == null || !findBoundTypeRef(module, function.getId(), out type) || !type.hasSelectedCallingConvention)
+	if (!findWirStringBytes(image, wirSpecName(image, id), out name))
 		return false;
-	convention = type.selectedCallingConvention;
+	const WirTargetSpec* spec = findWirTargetSpec(specs, CALL, name);
+	if (spec == null)
+		return false;
+	convention = spec.convention;
 	return true;
 }
 
-/// Copies the selected calling conventions for native signature validation. The caller owns the array.
+scoped(specs) const WirTargetSpec* findWirTargetSpec(const WirTargetSpec[] specs, WirSpecKind kind, const byte[] name)
+{
+	for (nuint index = 0; index < specs.length; index++)
+	{
+		const char[] candidate = specs[index].name;
+		if (specs[index].kind != kind || candidate.length != name.length)
+			continue;
+		nuint position = 0;
+		while (position < name.length && (byte)candidate[position] == name[position])
+			position++;
+		if (position == name.length)
+			return &specs[index];
+	}
+	return null;
+}
+
+/// Gets what the call specification of [function] means on the target that [module] is bound to.
+/// @returns False when the target doesn't have it, or when [module] doesn't have the type.
+public bool boundWirFunctionCallingConvention(
+	WirBoundModule* module, const WirFunctionTypeView* function, out WirCallingConvention convention)
+{
+	convention = WirCallingConvention.NONE;
+	WirBoundType type;
+	if (module == null || !findBoundTypeRef(module, function.getId(), out type) || !type.hasCallingConvention)
+		return false;
+	convention = type.callingConvention;
+	return true;
+}
+
+/// Copies the selected call specifications for native signature validation. The caller owns the array.
 public bool copyWirBoundCallingConventions(WirBoundModule* module,
 	out escaped WirSelectedCallConvention[] conventions, within allocator)
 {
 	conventions = default;
 	uint count = 0;
 	for (uint index = 0; index < module.typeCount; index++)
-		if (module.types[index].hasSelectedCallingConvention)
+		if (module.types[index].kind == FUNCTION && module.types[index].hasCallingConvention)
 			count++;
 	if (count == 0)
 		return true;
@@ -961,8 +1106,8 @@ public bool copyWirBoundCallingConventions(WirBoundModule* module,
 	for (uint index = 0; index < module.typeCount; index++)
 	{
 		const WirBoundType* type = &module.types[index];
-		if (type.hasSelectedCallingConvention)
-			values[written++] = { type.id, type.selectedCallingConvention };
+		if (type.kind == FUNCTION && type.hasCallingConvention)
+			values[written++] = { type.id, type.callSpec };
 	}
 	conventions = (escaped WirSelectedCallConvention[])values;
 	return true;
@@ -1239,21 +1384,9 @@ bool boundSpecWidth(WirConstEvalContext* context, WirStringId name, WirDiagnosti
 	}
 	if (context.target == null)
 		return true;
-	const WirTargetSpecWidth[] widths = context.target.specWidths;
-	for (nuint index = 0; index < widths.length; index++)
-	{
-		const char[] candidate = widths[index].name;
-		if (candidate.length != text.length)
-			continue;
-		nuint position = 0;
-		while (position < text.length && (byte)candidate[position] == text[position])
-			position++;
-		if (position == text.length)
-		{
-			width = widths[index].width;
-			return true;
-		}
-	}
+	const WirTargetSpec* spec = findWirTargetSpec(context.target.specs, TYPE, text);
+	if (spec != null && spec.width != 0)
+		width = spec.width;
 	return true;
 }
 
