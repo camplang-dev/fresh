@@ -227,6 +227,9 @@ always).
 | 2, constant | the constant's C name | the ConstExprId of its value |
 | 3, text constant | the constant's C name | the StringId of its UTF-8 text |
 
+The high bit of the kind word, only public, marks a declaration that is `public` but not exported; the header of a shared
+library leaves it out.
+
 Only a public header writer reads it. The verifier reports `PUBLIC_DECLARATION_INVALID` for any other kind, name or item.
 
 ### Physical parameters
@@ -292,6 +295,10 @@ that name (source `WIR_MODULE`) or of the data symbol of that name in a native l
 offset-20 field names the library, the offset-28 field the symbol, and the specification, the offset-24
 field and the flags are zero). An `EXPORTS` record of kind `SYMBOL_GLOBAL` names the exported global in its `global` field
 (offset 16).
+
+The `u32` at offset 8 of an `EXPORTS` record holds its flags. Bit 0, only public, marks a declaration that is `public` but
+not exported: other modules link to it as to any export, and the header of a shared library leaves it out. The verifier
+refuses every other bit.
 
 Format 0.17 names specifications in the `SPECS` section ([above](#specifications)). A function type, a convention arm and
 a native import name one instead of a convention number, a native import keeps none in its module field, and a type names
