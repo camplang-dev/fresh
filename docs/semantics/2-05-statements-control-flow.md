@@ -261,7 +261,7 @@ export int main()
 }
 ```
 
-This returns `6`. Each iteration supplies the next integer to `x`. A copyable element is read by value. Writing the loop variable alone does not write the array element. A loop variable inferred with [`auto`][local-type-inference-auto] drops top-level qualifiers on the element it copies. For example, iterating over `const int[]` gives the loop body a writable `int` copy.
+This returns `6`. Each iteration supplies the next integer to `x`. A copyable element is read by value. The loop variable accepts the same elements as an initialized local of its type. To narrow an element, use `auto` or the element's type and write the cast in the body. In a list written in the statement, each item initializes the variable. Writing the loop variable alone does not write the array element. A loop variable inferred with [`auto`][local-type-inference-auto] drops top-level qualifiers on the element it copies. For example, iterating over `const int[]` gives the loop body a writable `int` copy.
 
 The loop variable can have an explicit type or use `auto` when ordinary local storage suffices. If the size of a generic element type `T` is known only at run time, write [`stackalloc T`][named-stack-storage] for the loop variable. `auto` cannot infer that storage. After a yield, a read of that item requires [another assignment](#assignment-across-suspension). See [iterator enumeration][enumeration-foreach] for advancing and releasing iterator state.
 
