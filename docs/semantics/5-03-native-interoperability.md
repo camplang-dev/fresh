@@ -266,6 +266,8 @@ These are the built-in callspecs. Each use needs a proof of the requirement besi
 | `_sysv` | `ARCH_X64 && (OS_LINUX \|\| OS_MACOSX)` |
 | `_msabi` | `ARCH_X64` |
 
+`_thiscall` is reserved for the convention of C++ member functions on 32-bit Windows. No target offers it yet.
+
 A requirement says where source can name a callspec. It does not say that the convention differs there from the default: on x64 Windows `_cdecl`, `_stdcall`, `_fastcall` and `_msabi` all call as a function without a callspec does, and code shared with 32-bit Windows still writes them.
 
 A target description can add callspecs of its own, and can offer a built-in one on a target of its own. A use then needs a proof of any one of the requirements under which the callspec is offered. When a target is selected, it must also offer every callspec that active code uses.
