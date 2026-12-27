@@ -187,7 +187,7 @@ export int main() => 0;
 
 Declaring `p` as `int* const*` keeps the restriction and allows the read. The same rule protects the view in `int[] const*`. Converting it to `int[]*` requires [`unsafe`][unsafe-conversions].
 
-A `const int[]` view permits reads. Its elements cannot be assigned, updated or used as mutable outputs. Slices and inferred copies preserve this restriction. In `const int*[]` the elements are replaceable pointers to read-only integers.
+A `const int[]` view permits reads. Its elements cannot be assigned, updated or used as mutable outputs. Neither can the fields and fixed arrays of an element, whether it is reached through such a view or by indexing a pointer to `const`: a method called on the element needs `const this`, and the address of any of them is a pointer to `const`. Slices and inferred copies preserve this restriction. In `const int*[]` the elements are replaceable pointers to read-only integers.
 
 ```camp
 export int main()
