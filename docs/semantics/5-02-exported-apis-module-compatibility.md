@@ -169,6 +169,8 @@ The projected namespace, type and member names determine the [default native nam
 
 A class cannot have greater declared visibility than its base. The [visibility order][member-visibility] runs from file-private through `internal` and `public` to `export`. The projected view makes a separate choice. It retains a base relationship when both classes are exposed and omits the link when the base is hidden. Listing a base as a member or an implemented interface is an error.
 
+A directly declared class or struct may implement a less-visible interface. A consumer sees that implementation only when it can see the interface: a static client sees `public` and `export` interfaces, and a shared client sees `export` interfaces. A constructed interface is visible only when its definition and type arguments are visible. An exposed method remains callable without exposing the hidden interface or permitting conversion to it.
+
 A class projection exposes only the implemented interfaces it lists. Each must also be projected into the API. Selecting a method by name does not by itself authorize an interface conversion.
 
 ```camp
@@ -185,7 +187,7 @@ export Meter { read }: Readable;
 
 The client can call `read` on `Meter` and convert a `Meter*` to `Readable*`. The provider supplies the accessor for that conversion. A call through the resulting view uses the interface slot address. A [witness call][native-interface-receivers] uses the concrete pointer. Omitting the interface list leaves the conversion out of the projected contract.
 
-An explicit interface list on a **struct projection** is an error. A **directly exported struct** retains its implemented interfaces. Consumers use these facts to check implementation markers, conversions and [typed witnesses][typed-witnesses]. A file-private implementation can be described as an external conformance declaration without becoming directly callable. Clients use the producer’s published adapters and tables. See [Calling a private implementation through an exported interface](#published-interface-dispatch).
+An explicit interface list on a **struct projection** is an error. A **directly exported struct** retains its visible implemented interfaces. Consumers use these facts to check implementation markers, conversions and [typed witnesses][typed-witnesses]. A file-private implementation can be described as an external conformance declaration without becoming directly callable. Clients use the producer’s published adapters and tables. See [Calling a private implementation through an exported interface](#published-interface-dispatch).
 
 <a id="imported-class-relationships"></a>
 
@@ -242,7 +244,7 @@ Adding `export Payload;` makes the signature usable. A missing dependency is an 
 When checking an exported declaration, trace the complete contract.
 
 - Check the receiver, result, parameters, defaults, thrown error, allocation context, async resumer and any types inside a callable or nested generic argument.
-- Check selected bases, implemented interfaces, witness operands and signatures, struct fields, enum carriers and newtype representations.
+- Check selected bases and interfaces in projections, witness operands and signatures, struct fields, enum carriers and newtype representations. A directly declared class or struct need not expose an implemented interface that the client cannot see, as described in [exported type relationships](#exported-type-relationships).
 - Preserve the declarations needed to interpret lifetime and constness dependencies, conditional aliases and capabilities. A generated lifecycle entry with a visible allocator parameter needs an accessible `Allocator` type too.
 
 The check stops at an externally representable built-in type or at a deliberately [hidden annotation](#hidden-representation-details). Pointer indirection alone does not hide an ordinary named type.
