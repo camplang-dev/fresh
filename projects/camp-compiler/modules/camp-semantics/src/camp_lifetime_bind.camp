@@ -465,6 +465,13 @@ SemanticLifetimeFact lifetimeConditional(
 		expressionNthChildExpression(state.tree, node, 1), expected, depth + 1);
 	SemanticLifetimeFact second = lifetimeEvaluate(state,
 		expressionNthChildExpression(state.tree, node, 2), expected, depth + 1);
+	return lifetimeMarkLeadsEscaped(lifetimeEitherArm(state, first, second), first, second);
+}
+
+/// The fact of a conditional expression whose arms have the facts [first] and [second].
+SemanticLifetimeFact lifetimeEitherArm(SemanticBodyBindState* state, SemanticLifetimeFact first,
+	SemanticLifetimeFact second)
+{
 	if (first.arrayParameter != second.arrayParameter)
 	{
 		first.arrayParameter = 0;
@@ -2245,7 +2252,10 @@ internal bool lifetimeCallOutputFits(SemanticBodyBindState* state, SyntaxNodeDes
 {
 	if (!fact.present() || fact.kind == SemanticLifetimeKind.ESCAPED || fact.kind == SemanticLifetimeKind.UNKNOWN
 		|| fact.kind == SemanticLifetimeKind.NULL_VALUE || fact.kind == SemanticLifetimeKind.DEFAULT_VALUE) return true;
-	if (lifetimeEscapedTarget(state, target) || lifetimeEscapedElementTarget(state, target)) return false;
+	if (lifetimeEscapedTarget(state, target) || lifetimeEscapedElementTarget(state, target)
+		|| lifetimeStoreLeads(state, target, SemanticLifetimeOrigin.MAY_LEAD_ESCAPED)
+		|| fact.kind == SemanticLifetimeKind.SCOPED
+			&& lifetimeStoreLeads(state, target, SemanticLifetimeOrigin.MAY_LEAD_UNSCOPED)) return false;
 	nuint copy = state.storeAliasLocal == 0 ? lifetimeStoredThroughCopy(state, target) : state.locals.count;
 	if (copy < state.locals.count)
 	{
@@ -2614,7 +2624,34 @@ SemanticLifetimeFact lifetimeEitherFact(SemanticBodyBindState* state, SemanticLi
 		|| second.kind == SemanticLifetimeKind.NULL_VALUE || second.kind == SemanticLifetimeKind.DEFAULT_VALUE
 		|| (second.origin & later) != 0;
 	joined.origin = deletable ? joined.origin | later : joined.origin & ~later;
+	return lifetimeMarkLeadsEscaped(joined, first, second);
+}
+
+/// Marks [joined], the fact of a pointer that holds [first] or [second], with what else either lets a store
+/// through it reach than [joined] itself says (hq#1611).
+SemanticLifetimeFact lifetimeMarkLeadsEscaped(SemanticLifetimeFact joined, SemanticLifetimeFact first,
+	SemanticLifetimeFact second)
+{
+	uint may = (uint)SemanticLifetimeOrigin.MAY_LEAD_ESCAPED;
+	if ((joined.kind == SemanticLifetimeKind.SCOPED || joined.kind == SemanticLifetimeKind.UNSCOPED)
+		&& (((first.origin | second.origin) & may) != 0
+			|| first.kind == SemanticLifetimeKind.ESCAPED && first.leadsToEscapedSlots()
+			|| second.kind == SemanticLifetimeKind.ESCAPED && second.leadsToEscapedSlots()))
+		joined.origin |= may;
+	// Joined with something tied closer, an `unscoped` input no longer shows in the result's anchors.
+	uint wider = (uint)SemanticLifetimeOrigin.MAY_LEAD_UNSCOPED;
+	if (joined.kind == SemanticLifetimeKind.SCOPED && (((first.origin | second.origin) & wider) != 0
+			|| first.kind == SemanticLifetimeKind.UNSCOPED || second.kind == SemanticLifetimeKind.UNSCOPED))
+		joined.origin |= wider;
 	return joined;
+}
+
+/// Reports whether the store to [target] goes through a pointer whose fact has the mark [may].
+bool lifetimeStoreLeads(SemanticBodyBindState* state, SyntaxNodeDescriptor target, SemanticLifetimeOrigin may)
+{
+	SyntaxNodeDescriptor address = lifetimeStoreAddress(state, target);
+	return (uint)address.id != 0
+		&& (lifetimeEvaluate(state, address, (SemanticTypeId)0, 0).origin & (uint)may) != 0;
 }
 
 /// Notes that [target] is assigned inside each part that may not run and does not also hold the declaration of
@@ -3012,7 +3049,16 @@ internal void lifetimeRecordAssignment(
 	// A store through a pointer to a local changes what that local holds.
 	SyntaxNodeDescriptor address = lifetimeStoreAddress(state, left);
 	if ((uint)address.id != 0)
-		lifetimeRecordThrough(state, lifetimeEvaluate(state, address, (SemanticTypeId)0, 0), fact, left);
+		lifetimeRecordThrough(state, lifetimeEvaluate(state, address, (SemanticTypeId)0, 0),
+			lifetimePointee(state, lifetimeDescribe(state, address).type), fact, left);
+}
+
+/// The type of what a pointer or view of [type] leads to, or none for any other type.
+SemanticTypeId lifetimePointee(SemanticBodyBindState* state, SemanticTypeId type)
+{
+	type = semanticResolveAlias(state.types, semanticUnqualifiedType(state.types, type));
+	return lifetimeTypeIs(state, type, SemanticTypeKind.POINTER) || lifetimeTypeIs(state, type, SemanticTypeKind.ARRAY)
+		? state.types.typeRef(semanticUnqualifiedType(state.types, type)).relatedType : default;
 }
 
 /// Reports whether [fact] is tied to a declared local of the type that a pointer of [type] leads to.
@@ -3062,12 +3108,12 @@ SyntaxNodeDescriptor lifetimeStoreAddress(SemanticBodyBindState* state, SyntaxNo
 }
 
 /// Adds [stored] to what each declared local that [address] may point into holds. A local that [stored] is itself
-/// tied to is left as it is: a pointer to a local passed along with that local says nothing new about it.
-internal void lifetimeRecordThrough(SemanticBodyBindState* state, SemanticLifetimeFact address, SemanticLifetimeFact stored,
-	SyntaxNodeDescriptor target)
+/// tied to is left as it is: a pointer to a local passed along with that local says nothing new about it. Where
+/// [pointee] is the type of such a local, the store may point the local elsewhere, so it holds either value.
+internal void lifetimeRecordThrough(SemanticBodyBindState* state, SemanticLifetimeFact address, SemanticTypeId pointee,
+	SemanticLifetimeFact stored, SyntaxNodeDescriptor target)
 {
-	if (stored.kind != SemanticLifetimeKind.SCOPED && stored.kind != SemanticLifetimeKind.UNSCOPED)
-		return;
+	bool tied = stored.kind == SemanticLifetimeKind.SCOPED || stored.kind == SemanticLifetimeKind.UNSCOPED;
 	for (uint index = 0; index < address.anchorCount; index++)
 	{
 		uint anchor = address.anchorAt(index, &state.anchorPool);
@@ -3077,7 +3123,16 @@ internal void lifetimeRecordThrough(SemanticBodyBindState* state, SemanticLifeti
 		if (!lifetimeDeclaredLocal(state, local) || !lifetimeTracked(state, state.locals.at(local).type))
 			continue;
 		SemanticLocalRecord* held = state.locals.at(local);
-		lifetimeRecordLocalAssignment(state, held, target, lifetimeAddStored(state, held.lifetimeFact, stored));
+		if (!pointee.isNone() && stored.present() && semanticResolveAlias(state.types,
+			semanticUnqualifiedType(state.types, pointee))
+			== semanticResolveAlias(state.types, semanticUnqualifiedType(state.types, held.type)))
+		{
+			SemanticLifetimeFact either = lifetimeEitherFact(state, held.lifetimeFact, stored);
+			if (either.present())
+				lifetimeRecordLocalAssignment(state, held, target, either);
+		}
+		else if (tied)
+			lifetimeRecordLocalAssignment(state, held, target, lifetimeAddStored(state, held.lifetimeFact, stored));
 	}
 }
 
@@ -3605,10 +3660,19 @@ void lifetimeCheckAssignment(SemanticBodyBindState* state, SyntaxNodeDescriptor 
 		// A capturing scoped lambda written straight into storage that outlives its frame has its own
 		// wording: the value is the lambda, not a pointer it was derived from.
 		if (right.kind == SyntaxNodeKind.LAMBDA_EXPRESSION && fact.kind == SemanticLifetimeKind.SCOPED
-			&& (lifetimeEscapedTarget(state, left) || lifetimeAnchoredTarget(state, left, out anchor)))
+			&& (lifetimeEscapedTarget(state, left)
+				|| lifetimeStoreLeads(state, left, SemanticLifetimeOrigin.MAY_LEAD_ESCAPED)
+				|| lifetimeAnchoredTarget(state, left, out anchor)))
 			reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.LAMBDA_SCOPED_STORED, right.span);
-		else if (lifetimeEscapedTarget(state, left))
+		else if (lifetimeEscapedTarget(state, left)
+			|| lifetimeStoreLeads(state, left, SemanticLifetimeOrigin.MAY_LEAD_ESCAPED))
 			reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.LIFETIME_ESCAPED_STORAGE, right.span);
+		else if (fact.kind == SemanticLifetimeKind.SCOPED
+			&& lifetimeStoreLeads(state, left, SemanticLifetimeOrigin.MAY_LEAD_UNSCOPED))
+		{
+			if (!lifetimeReportPointerStore(state, left, right, fact))
+				reportBodyDiagnostic(state, SemanticBodyDiagnosticCode.LIFETIME_ANCHORED_STORAGE, right.span);
+		}
 		else if (pointee)
 		{
 			if (!pointeeNamed)

@@ -128,6 +128,8 @@ Declare `save(escaped int* source)` if callers must supply a value safe to retai
 
 A [stack allocation][dynamic-stack-allocation-stackalloc] has a distinct origin. Live allocations in one uninterrupted activation share that lifetime. A stack-backed receiver can retain a reference into the same such storage when its relation permits it. Heap, escaped and unknown destinations cannot retain that reference. Preserve the origin across assignments, casts and branches. Do not switch a local between incompatible stack and other origins merely because the pointer types match.
 
+After a branch, a loop, a `switch`, a `try` or a store through its address, a local pointer can hold one object or another. A store into a field through it must suit every object that it can hold, so where one of them is escaped, the stored value must be escaped. What is read through it lives as long as the shorter-lived object.
+
 <a id="fields-containing-objects"></a>
 
 ## 4.8 Fields and containing objects
