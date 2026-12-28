@@ -43,6 +43,10 @@ internal struct WirAotPortableNames
 	escaped uint[] first;
 	escaped uint[] offsets;
 	escaped List<byte>* text;
+	// Ordinary C identifiers already owned in each image, for generated type aliases.
+	escaped uint[] scopeStart;
+	escaped uint[] scopeCount;
+	escaped List<uint>* scopeNames;
 	// The images compiled as static libraries, as a bit set of ordinals, and the room of the prefix each takes then.
 	ulong libraries;
 	escaped char[] prefixes;
@@ -87,6 +91,9 @@ internal void releaseWirAotPortableNames(WirAotPortableNames* names)
 		within (allocator) delete names.text;
 	if (names.prefixes.elements != null)
 		within (allocator) delete names.prefixes;
+	if (names.scopeStart.elements != null) within (allocator) delete names.scopeStart;
+	if (names.scopeCount.elements != null) within (allocator) delete names.scopeCount;
+	if (names.scopeNames != null) within (allocator) delete names.scopeNames;
 	*names = default;
 }
 
@@ -262,7 +269,11 @@ internal bool buildWirAotPortableNames(const WirAotPortableInput[] inputs, const
 	names.offsets = within (allocator) new uint[total + 1] { ? };
 	names.text = within (allocator) new List<byte>();
 	names.prefixes = within (allocator) new char[inputs.length * AOT_LIBRARY_PREFIX_ROOM] { ? };
-	if (names.offsets.elements == null || names.text == null || names.prefixes.elements == null)
+	names.scopeStart = within (allocator) new uint[inputs.length] {};
+	names.scopeCount = within (allocator) new uint[inputs.length] {};
+	names.scopeNames = within (allocator) new List<uint>();
+	if (names.offsets.elements == null || names.text == null || names.prefixes.elements == null
+		|| names.scopeStart.elements == null || names.scopeCount.elements == null || names.scopeNames == null)
 		return false;
 	for (uint index = 0; index <= total; index++)
 		names.offsets[index] = 0;
@@ -327,9 +338,36 @@ internal bool buildWirAotPortableNames(const WirAotPortableInput[] inputs, const
 		naming.exported = exported[(nuint)(first[1] - first[0]) ..];
 		naming.first = first[1];
 		naming.count = first[2] - first[1];
-		if (!nameWirAotGlobals(view, &naming)
-			|| !nameWirAotLayouts(view, &strings[index], names, first, naming.generatedNameSuffix))
-			return false;
+		if (!nameWirAotGlobals(view, &naming)) return false;
+		// Numbered private definitions are claimed after every explicit function and global name, so a
+		// private fallback cannot take a user export's C name merely because its record came first.
+		naming.first = first[0];
+		naming.count = first[1] - first[0];
+		nameWirAotFallbackFunctions(view, &naming, index);
+		naming.first = first[1];
+		naming.count = first[2] - first[1];
+		if (!nameWirAotFallbackGlobals(view, &naming, index)) return false;
+		uint occupied = 0;
+		foreach (uint offset in owned.slots) if (offset != 0) occupied++;
+		uint scopeSlots = 16;
+		while (scopeSlots < occupied * 2) scopeSlots *= 2;
+		uint scopeStart = (uint)names.scopeNames.getLength();
+		names.scopeStart[index] = scopeStart;
+		names.scopeCount[index] = scopeSlots;
+		for (uint slot = 0; slot < scopeSlots; slot++) names.scopeNames.add(0);
+		if (names.scopeNames.getLength() != (nuint)scopeStart + scopeSlots) return false;
+		const byte* nameText = names.text.getAddressOf(0);
+		foreach (uint offset in owned.slots)
+		{
+			if (offset == 0) continue;
+			uint length = (uint)nameText[offset - 1] | ((uint)nameText[offset] << 8);
+			uint hash = 2166136261;
+			for (uint at = 0; at < length; at++) hash = (hash ^ (uint)nameText[offset + 1 + at]) * 16777619;
+			uint slot = hash & (scopeSlots - 1);
+			while (names.scopeNames.getItem(scopeStart + slot) != 0) slot = (slot + 1) & (scopeSlots - 1);
+			names.scopeNames.setItem(scopeStart + slot, offset);
+		}
+		if (!nameWirAotLayouts(view, &strings[index], names, first, naming.generatedNameSuffix)) return false;
 	}
 	return true;
 }
@@ -528,6 +566,66 @@ bool nameWirAotGlobals(WirImageView view, WirAotImageNaming* naming, within allo
 		uint global = readAotU32(records, at);
 		if (global < naming.count && !imported[global])
 			nameWirAotDefinition(naming, global, readAotU32(records, at + 4));
+	}
+	return true;
+}
+
+// Claims the spelling the writer formerly supplied for an unnamed definition, choosing a suffix only on collision.
+void nameWirAotFallback(WirAotImageNaming* naming, uint id, uint image, const char[] stem)
+{
+	if (id == 0 || id >= naming.count || naming.offsets[naming.first + id] != 0) return;
+	fixed char[AOT_NAME_CAPACITY] spelling = default;
+	uint length = 0;
+	if (naming.prefix.length != 0)
+	{
+		appendWirAotSpelling(spelling, &length, { .elements = naming.prefix.bytes, .length = naming.prefix.length });
+		image = 0;
+	}
+	appendWirAotSpelling(spelling, &length, stem);
+	appendWirAotFileNumber(spelling, &length, image);
+	appendWirAotSpelling(spelling, &length, "_");
+	appendWirAotFileNumber(spelling, &length, id);
+	naming.offsets[naming.first + id] = claimWirAotName(naming.owned, spelling[..length], false);
+}
+
+void nameWirAotFallbackFunctions(WirImageView image, WirAotImageNaming* naming, uint ordinal)
+{
+	WirSectionView functions;
+	if (!image.findSection(FUNCTIONS, out functions) || functions.entryCount() == 0) return;
+	const byte[] records = functions.payload();
+	nuint size = records.length / functions.entryCount();
+	for (uint index = 0; index < functions.entryCount(); index++)
+	{
+		nuint at = (nuint)index * size;
+		if (readAotU32(records, at + 16) != 0)
+			nameWirAotFallback(naming, readAotU32(records, at), ordinal, "__wstn_f");
+	}
+}
+
+bool nameWirAotFallbackGlobals(WirImageView image, WirAotImageNaming* naming, uint ordinal, within allocator)
+{
+	WirSectionView globals;
+	if (!image.findSection(GLOBALS, out globals) || globals.entryCount() == 0) return true;
+	bool[] imported = new bool[(nuint)naming.count + 1] {} finally delete;
+	if (imported.elements == null) return false;
+	WirSectionView imports;
+	if (image.findSection(IMPORTS, out imports))
+	{
+		const byte[] records = imports.payload();
+		for (uint index = 0; index < imports.entryCount(); index++)
+		{
+			nuint at = (nuint)index * WIR_IMPORT_RECORD_SIZE;
+			uint global = readAotU32(records, at + 16);
+			if ((WirSymbolKind)records[at + 4] == SYMBOL_GLOBAL && global < naming.count) imported[global] = true;
+		}
+	}
+	const byte[] records = globals.payload();
+	nuint size = records.length / globals.entryCount();
+	for (uint index = 0; index < globals.entryCount(); index++)
+	{
+		uint global = readAotU32(records, (nuint)index * size);
+		if (global < naming.count && !imported[global])
+			nameWirAotFallback(naming, global, ordinal, "__wstn_g");
 	}
 	return true;
 }
@@ -822,4 +920,27 @@ nuint findWirAotNameSlot(WirAotNameSet* set, uint offset)
 		slot = (slot + 1) & (set.slots.length - 1);
 	}
 	return slot;
+}
+
+// Reports whether an ordinary identifier is already owned in this image's C scope.
+internal bool wirAotScopeOwnsName(const WirAotPortableNames* names, uint image, const char[] name)
+{
+	if (names == null || names.scopeNames == null || image >= names.scopeStart.length || names.text == null) return false;
+	uint start = names.scopeStart[image];
+	uint count = names.scopeCount[image];
+	if (count == 0) return false;
+	uint hash = 2166136261;
+	for (nuint at = 0; at < name.length; at++) hash = (hash ^ (uint)(byte)name[at]) * 16777619;
+	uint slot = hash & (count - 1);
+	const byte* text = names.text.getAddressOf(0);
+	while (true)
+	{
+		uint offset = names.scopeNames.getItem(start + slot);
+		if (offset == 0) return false;
+		uint length = (uint)text[offset - 1] | ((uint)text[offset] << 8);
+		bool same = length == name.length;
+		for (uint at = 0; at < length && same; at++) same = text[offset + 1 + at] == (byte)name[at];
+		if (same) return true;
+		slot = (slot + 1) & (count - 1);
+	}
 }
