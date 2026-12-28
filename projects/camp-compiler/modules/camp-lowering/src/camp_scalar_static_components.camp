@@ -1,0 +1,302 @@
+namespace Camp;
+
+// The storage of an expanded static field is one global for each component of its value, named from the field's
+// native name as 5-03 §3.9 says, so no two components are adjacent. A field's globals are consecutive, in component
+// order, and its value as a whole is composed from them in a temporary.
+
+inline uint SCALAR_STATIC_COMPONENTS = 32;
+
+/// Reports whether the static storage of a field of [type] is one global for each of its components.
+internal bool scalarStaticIsSplit(ScalarLoweringState* state, SemanticTypeId type) =>
+	scalarFieldHasCompanion(state, type);
+
+/// Reports whether [value] is a static field whose storage is one global for each component.
+internal bool scalarIsSplitStatic(ScalarBodyState* state, SemanticExecutableValueDescriptor value) =>
+	value.getKind() == SemanticExecutableValueKind.FIELD_ACCESS
+		&& scalarIsStaticField(state.shared, value.getReferencedSymbol())
+		&& scalarStaticIsSplit(state.shared, value.getType());
+
+/// Writes what each component of a value of [type] is, in component order, from [count] on, and returns the count
+/// after them.
+uint scalarStaticComponentKinds(ScalarLoweringState* state, SemanticTypeId type, LoweringGlobalComponent[] kinds,
+	uint count)
+{
+	if (count + 2 > kinds.length)
+		return count;
+	if (scalarIsExpandedPointer(state, type))
+	{
+		// A pointer to an expanded value is one pointer for each of the value's components.
+		SemanticTypeId pointee = scalarUnqualifiedType(state, type);
+		while (state.types.getType(pointee).getKind() == SemanticTypeKind.POINTER)
+			pointee = scalarUnqualifiedType(state, state.types.getType(pointee).relatedType);
+		return scalarStaticComponentKinds(state, pointee, kinds, count);
+	}
+	if (scalarIsOptional(state, type))
+	{
+		SemanticTypeId payload = state.types.getType(scalarUnqualifiedType(state, type)).relatedType;
+		count = scalarStaticComponentKinds(state, scalarUnqualifiedType(state, payload), kinds, count);
+		if (count < kinds.length)
+			kinds[count++] = SPECIFIED;
+		return count;
+	}
+	bool view = scalarIsOrdinaryArray(state, type);
+	if (view || scalarIsContextCallable(state, type))
+	{
+		kinds[count++] = NONE;
+		kinds[count++] = view ? LENGTH : CONTEXT;
+		return count;
+	}
+	kinds[count++] = NONE;
+	return count;
+}
+
+/// One component held by composed storage: its type and, for a word of a callable, the scalar its field records,
+/// which a type alone does not give.
+struct ScalarStaticLeaf
+{
+	SemanticTypeId type;
+	LoweringScalarType scalar;
+	bool callableWord;
+}
+
+/// Reports whether a field of [type] inside composed storage is itself an object of components.
+bool scalarStaticFieldIsNested(ScalarLoweringState* state, SemanticTypeId type) =>
+	!scalarExpandedErasedStorage(state, type).isNone() || scalarIsContextCallable(state, type);
+
+/// Returns the type of field [member] of composed [storage]. A callable's two fields are recorded with the callable's
+/// own type, so each takes the type of its component instead.
+SemanticTypeId scalarStaticMemberType(ScalarLoweringState* state, LoweringAggregateId storage, uint member,
+	out bool callableWord)
+{
+	LoweringAggregateDescriptor shape = state.builder.getAggregate((uint)storage - 1);
+	callableWord = scalarIsContextCallable(state, shape.getType());
+	return callableWord ? semanticExpandedLeafType(state.types, shape.getType(), member)
+		: state.builder.getField(shape.getFirstField() + member - 1).getType();
+}
+
+/// Writes each component held by the composed [storage], in order, from [count] on.
+uint scalarStaticLeaves(ScalarLoweringState* state, LoweringAggregateId storage, ScalarStaticLeaf[] leaves,
+	uint count)
+{
+	LoweringAggregateDescriptor shape = state.builder.getAggregate((uint)storage - 1);
+	for (uint member = 0; member < shape.getFieldCount() && count < leaves.length; member++)
+	{
+		bool callableWord;
+		SemanticTypeId type = scalarStaticMemberType(state, storage, member, out callableWord);
+		LoweringAggregateId nested = !callableWord && scalarStaticFieldIsNested(state, type)
+			? scalarMaterializedAggregate(state, type) : (LoweringAggregateId)0;
+		if ((uint)nested != 0)
+			count = scalarStaticLeaves(state, nested, leaves, count);
+		else
+			leaves[count++] = { type, state.builder.getField(shape.getFirstField() + member - 1).getScalar(),
+				callableWord };
+	}
+	return count;
+}
+
+/// Creates the globals of the static field [field], whose value is composed in [storage], and returns the first.
+internal LoweringGlobalId scalarAppendStaticComponents(ScalarBodyState* state, SemanticFieldDescriptor field,
+	SemanticTypeId storage, const char[] importedFrom)
+{
+	SymbolId symbol = field.getSymbol();
+	SemanticSignatureId body = state.executable.getOwner();
+	fixed ScalarStaticLeaf[SCALAR_STATIC_COMPONENTS] leaves = default;
+	fixed LoweringGlobalComponent[SCALAR_STATIC_COMPONENTS] kinds = default;
+	LoweringAggregateId aggregate = scalarMaterializedAggregate(state.shared, storage);
+	uint count = (uint)aggregate == 0 ? 0 : scalarStaticLeaves(state.shared, aggregate, leaves[..], 0);
+	uint named = scalarStaticComponentKinds(state.shared, field.getType(), kinds[..], 0);
+	SemanticConstantDescriptor initializer = state.shared.constants == null ? default
+		: state.shared.constants.findFieldInitializer(symbol);
+	// A callable can start as a function, which its initial value places in the first component. Every other
+	// component starts as zero.
+	bool initialized = (uint)initializer.symbol != 0 && importedFrom.length == 0;
+	uint itemCount = initialized && initializer.kind == SemanticConstantKind.ITEMS
+		&& scalarIsPlainContextCallable(state.shared, field.getType())
+		? state.shared.constants.getConstantItemCount(initializer) : 0;
+	initialized = initialized && itemCount == 0;
+	if (count == 0 || count != named || initialized)
+	{
+		scalarFail(state.shared, UNSUPPORTED_OPERATION, body,
+			scalarSignatureLocation(state.shared.signatures, body),
+			initialized ? LoweringDiagnosticDetail.UNSUPPORTED_SYNTAX : LoweringDiagnosticDetail.UNSUPPORTED_TYPE);
+		return (LoweringGlobalId)0;
+	}
+	SemanticAttributeDescriptor importAttribute = default;
+	const char[] library = field.isExternStorage()
+		&& state.shared.signatures.findSymbolAttribute(symbol, "import", out importAttribute)
+		? importAttribute.getArgument() : default;
+	SymbolDescriptor declaring = scalarFindSymbol(state.shared, symbol);
+	LoweringGlobalId first = default;
+	for (uint component = 0; component < count; component++)
+	{
+		SemanticTypeId type = leaves[component].type;
+		bool aggregateStorage = !leaves[component].callableWord && scalarHasInlineStorage(state.shared, type);
+		LoweringScalarType scalar = leaves[component].callableWord ? leaves[component].scalar
+			: makeLoweringScalarType(LoweringScalarKind.POINTER, 0, true);
+		LoweringStorageId described = default;
+		if (aggregateStorage)
+			described = scalarDescribedStorage(state.shared, type);
+		else if (!leaves[component].callableWord && !scalarClassifyType(state.shared, type, out scalar))
+			state.shared.failed = true;
+		if (state.shared.failed || (aggregateStorage && (uint)described == 0))
+		{
+			scalarFail(state.shared, UNSUPPORTED_OPERATION, body,
+				scalarSignatureLocation(state.shared.signatures, body), LoweringDiagnosticDetail.UNSUPPORTED_TYPE);
+			return (LoweringGlobalId)0;
+		}
+		LoweringGlobalId global = state.shared.builder.appendGlobal(symbol, type, scalar, 0, 0, false, 0,
+			aggregateStorage);
+		bool made = (uint)global != 0
+			&& state.shared.builder.setGlobalStaticField(global)
+			&& state.shared.builder.setGlobalComponent(global, kinds[component])
+			&& ((uint)described == 0 || state.shared.builder.setGlobalStorage(global, described))
+			&& (importedFrom.length == 0 || state.shared.builder.setGlobalModuleImport(global, importedFrom));
+		if (made && field.isExternStorage() && importedFrom.length == 0)
+		{
+			fixed char[256] nativeName = default;
+			const char[] stem = declaring.getNativeName();
+			const char[] suffix = loweringGlobalComponentSuffix(kinds[component]);
+			made = stem.length + suffix.length <= nativeName.length;
+			if (made)
+			{
+				for (uint index = 0; index < stem.length; index++)
+					nativeName[index] = stem[index];
+				for (uint index = 0; index < suffix.length; index++)
+					nativeName[stem.length + index] = suffix[index];
+				made = state.shared.builder.setGlobalNativeImport(global, library,
+					nativeName[..stem.length + suffix.length]);
+			}
+		}
+		if (!made)
+		{
+			scalarFail(state.shared, CAPACITY_EXCEEDED, body);
+			return (LoweringGlobalId)0;
+		}
+		if (component == 0)
+			first = global;
+	}
+	return itemCount == 0 || scalarPlaceStaticInits(state, first, initializer, itemCount, (LoweringStorageId)0)
+		? first : (LoweringGlobalId)0;
+}
+
+/// Returns the address of component [component] of the split static whose first global is [first].
+internal LoweringValueId scalarStaticComponentAddress(ScalarBodyState* state, LoweringGlobalId first,
+	uint component, LoweringBlockId block, LoweringOriginId origin)
+{
+	uint global = (uint)first + component;
+	LoweringGlobalDescriptor descriptor = state.shared.builder.getGlobal(global - 1);
+	SemanticTypeCreateResult pointer = state.shared.types.expansionPointer(descriptor.getType());
+	if (!pointer.succeeded() || descriptor.getSymbol() != state.shared.builder.getGlobal((uint)first - 1).getSymbol())
+	{
+		scalarFail(state.shared, INVALID_REFERENCE, state.executable.getOwner());
+		return (LoweringValueId)0;
+	}
+	return scalarEmitAddressOf(state, block, origin,
+		state.shared.builder.appendOperand(LoweringOperandKind.GLOBAL, global), pointer.type);
+}
+
+/// Returns the address of component [component] of the static field [value], creating its storage if needed.
+internal LoweringValueId scalarSplitStaticAddress(ScalarBodyState* state, SemanticExecutableValueDescriptor value,
+	uint component, LoweringBlockId block, LoweringOriginId origin)
+{
+	LoweringGlobalId first = scalarStaticFieldGlobal(state, value.getReferencedSymbol());
+	return (uint)first == 0 || state.shared.failed ? (LoweringValueId)0
+		: scalarStaticComponentAddress(state, first, component, block, origin);
+}
+
+/// Copies between the object of components at [address], composed as [storage], and the globals that follow [first],
+/// taking the components from [component] on. Stores to the globals when [toGlobals]; otherwise fills the object.
+uint scalarCopyStaticComponents(ScalarBodyState* state, LoweringValueId address, LoweringAggregateId storage,
+	LoweringGlobalId first, uint component, bool toGlobals, LoweringBlockId block, LoweringOriginId origin)
+{
+	LoweringAggregateDescriptor shape = state.shared.builder.getAggregate((uint)storage - 1);
+	for (uint member = 0; member < shape.getFieldCount() && !state.shared.failed; member++)
+	{
+		LoweringFieldId field = (LoweringFieldId)(shape.getFirstField() + member);
+		bool callableWord;
+		SemanticTypeId type = scalarStaticMemberType(state.shared, storage, member, out callableWord);
+		LoweringAggregateId nested = !callableWord && scalarStaticFieldIsNested(state.shared, type)
+			? scalarMaterializedAggregate(state.shared, type) : (LoweringAggregateId)0;
+		bool inlineValue = !callableWord && (uint)nested == 0 && scalarHasInlineStorage(state.shared, type);
+		if ((uint)nested != 0 || inlineValue)
+		{
+			// An inline value is carried as the address of the field that holds it.
+			LoweringOperandId operand = state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)address);
+			state.shared.builder.appendOperand(LoweringOperandKind.FIELD, (uint)field);
+			LoweringValueId part = scalarEmitUnmappedValue(state, block, LoweringOpcode.ADDRESS_OF, type,
+				LoweringValueCategory.ADDRESS, origin, operand, 2);
+			if ((uint)part == 0)
+				break;
+			if ((uint)nested != 0)
+			{
+				component = scalarCopyStaticComponents(state, part, nested, first, component, toGlobals, block, origin);
+				continue;
+			}
+			LoweringValueId global = scalarStaticComponentAddress(state, first, component++, block, origin);
+			LoweringValueId size = scalarStorageSizeValue(state, type, block, origin);
+			if ((uint)global != 0 && (uint)size != 0)
+				scalarEmitDynamicCopy(state, block, origin, toGlobals ? global : part, toGlobals ? part : global, size);
+			continue;
+		}
+		uint global = (uint)first + component++;
+		if (toGlobals)
+		{
+			LoweringOperandId operand = state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)address);
+			state.shared.builder.appendOperand(LoweringOperandKind.FIELD, (uint)field);
+			LoweringValueId loaded = scalarEmitUnmappedValue(state, block, LoweringOpcode.FIELD_LOAD, type,
+				LoweringValueCategory.FIELD, origin, operand, 2);
+			if ((uint)loaded == 0)
+				break;
+			LoweringOperandId store = state.shared.builder.appendOperand(LoweringOperandKind.GLOBAL, global);
+			state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)loaded);
+			scalarEmitVoid(state, block, LoweringOpcode.STORE, origin, store, 2);
+		}
+		else
+		{
+			LoweringValueId loaded = scalarEmitUnmappedValue(state, block, LoweringOpcode.LOAD, type,
+				LoweringValueCategory.STATIC, origin,
+				state.shared.builder.appendOperand(LoweringOperandKind.GLOBAL, global), 1);
+			if ((uint)loaded == 0)
+				break;
+			LoweringOperandId target = state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)address);
+			state.shared.builder.appendOperand(LoweringOperandKind.VALUE, (uint)loaded);
+			state.shared.builder.appendOperand(LoweringOperandKind.FIELD, (uint)field);
+			scalarEmitVoid(state, block, LoweringOpcode.FIELD_STORE, origin, target, 3);
+		}
+	}
+	return component;
+}
+
+/// Returns the address of a new temporary of [storage] for the value of a split static.
+internal LoweringValueId scalarStaticTemporary(ScalarBodyState* state, SemanticTypeId storage, LoweringBlockId block,
+	LoweringOriginId origin)
+{
+	LoweringLocalId local = scalarAppendStorageTemporary(state, storage, origin);
+	if ((uint)local == 0 || state.shared.failed)
+		return (LoweringValueId)0;
+	return scalarEmitUnmappedValue(state, block, LoweringOpcode.LOAD, storage, LoweringValueCategory.LOCAL, origin,
+		state.shared.builder.appendOperand(LoweringOperandKind.LOCAL, (uint)local), 1);
+}
+
+/// Returns the address of a temporary holding the value of the split static whose first global is [first].
+internal LoweringValueId scalarComposeStatic(ScalarBodyState* state, LoweringGlobalId first, SemanticTypeId storage,
+	LoweringBlockId block, LoweringOriginId origin)
+{
+	LoweringValueId address = scalarStaticTemporary(state, storage, block, origin);
+	LoweringAggregateId aggregate = scalarMaterializedAggregate(state.shared, storage);
+	if ((uint)address == 0 || (uint)aggregate == 0)
+		return (LoweringValueId)0;
+	scalarCopyStaticComponents(state, address, aggregate, first, 0, false, block, origin);
+	return state.shared.failed ? (LoweringValueId)0 : address;
+}
+
+/// Stores the object of components at [address] to the split static whose first global is [first].
+internal bool scalarDecomposeStatic(ScalarBodyState* state, LoweringValueId address, LoweringGlobalId first,
+	SemanticTypeId storage, LoweringBlockId block, LoweringOriginId origin)
+{
+	LoweringAggregateId aggregate = scalarMaterializedAggregate(state.shared, storage);
+	if ((uint)address == 0 || (uint)aggregate == 0)
+		return false;
+	scalarCopyStaticComponents(state, address, aggregate, first, 0, true, block, origin);
+	return !state.shared.failed;
+}
