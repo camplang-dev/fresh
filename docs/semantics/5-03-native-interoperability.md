@@ -712,8 +712,9 @@ Start with the resolved type and interface. For example, [`Meter` implementing `
 | `_vt_Reader` | A field in a `Meter` object pointing to the instance table. |
 | `Meter_getReader` | The accessor that returns the address of the object’s slot. |
 | `Meter_Reader` | The pointer to the table for `vtableof(Meter: Reader)`. Its ordinary method entries take a `Meter*` receiver. |
+| `Meter_Reader_view` | The pointer to the table for an interface view of a struct. Its entries recover the struct from the view. |
 
-Form the witness name from the effective implementing type and interface symbols joined by an underscore. The field and the Camp accessor instead use the interface’s declared name after `_vt_` and `get`. The accessor follows the ordinary method naming rule. With `@symbol("Gauge")` on `Meter` the accessor becomes `Gauge_getReader` and the witness becomes `Gauge_Reader`. The field stays `_vt_Reader`.
+Form the witness name from the effective implementing type and interface symbols joined by an underscore. The field and the Camp accessor instead use the interface’s declared name after `_vt_` and `get`. The accessor follows the ordinary method naming rule. With `@symbol("Gauge")` on `Meter` the accessor becomes `Gauge_getReader`, the witness becomes `Gauge_Reader` and the view’s table pointer becomes `Gauge_Reader_view`. The field stays `_vt_Reader`.
 
 **INVALID:** Adding a free function `int Meter_getReader() => 0;` to the example claims the symbol of the generated accessor. Removing the function leaves the accessor available.
 

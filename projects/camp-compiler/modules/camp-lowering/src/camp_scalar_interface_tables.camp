@@ -49,8 +49,15 @@ internal void scalarRetainPublishedStructWitnesses(ScalarLoweringState* state)
 			SemanticTypeDescriptor contract = state.types.getType(layout[entry]);
 			if (contract.getKind() == SemanticTypeKind.INTERFACE && (uint)contract.symbol != 0
 				&& semanticSymbolIsLinkable(state.symbols, contract.symbol))
+			{
 				scalarInterfaceAdapterTable(state, (SemanticSignatureId)0, relation.getSource(), layout[entry],
 					(LoweringFieldId)0, true);
+				// A consumer's view of the struct takes its table from here too.
+				LoweringGlobalId view = scalarInterfaceAdapterTable(state, (SemanticSignatureId)0,
+					relation.getSource(), layout[entry], (LoweringFieldId)0);
+				if ((uint)view != 0 && !state.builder.markPublicViewTable(view))
+					scalarFail(state, CAPACITY_EXCEEDED, (SemanticSignatureId)0);
+			}
 		}
 	}
 	while (!state.failed && state.objectDependenciesTaken < state.objectDependencies.ids.count)
@@ -285,6 +292,67 @@ internal LoweringStorageId scalarInterfaceWordsStorage(ScalarLoweringState* stat
 	return scalarDescribedStorage(state, type);
 }
 
+/// Reports whether [concrete] lists the interface [surface] itself among the contracts of its declaration, or as
+/// a base of one. Its module publishes a table only there: none for a constructed interface, and none under the name
+/// of a type that inherits the interface from a base class.
+internal bool scalarDeclaresTableContract(ScalarLoweringState* state, SemanticTypeId concrete, SymbolId surface)
+{
+	for (uint index = 0; index < state.types.getInterfaceRelationCount(); index++)
+	{
+		SemanticTypeRelation relation = state.types.getInterfaceRelation(index);
+		if (relation.getSource() != concrete)
+			continue;
+		fixed SemanticTypeId[32] layout = default;
+		uint count = state.types.collectInterfaceLayout(relation.getTarget(), layout[..]);
+		for (uint entry = 0; entry < count; entry++)
+		{
+			SemanticTypeDescriptor contract = state.types.getType(layout[entry]);
+			if (contract.getKind() == SemanticTypeKind.INTERFACE && contract.symbol == surface)
+				return true;
+		}
+	}
+	return false;
+}
+
+/// Returns the global that imports the table of [concrete] and [contract] from the compiled module that declares
+/// [concrete]: its witness, or the table of its interface view. The program builds no table of its own there, so it
+/// names no method of that module. Zero where the program builds the table: for a type of this module, a generic
+/// type and the view of a class, which its accessor supplies.
+internal LoweringGlobalId scalarImportedInterfaceTable(ScalarLoweringState* state, SemanticTypeId concrete,
+	SemanticTypeId contract, bool witness)
+{
+	if (state.symbols == null || concrete.isNone() || contract.isNone())
+		return (LoweringGlobalId)0;
+	SemanticTypeDescriptor source = state.types.getType(concrete);
+	SemanticTypeKind kind = source.getKind();
+	SymbolId owner = source.symbol;
+	SymbolId surface = state.types.getType(contract).symbol;
+	if ((kind != SemanticTypeKind.STRUCT && (kind != SemanticTypeKind.CLASS || !witness)) || source.genericArity != 0
+		|| source.externStorage || (uint)owner == 0 || (uint)surface == 0
+		|| !semanticSymbolIsLinkable(state.symbols, owner) || !semanticSymbolIsLinkable(state.symbols, surface)
+		|| !scalarDeclaresTableContract(state, concrete, surface))
+		return (LoweringGlobalId)0;
+	const char[] provider = scalarCompiledModuleName(state, scalarFindSymbol(state, owner).document);
+	if (provider.length == 0)
+		return (LoweringGlobalId)0;
+	for (uint index = 0; index < state.builder.getGlobalCount(); index++)
+	{
+		LoweringGlobalDescriptor known = state.builder.getGlobal(index);
+		if (known.getImportedTableContract() == surface && known.getSymbol() == owner && known.isViewTable() != witness)
+			return known.getId();
+	}
+	// The pointer is imported as a pointer to the interface's table record, as its module declares it.
+	LoweringAggregateId record = scalarInterfaceTableRecord(state, contract);
+	LoweringGlobalId global = state.builder.appendGlobal(owner, contract,
+		scalarTargetPointer(state, LoweringScalarKind.POINTER), 0, 0, false, 0, false);
+	if ((uint)record == 0 || (uint)global == 0 || !state.builder.setGlobalTableImport(global, provider, surface, !witness))
+	{
+		scalarFail(state, CAPACITY_EXCEEDED, (SemanticSignatureId)0);
+		return (LoweringGlobalId)0;
+	}
+	return global;
+}
+
 /// Reserves an immutable table for a concrete implementation.
 internal LoweringGlobalId scalarInterfaceAdapterTable(ScalarLoweringState* state,
 	SemanticSignatureId body, SemanticTypeId concrete, SemanticTypeId contract,
@@ -296,6 +364,12 @@ internal LoweringGlobalId scalarInterfaceAdapterTable(ScalarLoweringState* state
 		if (known.concrete == concrete && known.contract == contract && known.classSlot == classSlot
 			&& known.witness == witness)
 			return known.global;
+	}
+	if ((uint)classSlot == 0)
+	{
+		LoweringGlobalId published = scalarImportedInterfaceTable(state, concrete, contract, witness);
+		if ((uint)published != 0 || state.failed)
+			return published;
 	}
 	uint slots = scalarInterfaceSlotCount(state, contract);
 	if (slots == uint.MAX)
@@ -533,8 +607,20 @@ internal LoweringValueId scalarInterfaceTableAddress(ScalarLoweringState* state,
 	if ((uint)global == 0)
 		return (LoweringValueId)0;
 	LoweringOperandId operand = state.builder.appendOperand(LoweringOperandKind.GLOBAL, (uint)global);
-	return scalarAppendWrapperValue(state, body, block, origin, LoweringOpcode.ADDRESS_OF,
-		LoweringOperationKind.NONE, contract, LoweringValueCategory.ADDRESS, operand, 1);
+	if ((uint)state.builder.getGlobal((uint)global - 1).getImportedTableContract() == 0)
+		return scalarAppendWrapperValue(state, body, block, origin, LoweringOpcode.ADDRESS_OF,
+			LoweringOperationKind.NONE, contract, LoweringValueCategory.ADDRESS, operand, 1);
+	// An imported table is reached through the pointer its module publishes, read as the table word of a view is.
+	SemanticTypeCreateResult rawPointer = state.types.expansionPointer(state.types.getVoid());
+	if (!rawPointer.succeeded())
+	{
+		scalarFail(state, CAPACITY_EXCEEDED, body);
+		return (LoweringValueId)0;
+	}
+	LoweringValueId address = scalarAppendWrapperValue(state, body, block, origin, LoweringOpcode.ADDRESS_OF,
+		LoweringOperationKind.NONE, rawPointer.type, LoweringValueCategory.ADDRESS, operand, 1);
+	return (uint)address == 0 ? (LoweringValueId)0
+		: scalarInterfaceWord(state, body, block, origin, contract, address, 0);
 }
 
 /// Makes a scoped two-word interface carrier in the caller's frame.
