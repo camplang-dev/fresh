@@ -28,6 +28,9 @@ internal struct ScalarInterfaceAdapter
 	bool defaultContext;
 	/// Whether [implementation] is a `create`, which has no receiver and returns the new object.
 	bool creates;
+	/// The member's erased result when the slot writes it to the caller's storage and [implementation], written with
+	/// the interface's argument, returns it, or none.
+	SemanticTypeId transferred;
 }
 
 /// Retains a public struct witness even when the provider never converts a value to the interface.
@@ -353,6 +356,22 @@ internal LoweringGlobalId scalarImportedInterfaceTable(ScalarLoweringState* stat
 	return global;
 }
 
+/// Returns the erased result of the member [required] when its slot writes it to the caller's storage and
+/// [implementation], written with the interface's argument, returns it, so that only an entry can fill the slot; or
+/// none.
+internal SemanticTypeId scalarTransferredResult(ScalarLoweringState* state, SymbolId required,
+	SemanticSignatureId implementation)
+{
+	SemanticTypeId erased = scalarErasedResultType(state,
+		state.signatures.getSignature(state.signatures.findBySymbol(required)));
+	if (erased.isNone())
+		return erased;
+	SemanticSignatureDescriptor entry = state.signatures.getSignature(implementation);
+	return !scalarErasedResultType(state, entry).isNone()
+		|| state.types.getType(entry.getCallResultType()).getKind() == SemanticTypeKind.VOID
+		? (SemanticTypeId)0 : erased;
+}
+
 /// Reserves an immutable table for a concrete implementation.
 internal LoweringGlobalId scalarInterfaceAdapterTable(ScalarLoweringState* state,
 	SemanticSignatureId body, SemanticTypeId concrete, SemanticTypeId contract,
@@ -433,12 +452,14 @@ internal LoweringGlobalId scalarInterfaceAdapterTable(ScalarLoweringState* state
 			shadowInstance = scalarShadowInstanceField(state, ownerType);
 		}
 		SymbolId provenance = scalarExpansionHelperSymbol(state, owner, AbiHelperKind.INTERFACE_THUNK);
+		SemanticSignatureDescriptor member = state.signatures.getSignature(state.signatures.findBySymbol(required));
+		SemanticTypeId transferred = scalarTransferredResult(state, required, implementation);
 		ScalarInterfaceAdapter adapter = {
 			implementation, contract, classSlot,
 			shadowInstance, provenance, relocation, slot, original, witness,
 			scalarSlotOmitsContext(state, required, state.signatures.getSignature(implementation).getSymbol()),
-			state.signatures.getSignature(state.signatures.findBySymbol(required)).getKind()
-				== SemanticCallableKind.CONSTRUCTOR,
+			member.getKind() == SemanticCallableKind.CONSTRUCTOR,
+			transferred,
 		};
 		if (!(within (state.allocator) state.interfaceAdapters.append(adapter))
 			|| loweringIdSetAdd(&state.objectDependencies,
@@ -545,8 +566,15 @@ void scalarLowerInterfaceAdapter(ScalarLoweringState* state, ScalarInterfaceAdap
 		(SyntaxId)(uint)method, location);
 	LoweringOriginId origin = (uint)root == 0 || (uint)adapter.provenance == 0 ? root
 		: state.builder.appendOrigin(root, adapter.provenance, (SyntaxId)(uint)method, location);
-	LoweringBodyId body = state.builder.appendBody(method, symbol, root, resultType,
-		resultScalar, LoweringBodyKind.INTERFACE_ADAPTER);
+	SemanticTypeId bodyResult = adapter.transferred.isNone() ? resultType : state.types.getVoid();
+	LoweringScalarType bodyScalar = resultScalar;
+	if (!adapter.transferred.isNone() && !scalarClassifyType(state, bodyResult, out bodyScalar))
+	{
+		scalarFail(state, UNSUPPORTED_OPERATION, method, location, LoweringDiagnosticDetail.UNSUPPORTED_TYPE);
+		return;
+	}
+	LoweringBodyId body = state.builder.appendBody(method, symbol, root, bodyResult,
+		bodyScalar, LoweringBodyKind.INTERFACE_ADAPTER);
 	LoweringBlockId block = state.builder.appendBlock(body, 0, 0);
 	if ((uint)origin == 0 || (uint)body == 0 || (uint)block == 0
 		|| !state.builder.setStaticInitFunctionBody(adapter.relocation, body))
@@ -564,6 +592,15 @@ void scalarLowerInterfaceAdapter(ScalarLoweringState* state, ScalarInterfaceAdap
 		scalarSignatureCompanionResult(state, signature), arguments[..127], first, first, out count,
 		adapter.defaultContext))
 		return;
+	// The caller's result address follows every parameter of the slot.
+	LoweringValueId destination = (LoweringValueId)0;
+	if (!adapter.transferred.isNone())
+	{
+		destination = scalarAppendAdapterParameter(state, method, body, block, origin, adapter.transferred, pointer,
+			count);
+		if ((uint)destination == 0)
+			return;
+	}
 	if (adapter.defaultContext)
 		arguments[count++] = scalarAppendWrapperValue(state, method, block, origin, LoweringOpcode.CONSTANT,
 			LoweringOperationKind.NONE, state.signatures.getParameter(method, signature.getParameterCount() - 1).getType(),
@@ -595,8 +632,38 @@ void scalarLowerInterfaceAdapter(ScalarLoweringState* state, ScalarInterfaceAdap
 			state.builder.appendOperand(LoweringOperandKind.VALUE, (uint)value), 1);
 	if ((uint)value == 0)
 		return;
+	if ((uint)destination != 0)
+	{
+		if (scalarAppendTransferredResult(state, method, block, origin, destination, value, resultType))
+			scalarAppendWrapperVoid(state, method, block, origin, LoweringOpcode.RETURN);
+		return;
+	}
 	LoweringOperandId returned = state.builder.appendOperand(LoweringOperandKind.VALUE, (uint)value);
 	scalarAppendWrapperVoid(state, method, block, origin, LoweringOpcode.RETURN, returned, 1);
+}
+
+/// Writes [value], the result of the method an entry calls, to the caller's storage at [destination]. An aggregate's
+/// value is the address of its storage, so it is copied by its size.
+bool scalarAppendTransferredResult(ScalarLoweringState* state, SemanticSignatureId body, LoweringBlockId block,
+	LoweringOriginId origin, LoweringValueId destination, LoweringValueId value, SemanticTypeId type)
+{
+	if (state.types.getType(scalarAggregateStorageType(state, type)).getKind() != SemanticTypeKind.STRUCT)
+	{
+		LoweringOperandId stored = state.builder.appendOperand(LoweringOperandKind.VALUE, (uint)destination);
+		state.builder.appendOperand(LoweringOperandKind.VALUE, (uint)value);
+		return scalarAppendWrapperVoid(state, body, block, origin, LoweringOpcode.STORE, stored, 2);
+	}
+	scalarPrepareAggregateLayouts(state, type);
+	LoweringOperandId sizeOperand = scalarAppendStorageSizeOperand(state, type);
+	LoweringValueId size = scalarAppendWrapperValue(state, body, block, origin, LoweringOpcode.CONSTANT,
+		LoweringOperationKind.NONE, state.types.getPrimitive(SemanticPrimitiveKind.NUINT),
+		LoweringValueCategory.CAPABILITY, sizeOperand, 1);
+	if ((uint)size == 0 || state.failed)
+		return false;
+	LoweringOperandId copied = state.builder.appendOperand(LoweringOperandKind.VALUE, (uint)destination);
+	state.builder.appendOperand(LoweringOperandKind.VALUE, (uint)value);
+	state.builder.appendOperand(LoweringOperandKind.VALUE, (uint)size);
+	return scalarAppendWrapperVoid(state, body, block, origin, LoweringOpcode.COPY, copied, 3);
 }
 
 /// Gets the address of an immutable table, whose storage belongs to its module.
