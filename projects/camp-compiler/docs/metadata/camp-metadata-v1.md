@@ -17,10 +17,21 @@ other applications still verifies by default and permits an explicit opt-out.
 
 The numeric set IDs are `0x43415049` (`camp.api`) and `0x434D4150`
 (`camp.wir-map`). `camp.api` version 1.1 adds explicit generated-declaration
-reconstruction contracts. Table IDs `0x1001` through `0x1017` belong to
+reconstruction contracts. Table IDs `0x1001` through `0x1018` belong to
 `camp.api`; `0x2001` through `0x2003` belong to
 `camp.wir-map`. Row IDs are physical one-based WIR metadata references only and
 must not be persisted as Camp declaration identity.
+
+## Camp API version 5
+
+Version 5.0 adds `callable_default` (0x1018). Each row refers to the
+`qualifier_source` row for one written callable-newtype use, gives a zero-based
+parameter ordinal and carries the evaluated default as source text. Rows are
+ordered by use and ordinal, with at most one default per position. Source captures
+remain written expressions; foldable constants use the same projection as ordinary
+function parameter defaults. The callable type's structural identity is unchanged.
+Readers also accept versions 2, 3 and 4; the WIR container and `camp.wir-map`
+versions are unchanged.
 
 ## Camp API version 4
 
