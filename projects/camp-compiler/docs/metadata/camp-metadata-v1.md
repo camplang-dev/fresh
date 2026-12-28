@@ -22,20 +22,18 @@ reconstruction contracts. Table IDs `0x1001` through `0x1018` belong to
 `camp.wir-map`. Row IDs are physical one-based WIR metadata references only and
 must not be persisted as Camp declaration identity.
 
-## Camp API version 5
+## Camp API version 4
 
-Version 5.0 adds `callable_default` (0x1018). Each row refers to the
+Version 4.0 adds `callable_default` (0x1018). Each row refers to the
 `qualifier_source` row for one written callable-newtype use, gives a zero-based
 parameter ordinal and carries the evaluated default as source text. Rows are
 ordered by use and ordinal, with at most one default per position. Source captures
 remain written expressions; foldable constants use the same projection as ordinary
 function parameter defaults. The callable type's structural identity is unchanged.
-Readers also accept versions 2, 3 and 4; the WIR container and `camp.wir-map`
+Readers also accept versions 2 and 3; the WIR container and `camp.wir-map`
 versions are unchanged.
 
-## Camp API version 4
-
-Version 4.0 adds `attribute_argument` (0x1017), an ordered forest of argument
+Version 4.0 also adds `attribute_argument` (0x1017), an ordered forest of argument
 rows owned by ATTRIBUTE rows. A row records its attribute reference, an optional
 parent argument, zero-based sibling ordinal, positional/named/symbol kind, name,
 optional TYPE and DECLARATION references, value kind, value text, evaluated bits,
