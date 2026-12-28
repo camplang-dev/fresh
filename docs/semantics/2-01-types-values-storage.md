@@ -169,7 +169,7 @@ An *expanded value* is one Camp value that can travel in several parts when pass
 
 For example, an optional array has three components. A struct with three fields does not gain this behavior by matching the layout. Storing the whole value as `void<V>` gives it a single storage identity.
 
-An expanded binding reserves the names of its components in the same scope. This applies to locals, globals, static fields, instance fields, parameters and [result destinations][native-result-order]. For example, an `int[]?` field named `items` needs `items`, `items_length` and `items_specified`. Another field in that layout cannot take either extra name. A field in an unrelated type can.
+An expanded binding reserves the names of its components wherever its own name is reserved. This applies to locals, including their nested blocks, and to globals, static fields, instance fields, parameters and [result destinations][native-result-order]. For example, an `int[]?` field named `items` needs `items`, `items_length` and `items_specified`. Another field in that layout cannot take either extra name. A field in an unrelated type can.
 
 Use `items.length` and `items.specified` in Camp. The [native component names][native-component-names] do not introduce extra variables to read or arguments to supply. A scalar `items` needs neither suffix, so it leaves both names free.
 
