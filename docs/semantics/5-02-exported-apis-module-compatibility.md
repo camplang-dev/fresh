@@ -279,7 +279,7 @@ In the following table `V` denotes a hidden payload type and `C` an eligible int
 | `in void<V>` or `out void<V>` | Ordinary `const void*` input or writable `void*` output |
 | `void<V>[]` parameter | Opaque elements pointer and a `nuint` element count, preserving element constness |
 | `void<V>[]` result | Opaque elements pointer with a trailing `out nuint result_length` |
-| `void<V>` result | `void` with a final writable `void* __result` after all inputs, allocator, error and capability parameters |
+| `void<V>` result | `void` with a final writable `void*` after all inputs, allocator, error and capability parameters |
 
 The last form requires suitable caller-owned storage. The API must specify how to size or obtain it. A hidden declaration supplies no usable size. A written [`void[]`][opaque-arrays] remains a counted opaque view in Camp. The split parameter above concerns a hidden annotation.
 
