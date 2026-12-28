@@ -17,10 +17,25 @@ other applications still verifies by default and permits an explicit opt-out.
 
 The numeric set IDs are `0x43415049` (`camp.api`) and `0x434D4150`
 (`camp.wir-map`). `camp.api` version 1.1 adds explicit generated-declaration
-reconstruction contracts. Table IDs `0x1001` through `0x1013` belong to
+reconstruction contracts. Table IDs `0x1001` through `0x1017` belong to
 `camp.api`; `0x2001` through `0x2003` belong to
 `camp.wir-map`. Row IDs are physical one-based WIR metadata references only and
 must not be persisted as Camp declaration identity.
+
+## Camp API version 4
+
+Version 4.0 adds `attribute_argument` (0x1017), an ordered forest of argument
+rows owned by ATTRIBUTE rows. A row records its attribute reference, an optional
+parent argument, zero-based sibling ordinal, positional/named/symbol kind, name,
+optional TYPE and DECLARATION references, value kind, value text, evaluated bits,
+and folded or residual flags. A parent must precede its children, belong to the
+same attribute, and represent a list. Sibling ordinals are contiguous. String
+values contain decoded UTF-8; numeric and boolean values have canonical text and
+bits. Target-dependent values retain a residual expression, as inline constants
+do. A symbol argument refers to the resolved declaration. A list uses the ITEMS
+value kind, with its elements as children. Empty names distinguish unnamed
+arguments. Version 2 and 3 interfaces remain readable; the WIR container and
+`camp.wir-map` versions are unchanged.
 
 ## Camp API version 3
 
