@@ -350,9 +350,10 @@ line) and the expected transcript. The debug adapter is tested by
 - **Build Camp with the changed compiler** for every change that adds or
   changes a language rule: run `tools/build-release.sh`, then run it again with
   `CAMP_BOOTSTRAP_TOOL` set to the `campc` in a copy of `bin/` and `lib/`.
+- **Run `c-clients`** before landing a change in `camp-lowering`. It needs a Unix host.
 - **Run the full suite** (`gate`) for a release or a change that reaches
-  everywhere. It writes a log; read that instead of running it again. After a
-  fix, rerun only the groups that the fix affects.
+  everywhere. For a release, follow "The release gate" below. It writes a log; read that instead of running it
+  again. After a fix, rerun only the groups that the fix affects.
 - **One host is enough** for goldens, scenarios and unit tests that do not
   depend on the platform. A change to platform code (native output, the
   standard library's system calls, scripts) is tested on each platform it
@@ -423,18 +424,43 @@ clone and name its `campc`:
 
 ```sh
 mkdir -p local
-printf '%s\n' "$HOME/camp-v0.16.1-osx-x64/bin/campc" > local/bootstrap-tool
+printf '%s\n' "$HOME/camp-v0.17.0-osx-x64/bin/campc" > local/bootstrap-tool
 ```
 
 ```powershell
 New-Item -ItemType Directory -Force local | Out-Null
-Set-Content local\bootstrap-tool "$HOME\camp-v0.16.1-win-x64\bin\campc.exe"
+Set-Content local\bootstrap-tool "$HOME\camp-v0.17.0-win-x64\bin\campc.exe"
 ```
 
 - The build compiler compiles Camp with its own standard library. Source that
   needs a newer compiler or library waits for the next release.
 - Don't use the `campc` that you build in this clone as its build compiler: when
   a change breaks it, it can't build the repair.
+
+### The release gate
+
+A release ships a compiler that was built twice: `package-release` builds `campc` with the build compiler, then builds
+all the tools again with that `campc`. The two can behave differently, because the first one still holds the build
+compiler's standard library. So the gate for a release runs with the second one, on each host, in a clean worktree of
+the release commit:
+
+```sh
+git worktree add --detach ../release-gate COMMIT
+cd ../release-gate
+tools/package-release.sh --version vX.Y.Z    # builds twice and leaves the second build in bin/ and lib/
+CAMP_BOOTSTRAP_TOOL="$PWD/bin/campc" tools/run-tests.sh gate
+```
+
+```powershell
+git worktree add --detach ..\release-gate COMMIT
+Set-Location ..\release-gate
+tools\package-release.ps1 -Version vX.Y.Z
+$env:CAMP_BOOTSTRAP_TOOL = "$PWD\bin\campc.exe"
+tools\run-tests.ps1 gate
+```
+
+This is the one case where a `campc` built from the clone is the build compiler. A new worktree has no
+`local/bootstrap-tool`, so set the build compiler for `package-release` in one of the other ways above.
 
 ### The cross-compile check
 
