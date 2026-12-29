@@ -36,6 +36,8 @@ started=$(date +%s)
 (cd "$root/src" && env -i HOME="$work" PATH=/usr/bin:/bin:/usr/sbin:/sbin make -j"$jobs" "$@" > "$work/make.log" 2>&1) ||
 	{ tail -30 "$work/make.log" >&2; stop "make failed"; }
 echo "test-c-source: built from C in $(( $(date +%s) - started ))s"
+# bin/ holds everything that the tools load: nothing is taken from the folders they were built in.
+mv "$root/src" "$work/src-built" || stop "cannot move the build folders away"
 reported="$("$root/bin/campc" --version)" || stop "the built campc does not run"
 [ "$reported" = "v${version#v}+$commit" ] || stop "campc --version printed '$reported', expected 'v${version#v}+$commit'"
 

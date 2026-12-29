@@ -4,8 +4,9 @@
     tools/package-c-source.py --campc bin/campc --version v0.16.0 --output-dir DIR [--std-wir lib/std/std.wir]
 
 The package is a release like the platform archives, with `src/` in place of `bin/`: the C trees that
-`campc build --target c99` writes for campc, camp-lsp and camp-dap, with each provider that they share stored once, and a
-Makefile and build.bat that build the three tools into `bin/` with only a C compiler. It carries the release's
+`campc build --target c99` writes for campc, camp-lsp and camp-dap, with each provider and shared library that they share
+stored once, and a Makefile and build.bat that build the three tools and their libraries into `bin/` with only a C
+compiler. It carries the release's
 lib/std/std.wir, which is the same for every target. tools/test-c-source.sh and .ps1 check the result.
 """
 import argparse
@@ -60,14 +61,29 @@ def copy_tree(source, target, skipped_folders):
         shutil.copyfile(os.path.join(source, name), destination)
 
 
-def provider_folders(tree):
-    """The folders of the C trees that a tool's tree links, as its Makefile names their libraries."""
+def linked_trees(tree, variable):
+    """The libraries that `variable` names in the Makefile of `tree`, each as the folder of its C tree and its file name
+    without the extension."""
     with open(os.path.join(tree, "Makefile"), encoding="utf-8") as stream:
-        found = re.search(r"^PROVIDER_ARCHIVES = (.+)$", stream.read(), re.MULTILINE)
+        found = re.search(r"^%s = (.+)$" % variable, stream.read(), re.MULTILINE)
     if not found:
-        fail("no provider libraries named in " + os.path.join(tree, "Makefile"))
-    return [os.path.normpath(os.path.join(tree, os.path.dirname(os.path.dirname(library))))
+        return []
+    return [(os.path.normpath(os.path.join(tree, os.path.dirname(os.path.dirname(library)))),
+             os.path.basename(library).split(".")[0])
             for library in found.group(1).split()]
+
+
+def shared_libraries(trees):
+    """The shared libraries that the tools' trees link, also through one another: the folder of each one's C tree, and its
+    file name without the extension. A shared library's tree holds its own providers."""
+    found = {}
+    pending = [library for _, tree in trees for library in linked_trees(tree, "SHARED_LIBRARIES")]
+    while pending:
+        folder, name = pending.pop(0)
+        if folder not in found:
+            found[folder] = name
+            pending += linked_trees(folder, "SHARED_LIBRARIES")
+    return found
 
 
 def repoint(path, tree, place, places):
@@ -95,7 +111,7 @@ all:
 \t$(MAKE) -C camp-dap
 \tmkdir -p ../bin
 \tcp campc/build/campc camp-lsp/build/camp-lsp camp-dap/build/camp-dap ../bin/
-\tprintf '%s %s %s\\n' @COMMIT@ "$$(wc -c < ../bin/campc | tr -d ' ')" @RELEASE@ > ../bin/campc.stamp
+@COPY_LIBRARIES@\tprintf '%s %s %s\\n' @COMMIT@ "$$(wc -c < ../bin/campc | tr -d ' ')" @RELEASE@ > ../bin/campc.stamp
 
 clean:
 \t$(MAKE) -C campc clean
@@ -115,7 +131,7 @@ if not exist ..\\bin mkdir ..\\bin
 copy /y campc\\build\\campc.exe ..\\bin\\ >nul || goto failed
 copy /y camp-lsp\\build\\camp-lsp.exe ..\\bin\\ >nul || goto failed
 copy /y camp-dap\\build\\camp-dap.exe ..\\bin\\ >nul || goto failed
-for %%A in (..\\bin\\campc.exe) do >..\\bin\\campc.stamp echo @COMMIT@ %%~zA @RELEASE@
+@COPY_LIBRARIES@for %%A in (..\\bin\\campc.exe) do >..\\bin\\campc.stamp echo @COMMIT@ %%~zA @RELEASE@
 popd
 exit /b 0
 :failed
@@ -131,13 +147,20 @@ def write_text(path, text, line_end="\n"):
 
 
 def assemble(trees, stage, version, commit, std_wir):
-    """Lays a release out below `stage`. Its `src/` holds one folder for each tool, and below `providers/` one for each
-    module they link."""
+    """Lays a release out below `stage`. Its `src/` holds one folder for each tool, below `providers/` one for each
+    module they link and below `libraries/` one for each shared library."""
     source = os.path.join(stage, "src")
+    providers = []
+    for _, tree in trees:
+        found = linked_trees(tree, "PROVIDER_ARCHIVES")
+        if not found:
+            fail("no provider libraries named in " + os.path.join(tree, "Makefile"))
+        providers += [folder for folder, _ in found]
+    libraries = shared_libraries(trees)
     places = {}
-    for name, tree in trees:
-        for folder in provider_folders(tree):
-            place = "providers/" + os.path.basename(folder)
+    for kind, folders in (("providers/", providers), ("libraries/", libraries)):
+        for folder in folders:
+            place = kind + os.path.basename(folder)
             if places.setdefault(folder, place) == place and list(places.values()).count(place) > 1:
                 fail("two different C trees are named " + os.path.basename(folder))
     copied = [(tree, name) for name, tree in trees] + sorted(places.items(), key=lambda item: item[1])
@@ -156,11 +179,17 @@ def assemble(trees, stage, version, commit, std_wir):
         shutil.copyfile(os.path.join(REPO, name), os.path.join(stage, name))
     release = version[1:]
 
-    def fill(text):
+    def fill(text, copy_libraries):
+        text = text.replace("@COPY_LIBRARIES@", copy_libraries)
         return text.replace("@VERSION@", version).replace("@RELEASE@", release).replace("@COMMIT@", commit)
 
-    write_text(os.path.join(source, "Makefile"), fill(MAKEFILE))
-    write_text(os.path.join(source, "build.bat"), fill(BUILD_BAT), "\r\n")
+    # A tool loads its libraries from its own folder.
+    named = sorted((places[folder], name) for folder, name in libraries.items())
+    write_text(os.path.join(source, "Makefile"), fill(MAKEFILE, "".join(
+        "\tcp %s/build/%s.* ../bin/\n" % (place, name) for place, name in named)))
+    write_text(os.path.join(source, "build.bat"), fill(BUILD_BAT, "".join(
+        "copy /y %s\\build\\%s.dll ..\\bin\\ >nul || goto failed\n"
+        % (place.replace("/", "\\"), name[len("lib"):]) for place, name in named)), "\r\n")
     # Every release download carries the same README.
     shutil.copyfile(os.path.join(REPO, "tools", "release-readme.md"), os.path.join(stage, "README.md"))
     write_text(os.path.join(stage, "VERSION"), "%s\n%s\nc99\n" % (version, commit))
