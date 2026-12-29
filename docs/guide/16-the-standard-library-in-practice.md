@@ -624,6 +624,29 @@ When a collection takes a policy, choose the policy that matches the meaning of
 the key. Pointer identity, case-sensitive string identity, and
 case-insensitive string identity are different choices.
 
+## Hashing Bytes With SHA-256
+
+A hash map's hash code only has to spread keys around. When you need to tell
+whether two pieces of data are the same, or to check a download against a
+published digest, use `SHA256`:
+
+```camp
+export int main()
+{
+    fixed byte[3] bytes = { (byte)'a', (byte)'b', (byte)'c' };
+    fixed byte[32] digest = default;
+    SHA256.compute(bytes[..], digest[..]);
+    Console.writeLine(digest[0] == 0xBA && digest[31] == 0xAD ? "abc" : "something else");
+    return 0;
+}
+```
+
+This prints `abc`. The digest is always 32 bytes. An array that is shorter
+is left as it was, so give it room. When the data arrives in pieces, start
+with `SHA256 hash = SHA256();`, call `hash.append` for each piece and
+`hash.finish` for the digest. Reading a digest doesn't end the hash, and
+nothing here allocates.
+
 ## Math Helpers
 
 `Std` provides numeric limits and small helpers:
@@ -753,6 +776,7 @@ read directly:
 - `std_stream.camp` for readers and writers;
 - `std_file.camp` for files;
 - `std_list.camp`, `std_hashmap.camp`, and `std_hashset.camp` for collections;
+- `std_sha256.camp` for SHA-256 digests;
 - `std_numerics.camp` for limits and numeric helpers;
 - `std_time.camp` and `std_timing.camp` for time and timers;
 - `std_atomic.camp` for native integer and pointer atomics.
