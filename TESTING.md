@@ -459,6 +459,19 @@ $env:CAMP_BOOTSTRAP_TOOL = "$PWD\bin\campc.exe"
 tools\run-tests.ps1 gate
 ```
 
+`package-release.sh` on Linux also writes the C source package, `camp-vX.Y.Z-c99.tar.gz`, which the next release is
+built from, and `gate` does not check it. Run `test-c-source` on it on each host, with the archive and its `.sha256`
+file copied to macOS and Windows:
+
+```sh
+tools/test-c-source.sh tmp/package-release/out/camp-vX.Y.Z-c99.tar.gz                  # Linux and macOS
+tools/test-c-source.sh tmp/package-release/out/camp-vX.Y.Z-c99.tar.gz CC="gcc -m32"    # the 32-bit tools, on Linux
+```
+
+```powershell
+tools\test-c-source.ps1 camp-vX.Y.Z-c99.tar.gz    # from a Visual Studio developer prompt
+```
+
 This is the one case where a `campc` built from the clone is the build compiler. A new worktree has no
 `local/bootstrap-tool`, so set the build compiler for `package-release` in one of the other ways above.
 
