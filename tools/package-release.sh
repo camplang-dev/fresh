@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Packages a release of this host's targets on Linux or macOS; package-release.ps1 is the Windows twin. It builds the
-# host's Release tools with build-release.sh, builds the other architecture's tools with them, and writes one archive for
+# host's Release tools twice with build-release.sh, first a `campc` with the build compiler and then the tools with that
+# `campc`, so that every release is built by itself. Only the second build is checked and packaged. It then builds the other architecture's tools with them, and writes one archive for
 # each, its SHA-256 file, the portable campc.wir and checksums.txt into the output folder. On Linux it also writes the
 # C source package (package-c-source.py).
 #
@@ -67,7 +68,15 @@ mkdir -p "$output"
 output="$(cd "$output" && pwd)"
 
 if [ "$skip_build" -eq 0 ]; then
-	"$repo_root/tools/build-release.sh"
+	first="$repo_root/tmp/package-release/first"
+	"$repo_root/tools/build-release.sh" --tool-only "$first"
+	# The second build starts from nothing, so that no output of the first is taken for its own: not the tools, and not
+	# the camp and waystone libraries under bin/lib, which hold most of the compiler.
+	for project in camp-compiler wstn-waystone; do
+		rm -rf "$repo_root/projects/$project"/bin/*_RELEASE "$repo_root/projects/$project"/bin/lib/*_RELEASE
+	done
+	CAMP_BOOTSTRAP_TOOL="$first/bin/campc" "$repo_root/tools/build-release.sh"
+	rm -rf "$first"
 fi
 campc="$repo_root/bin/campc"
 [ -x "$campc" ] || fail "no bin/campc; run without --skip-build"

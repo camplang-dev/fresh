@@ -5,7 +5,10 @@
 # `bin/campc` needs no environment variable: it
 # finds `lib/std/std.wir` beside its own `bin` directory.
 #
-#   tools/build-release.sh
+#   tools/build-release.sh [--tool-only DIR]
+#
+# --tool-only installs nothing and checks nothing: it builds only `campc` and the standard library image, into DIR/bin
+# and DIR/lib/std. package-release.sh uses that compiler to build the tools it packages.
 #
 # It refuses a tree with uncommitted changes under projects/ or tools/, so a release stamp never says `+dirty`. Every
 # release has a new compiler, so everything rebuilds; there is no cache. The checks are the standard library image, Hello
@@ -16,6 +19,13 @@
 # the path.
 set -euo pipefail
 repo_root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+tool_only=''
+if [ "${1:-}" = '--tool-only' ]; then
+	tool_only="${2:?--tool-only needs a folder}"
+elif [ "$#" -gt 0 ]; then
+	echo "build-release: unknown option $1" >&2
+	exit 2
+fi
 
 if git -C "$repo_root" rev-parse --git-dir > /dev/null 2>&1; then
 	dirty="$(git -C "$repo_root" status --porcelain -- projects tools)"
@@ -49,6 +59,19 @@ while IFS= read -r -d '' candidate; do
 done < <(find "$compiler_bin" -mindepth 2 -maxdepth 2 -type f \( -path '*_RELEASE/campc' -o -path '*_RELEASE/campc.exe' \) -print0)
 [ -n "$artifact" ] || { echo "build-release: the Release build did not produce a campc under $compiler_bin" >&2; exit 1; }
 case "$artifact" in *.exe) name='campc.exe' ;; *) name='campc' ;; esac
+if [ -n "$tool_only" ]; then
+	rm -rf "$tool_only"
+	mkdir -p "$tool_only/bin" "$tool_only/lib/std"
+	tool_only="$(CDPATH= cd -- "$tool_only" && pwd)"
+	copy_camp_runtime "$repo_root" "$artifact" "$tool_only/bin"
+	cp "$artifact" "$tool_only/bin/$name"
+	relocate_camp_runtime "$artifact" "$tool_only/bin/$name"
+	"$repo_root/tools/stamp-compiler.sh" "$tool_only/bin/$name"
+	echo "build-release: standard library image"
+	(cd "$repo_root/projects/std-lib" && env -u CAMP_HOME "$tool_only/bin/$name" build std-lib.campbuild -o "$tool_only/lib/std/std.wir")
+	echo "build-release: $tool_only/bin/$name"
+	exit 0
+fi
 echo "build-release: Release camp-lsp"
 (cd "$modules/camp-lsp-main" && "$tool" build camp-lsp-main.campbuild $target --profile RELEASE)
 lsp_artifact=''

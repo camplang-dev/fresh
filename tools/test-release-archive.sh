@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Checks one release archive as a downloader gets it, on Linux or macOS; test-release-archive.ps1 is the Windows twin.
 # It verifies the SHA-256 file beside the archive, unpacks it into a temporary folder and, with no environment variable,
-# runs `campc --version`, runs Hello World from WIR and as a native program, and smokes camp-lsp and camp-dap. Every
+# runs `campc --version`, checks that `campc` can report its own crash, runs Hello World from WIR and as a native program, and smokes camp-lsp and camp-dap. Every
 # check runs, and each failure is reported.
 #
 #   tools/test-release-archive.sh ARCHIVE.tar.gz
@@ -37,6 +37,9 @@ version="$(sed -n 1p "$root/VERSION")"
 commit="$(sed -n 2p "$root/VERSION")"
 reported="$("$root/bin/campc" --version 2>&1)"
 [ "$reported" = "v${version#v}+$commit" ] || fail "campc --version printed '$reported', expected 'v${version#v}+$commit'"
+
+# A release is built by itself, so its own tools report where they crash. The report is in a program's entry code.
+grep -q 'the program crashed: ' "$root/bin/campc" || fail "campc has no crash report of its own: it was not built by itself"
 
 mkdir "$work/hello"
 printf -- '--artifact exec\n--name hello\nhello.camp\n' > "$work/hello/hello.campbuild"

@@ -1,4 +1,6 @@
-# The Windows twin of package-release.sh: builds the Windows x64 release tools with build-release.ps1, builds the x86
+# The Windows twin of package-release.sh: builds the Windows x64 release tools twice with build-release.ps1, first a
+# `campc` with the build compiler and then the tools with that `campc`, so that every release is built by itself. Only
+# the second build is checked and packaged. It then builds the x86
 # tools with them, and writes one .zip for each, its SHA-256 file, the portable campc.wir and checksums.txt into the
 # output folder.
 #
@@ -41,7 +43,25 @@ New-Item -ItemType Directory -Force -Path $OutputDir | Out-Null
 $OutputDir = (Resolve-Path -LiteralPath $OutputDir).Path
 
 if (-not $SkipBuild) {
-	& (Join-Path $PSScriptRoot 'build-release.ps1')
+	$first = Join-Path $repoRoot 'tmp\package-release\first'
+	if (Test-Path -LiteralPath $first) { Remove-Item -Recurse -Force -LiteralPath $first }
+	& (Join-Path $PSScriptRoot 'build-release.ps1') -ToolOnly $first
+	$firstCampc = Join-Path $first 'bin\campc.exe'
+	if (-not (Test-Path -LiteralPath $firstCampc -PathType Leaf)) { throw 'package-release: the first build produced no campc' }
+	# The second build starts from nothing, so that no output of the first is taken for its own: not the tools, and not
+	# the camp and waystone libraries under bin\lib, which hold most of the compiler.
+	foreach ($outputs in 'camp-compiler\bin', 'camp-compiler\bin\lib', 'wstn-waystone\bin', 'wstn-waystone\bin\lib') {
+		$path = Join-Path $repoRoot "projects\$outputs"
+		if (Test-Path -LiteralPath $path) {
+			Get-ChildItem -LiteralPath $path -Directory -Filter '*_RELEASE' | Remove-Item -Recurse -Force
+		}
+	}
+	$buildTool = $env:CAMP_BOOTSTRAP_TOOL
+	try {
+		$env:CAMP_BOOTSTRAP_TOOL = $firstCampc
+		& (Join-Path $PSScriptRoot 'build-release.ps1')
+	} finally { $env:CAMP_BOOTSTRAP_TOOL = $buildTool }
+	Remove-Item -Recurse -Force -LiteralPath $first
 }
 $campc = Join-Path $repoRoot 'bin\campc.exe'
 if (-not (Test-Path -LiteralPath $campc -PathType Leaf)) { throw 'package-release: no bin\campc.exe; run without -SkipBuild' }
@@ -59,6 +79,15 @@ function Invoke-In([string] $Directory, [scriptblock] $Block, [string] $What) {
 	try { & $Block; if ($LASTEXITCODE -ne 0) { throw "package-release: $What failed (exit $LASTEXITCODE)" } } finally { Pop-Location }
 }
 
+# Copies the .pdb of $Name from the first of the folders that has one. It lies beside its binary and names the functions
+# in a crash report.
+function Copy-Symbols([string[]] $From, [string] $Name, [string] $To) {
+	foreach ($folder in $From) {
+		$symbols = Join-Path $folder "$Name.pdb"
+		if (Test-Path -LiteralPath $symbols -PathType Leaf) { Copy-Item -LiteralPath $symbols -Destination $To; return }
+	}
+}
+
 # Builds the three tools of another architecture with the installed compiler, and puts them and their standard library
 # below $Layout.
 function Build-Cross([string] $Layout, [string] $CrossArch) {
@@ -72,7 +101,13 @@ function Build-Cross([string] $Layout, [string] $CrossArch) {
 			ForEach-Object { Get-ChildItem -LiteralPath $_.FullName -File | Where-Object { $_.Name -eq $name } } | Select-Object -First 1
 		if ($null -eq $artifact) { throw "package-release: the win-$CrossArch build produced no $name" }
 		Copy-Item -LiteralPath $artifact.FullName -Destination (Join-Path $Layout "bin\$name")
-		if ($name -eq 'campc.exe') { Copy-CampRuntime $repoRoot $artifact (Join-Path $Layout 'bin') }
+		Copy-Symbols $artifact.DirectoryName ([System.IO.Path]::GetFileNameWithoutExtension($name)) (Join-Path $Layout 'bin')
+		if ($name -eq 'campc.exe') {
+			Copy-CampRuntime $repoRoot $artifact (Join-Path $Layout 'bin')
+			$libraries = "bin\lib\$($artifact.Directory.Name -replace '_RELEASE$', '_shared_RELEASE')"
+			Copy-Symbols $artifact.DirectoryName, (Join-Path $repoRoot "projects\camp-compiler\$libraries") 'camp' (Join-Path $Layout 'bin')
+			Copy-Symbols $artifact.DirectoryName, (Join-Path $repoRoot "projects\wstn-waystone\$libraries") 'waystone' (Join-Path $Layout 'bin')
+		}
 	}
 	Write-Host "package-release: standard library image for win-$CrossArch"
 	Invoke-In (Join-Path $repoRoot 'projects\std-lib') { & (Join-Path $Layout 'bin\campc.exe') build std-lib.campbuild -o (Join-Path $Layout 'lib\std\std.wir') | Out-Host } "the win-$CrossArch standard library build"
@@ -99,6 +134,9 @@ foreach ($current in $arches) {
 	if ($current -eq 'x64') {
 		foreach ($name in 'campc.exe', 'camp-lsp.exe', 'camp-dap.exe', 'camp.dll', 'waystone.dll') {
 			Copy-Item -LiteralPath (Join-Path $repoRoot "bin\$name") -Destination (Join-Path $layout "bin\$name")
+		}
+		foreach ($name in 'campc', 'camp-lsp', 'camp-dap', 'camp', 'waystone') {
+			Copy-Symbols (Join-Path $repoRoot 'bin') $name (Join-Path $layout 'bin')
 		}
 		Copy-Item -LiteralPath (Join-Path $repoRoot 'lib\std\std.wir') -Destination (Join-Path $layout 'lib\std\std.wir')
 	} else {

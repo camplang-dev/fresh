@@ -1,6 +1,6 @@
 # The Windows twin of test-release-archive.sh: checks one release .zip as a downloader gets it. It verifies the SHA-256
 # file beside the archive, unpacks it into a temporary folder and, with no environment variable, runs `campc --version`,
-# runs Hello World from WIR and as a native program, and smokes camp-lsp and camp-dap. Every check runs, and each failure
+# checks that `campc` can report its own crash, runs Hello World from WIR and as a native program, and smokes camp-lsp and camp-dap. Every check runs, and each failure
 # is reported.
 #
 #   tools\test-release-archive.ps1 ARCHIVE.zip
@@ -31,6 +31,11 @@ try {
 	$campc = Join-Path $root 'bin\campc.exe'
 	$lines = @(Get-Content -LiteralPath (Join-Path $root 'VERSION'))
 	$wanted = "v$($lines[0] -replace '^v', '')+$($lines[1])"
+
+	# A release is built by itself, so its own tools report where they crash. The report is in a program's entry code.
+	if (-not [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($campc)).Contains('the program crashed: ')) {
+		Write-Failure 'campc has no crash report of its own: it was not built by itself'
+	}
 
 	$hello = Join-Path $work 'hello'
 	New-Item -ItemType Directory -Path $hello | Out-Null

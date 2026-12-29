@@ -4,6 +4,10 @@
 # repository root. The Release camp-lsp must pass tools\smoke-lsp.ps1 over real pipes before it is installed. It refuses a tree
 # with uncommitted changes under projects/ or tools/. The build compiler (TESTING.md section 7) is the first of CAMP_BOOTSTRAP_TOOL, the first line
 # of local/bootstrap-tool, and campc on the path.
+#
+# -ToolOnly DIR installs nothing and checks nothing: it builds only `campc` and the standard library image, into DIR\bin
+# and DIR\lib\std. package-release.ps1 uses that compiler to build the tools it packages.
+param([string] $ToolOnly = '')
 $ErrorActionPreference = 'Stop'
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 # Under -Stop a native command's stderr text raises, so a tree that is not a git checkout needs the try.
@@ -44,6 +48,19 @@ try {
 	if ($null -eq $artifact) { throw "build-release: the Release build did not produce a campc under $compilerBin" }
 	$name = $artifact.Name
 	& (Join-Path $PSScriptRoot 'stamp-compiler.ps1') -Compiler $artifact.FullName
+
+	if ($ToolOnly) {
+		if (Test-Path -LiteralPath $ToolOnly) { Remove-Item -Recurse -Force -LiteralPath $ToolOnly }
+		New-Item -ItemType Directory -Force -Path (Join-Path $ToolOnly 'bin'), (Join-Path $ToolOnly 'lib/std') | Out-Null
+		$ToolOnly = (Resolve-Path -LiteralPath $ToolOnly).Path
+		Copy-CampRuntime $repoRoot $artifact (Join-Path $ToolOnly 'bin')
+		Copy-Item -LiteralPath $artifact.FullName -Destination (Join-Path $ToolOnly "bin/$name")
+		Copy-Item -LiteralPath (Join-Path $artifact.DirectoryName 'campc.stamp') -Destination (Join-Path $ToolOnly 'bin/campc.stamp')
+		Write-Output 'build-release: standard library image'
+		Invoke-In (Join-Path $repoRoot 'projects/std-lib') { & (Join-Path $ToolOnly "bin/$name") build std-lib.campbuild -o (Join-Path $ToolOnly 'lib/std/std.wir') } 'the standard library build'
+		Write-Output "build-release: $(Join-Path $ToolOnly "bin/$name")"
+		return
+	}
 
 	Write-Output 'build-release: Release camp-lsp'
 	Invoke-In (Join-Path $modules 'camp-lsp-main') { & $tool build camp-lsp-main.campbuild @target --profile RELEASE } 'the camp-lsp Release build'
