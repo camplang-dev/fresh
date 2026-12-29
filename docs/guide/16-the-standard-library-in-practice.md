@@ -427,6 +427,45 @@ char[] storage = stackalloc char[required];
 total.toString(buffer: storage);
 ```
 
+### Text From `double` And `float`
+
+What should `0.1` print? `toString` on a `double` or a `float` gives the
+shortest text that reads back as the same value. When you want a set number of
+decimals instead, ask for them with `toFixed`:
+
+```camp
+export int main()
+{
+	double third = 1.0 / 3.0;
+	Console.writeLine($"{0.1} {5.0} {third}");
+	Console.writeLine(third.toFixed(2));
+
+	double parsed = 0.0;
+	if ("2.5e3".tryParse(out parsed))
+		Console.writeLine($"{parsed}");
+	return 0;
+}
+```
+
+This prints:
+
+```text
+0.1 5 0.3333333333333333
+0.33
+2500
+```
+
+From `1e16` up, and below `0.0001`, the text has an exponent, as in `1e+16` and
+`1e-07`. Infinity and not-a-number are `inf`, `-inf` and `nan`, and `tryParse`
+reads all of these back. It returns `false` for a number too large for a
+`double`.
+
+`toFixed` rounds the value the `double` really holds, which isn't always the
+one you typed: `1.005.toFixed(2)` is `1.00`, because the nearest `double` to
+`1.005` is a little below it. A value exactly halfway goes to the even digit.
+
+`Console.write` has no form for `double` yet. Use interpolation, as above.
+
 ## Files
 
 The file API wraps native handles in a `FileHandle` newtype. It is not a class,
