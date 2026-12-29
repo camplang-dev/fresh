@@ -69,6 +69,7 @@ try {
 	Copy-Item -LiteralPath (Join-Path $artifact.DirectoryName 'campc.stamp') -Destination (Join-Path $staging 'bin/campc.stamp')
 	Copy-Item -LiteralPath $lspArtifact.FullName -Destination (Join-Path $staging "bin/$lspName")
 	Copy-Item -LiteralPath $dapArtifact.FullName -Destination (Join-Path $staging "bin/$dapName")
+	Copy-CampSymbols $artifact.FullName, $lspArtifact.FullName, $dapArtifact.FullName (Join-Path $staging 'bin')
 	$staged = Join-Path $staging "bin/$name"
 	Write-Output 'build-release: standard library image'
 	Invoke-In (Join-Path $repoRoot 'projects/std-lib') { & $staged build std-lib.campbuild -o (Join-Path $staging 'lib/std/std.wir') } 'the standard library build'
@@ -103,7 +104,7 @@ try {
 
 	New-Item -ItemType Directory -Force -Path (Join-Path $repoRoot 'bin'), (Join-Path $repoRoot 'lib') | Out-Null
 	Get-ChildItem -LiteralPath (Join-Path $staging 'bin') -File |
-		Where-Object { $_.Extension -in '.dll', '.dylib', '.so' } |
+		Where-Object { $_.Extension -in '.dll', '.dylib', '.so', '.pdb' } |
 		ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $repoRoot 'bin') -Force }
 	Copy-Item -LiteralPath $staged -Destination (Join-Path $repoRoot "bin/$name") -Force
 	Copy-Item -LiteralPath (Join-Path $staging 'bin/campc.stamp') -Destination (Join-Path $repoRoot 'bin/campc.stamp') -Force

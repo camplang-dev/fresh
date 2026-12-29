@@ -29,6 +29,15 @@ function Copy-CampRuntime([string] $Root, [System.IO.FileInfo] $Artifact, [strin
 		throw "camp runtime: missing one of the matching runtime libraries: $camp and $waystone"
 	}
 	Copy-Item -LiteralPath $camp, $waystone -Destination $Destination -Force
+	Copy-CampSymbols $camp, $waystone $Destination
+}
+
+# The Windows symbol files beside the binaries let a crash report of theirs name functions.
+function Copy-CampSymbols([string[]] $Binaries, [string] $Destination) {
+	foreach ($binary in $Binaries) {
+		$symbols = [System.IO.Path]::ChangeExtension($binary, '.pdb')
+		if (Test-Path -LiteralPath $symbols -PathType Leaf) { Copy-Item -LiteralPath $symbols -Destination $Destination -Force }
+	}
 }
 
 # Bootstrap copies the runtime libraries beside the executables it builds; a Fresh compiler leaves them under bin/lib.
