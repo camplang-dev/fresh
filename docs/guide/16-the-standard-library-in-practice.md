@@ -396,6 +396,20 @@ The interpolation uses the `formatHex` call as the hole's formatter. That keeps
 the formatting choice local to the expression without changing how plain `byte`
 values format elsewhere.
 
+For a whole array of bytes, such as a digest, `Std` already has `toHex`. It
+writes two lower-case digits for each byte, with nothing between them:
+
+```camp
+export int main()
+{
+	byte[] bytes = { 0, 15, 255 };
+	Console.writeLine(bytes.toHex());
+	return 0;
+}
+```
+
+This prints `000fff`.
+
 For direct formatting, put these lines in a function with an `int total`
 parameter. Call `toString()` normally:
 
