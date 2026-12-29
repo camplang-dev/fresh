@@ -38,8 +38,9 @@ commit="$(sed -n 2p "$root/VERSION")"
 reported="$("$root/bin/campc" --version 2>&1)"
 [ "$reported" = "v${version#v}+$commit" ] || fail "campc --version printed '$reported', expected 'v${version#v}+$commit'"
 
-# A release is built by itself, so its own tools report where they crash. The report is in a program's entry code.
-grep -q 'the program crashed: ' "$root/bin/campc" || fail "campc has no crash report of its own: it was not built by itself"
+# A release is built by itself, so its own tools report where they crash. The report is in a program's entry code, which
+# asks for this variable by name. The report's message is no sign of it: clang can turn that text into instructions.
+grep -q 'CAMP_CRASH_REPORT_FILE' "$root/bin/campc" || fail "campc has no crash report of its own: it was not built by itself"
 
 mkdir "$work/hello"
 printf -- '--artifact exec\n--name hello\nhello.camp\n' > "$work/hello/hello.campbuild"
