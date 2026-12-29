@@ -1,0 +1,383 @@
+namespace Camp;
+
+// A native program that crashes writes a report (wstn_aot_portable_crash.camp): the line `the program crashed: ...`,
+// then one line per frame, `  #N module+0xOFFSET`. On Windows the program names each frame itself. On macOS and Linux it
+// cannot, so `campc` does it afterwards with the platform's symbolizer.
+
+inline uint CRASH_REPORT_FRAMES = 64;
+
+// One frame line of a report, by position in the report's text.
+internal struct CrashReportFrame
+{
+	nuint moduleStart;
+	nuint moduleLength;
+	nuint offsetEnd;
+	nuint lineEnd;
+	ulong address;
+}
+
+/// Whether [text] holds a crash report.
+internal bool hasCrashReport(const char[] text)
+{
+	const char[] first = "the program crashed: ";
+	for (nuint at = 0; at + first.length <= text.length; at++)
+		if ((at == 0 || text[at - 1] == '\n') && text[at..(at + first.length)].compareTo(first) == 0)
+			return true;
+	return false;
+}
+
+int crashReportHexDigit(char value)
+{
+	if (value >= '0' && value <= '9')
+		return (int)(value - '0');
+	return value >= 'a' && value <= 'f' ? (int)(value - 'a') + 10 : -1;
+}
+
+// Reads the line at [start], and moves [start] to the next one. False when it is not a frame line.
+internal bool readCrashReportFrame(const char[] text, nuint* start, CrashReportFrame* frame)
+{
+	nuint begin = *start;
+	nuint end = begin;
+	while (end < text.length && text[end] != '\n')
+		end++;
+	*start = end + 1;
+	if (end != begin && text[end - 1] == '\r')
+		end--;
+	if (end - begin < 4 || text[begin] != ' ' || text[begin + 1] != ' ' || text[begin + 2] != '#')
+		return false;
+	nuint at = begin + 3;
+	uint number = 0;
+	for (; at < end && text[at] >= '0' && text[at] <= '9'; at++)
+		number = number * 10 + (uint)(text[at] - '0');
+	if (at == begin + 3 || at == end || text[at] != ' ')
+		return false;
+	nuint module = ++at;
+	for (; at + 3 < end; at++)
+	{
+		if (text[at] != '+' || text[at + 1] != '0' || text[at + 2] != 'x')
+			continue;
+		ulong offset = 0;
+		nuint after = at + 3;
+		for (; after < end && crashReportHexDigit(text[after]) >= 0; after++)
+			offset = offset * 16 + (uint)crashReportHexDigit(text[after]);
+		if (after == at + 3 || (after != end && text[after] != ' '))
+			continue;
+		// Every frame but the first holds a return address, which can already belong to the next source line.
+		*frame = { module, at - module, after, end, number == 0 || offset == 0 ? offset : offset - 1 };
+		return true;
+	}
+	return false;
+}
+
+escaped string formatCrashReportAddress(ulong address, within allocator)
+{
+	fixed char[18] digits = default;
+	nuint at = 18;
+	do
+	{
+		uint digit = (uint)(address % 16);
+		digits[--at] = (char)(digit < 10 ? '0' + digit : 'a' + digit - 10);
+		address /= 16;
+	}
+	while (address != 0);
+	digits[--at] = 'x';
+	digits[--at] = '0';
+	const char[] written = digits[at..18];
+	return new $"{written}";
+}
+
+// The line of [text] at [start], without its ending; moves [start] to the next line.
+scoped(text) const char[] readCrashSymbolLine(const char[] text, nuint* start)
+{
+	nuint begin = *start < text.length ? *start : text.length;
+	nuint end = begin;
+	while (end < text.length && text[end] != '\n')
+		end++;
+	*start = end + 1;
+	if (end != begin && text[end - 1] == '\r')
+		end--;
+	return text[begin..end];
+}
+
+// What `atos` prints for one address: `name (in program) (file.camp:2)`, without the last part when it knows no line.
+internal escaped string readCrashSymbolOfAtos(const char[] line, within allocator)
+{
+	const char[] marker = " (in ";
+	nuint name = 0;
+	while (name + marker.length <= line.length && line[name..(name + marker.length)].compareTo(marker) != 0)
+		name++;
+	if (name + marker.length > line.length || name == 0 || (line.length > 2 && line[0] == '0' && line[1] == 'x'))
+		return null;
+	nuint open = line.length;
+	while (open > name + 1 && line[open - 1] != '(')
+		open--;
+	const char[] function = line[..name];
+	const char[] last = line[line.length - 1] == ')' ? line[open..(line.length - 1)] : default;
+	bool located = false;
+	for (nuint at = 0; at < last.length; at++)
+		if (last[at] == ':')
+			located = true;
+	return located ? new $" {function} ({last})" : new $" {function}";
+}
+
+// What `addr2line -f` prints for one address: the name, then `file:line`, either of them `??` when unknown.
+internal escaped string readCrashSymbolOfAddr2line(const char[] function, const char[] location, within allocator)
+{
+	if (function.length == 0 || function[0] == '?')
+		return null;
+	nuint end = 0;
+	while (end < location.length && location[end] != ' ')
+		end++;
+	const char[] place = location[..end];
+	if (place.length == 0 || place[0] == '?' || place[place.length - 1] == '?' || place[place.length - 1] == '0'
+		&& place.length > 1 && place[place.length - 2] == ':')
+		return new $" {function}";
+	return new $" {function} ({place})";
+}
+
+// Finds in what `nm -n` printed the function that holds [address]: the last one that starts at or below it.
+internal scoped(symbols) const char[] findCrashSymbol(const char[] symbols, ulong address)
+{
+	const char[] found = default;
+	for (nuint at = 0; at < symbols.length;)
+	{
+		const char[] line = readCrashSymbolLine(symbols, &at);
+		ulong value = 0;
+		nuint digits = 0;
+		for (; digits < line.length && crashReportHexDigit(line[digits]) >= 0; digits++)
+			value = value * 16 + (uint)crashReportHexDigit(line[digits]);
+		if (digits == 0 || digits + 3 >= line.length || line[digits] != ' ')
+			continue;
+		char kind = line[digits + 1];
+		if (kind != 't' && kind != 'T' && kind != 'w' && kind != 'W')
+			continue;
+		if (value > address)
+			break;
+		found = line[(digits + 3)..];
+	}
+	return found;
+}
+
+// Runs one tool over a program and returns what it printed, or nothing when it failed.
+BuildBinaryReadResult runCrashTool(string tool, const Wstn::AotDeliveryText[] arguments, const char[] scratch,
+	within allocator)
+{
+	string output = new $"{scratch}/symbols" finally delete;
+	string errors = new $"{scratch}/symbols-errors" finally delete;
+	if (output == null || errors == null)
+		return { RESOURCE_LIMIT };
+	int exitCode = 0;
+	Wstn::TargetAotStatus status = Wstn::runAotNativeProgramCaptured(campNativeDeliveryText(tool), arguments,
+		campNativeDeliveryText(output), campNativeDeliveryText(errors), out exitCode);
+	if (status != Wstn::TargetAotStatus.OK || exitCode != 0)
+		return { FAILED };
+	return readBuildBinaryFile(output);
+}
+
+// Names the frames of one module: fills [suffixes] for those frames in [chosen] with what the symbolizer knows.
+void runCrashSymbolizer(string tool, const char[] image, const CrashReportFrame* frames, const uint* chosen,
+	uint count, const char[] scratch, string* suffixes, within allocator)
+{
+	fixed string[CRASH_REPORT_FRAMES + 3] words = default;
+	uint used = 0;
+	finally
+	{
+		for (uint index = 0; index < used; index++)
+			delete (escaped string)words[index];
+	}
+	bool atos = configured(SYSABI_DARWIN);
+	const char[] first = atos ? "-o" : "-f";
+	const char[] second = atos ? "" : "-e";
+	words[used++] = (escaped)new $"{first}";
+	if (!atos)
+		words[used++] = (escaped)new $"{second}";
+	words[used++] = (escaped)new $"{image}";
+	if (atos)
+		words[used++] = (escaped)new $"-offset";
+	for (uint index = 0; index < count; index++)
+		words[used++] = (escaped)formatCrashReportAddress(frames[chosen[index]].address);
+	fixed Wstn::AotDeliveryText[CRASH_REPORT_FRAMES + 3] arguments = default;
+	for (uint index = 0; index < used; index++)
+	{
+		if (words[index] == null)
+			return;
+		arguments[index] = (escaped)campNativeDeliveryText(words[index]);
+	}
+	BuildBinaryReadResult printed = runCrashTool(tool, arguments[..used], scratch);
+	finally delete printed.bytes;
+	const char[] text = { .elements = (const char*)printed.bytes.elements, .length = printed.bytes.length };
+	// GNU `ld` leaves the debug entries of the functions it removed at address zero, where they can cover code that has
+	// none of its own, such as the C start-up code. The symbol table says which function an address is really in.
+	string nm = new $"/usr/bin/nm" finally delete;
+	string numeric = new $"-n" finally delete;
+	string defined = new $"--defined-only" finally delete;
+	string module = new $"{image}" finally delete;
+	fixed Wstn::AotDeliveryText[3] listing = default;
+	bool listed = !atos && nm != null && numeric != null && defined != null && module != null && FileSystem.exists(nm);
+	if (listed)
+	{
+		listing[0] = (escaped)campNativeDeliveryText(numeric);
+		listing[1] = (escaped)campNativeDeliveryText(defined);
+		listing[2] = (escaped)campNativeDeliveryText(module);
+	}
+	BuildBinaryReadResult table = listed ? runCrashTool(nm, listing[..], scratch) : default;
+	finally delete table.bytes;
+	const char[] symbols = { .elements = (const char*)table.bytes.elements, .length = table.bytes.length };
+	nuint at = 0;
+	for (uint index = 0; index < count; index++)
+	{
+		const char[] line = readCrashSymbolLine(text, &at);
+		if (atos)
+			suffixes[chosen[index]] = (escaped)readCrashSymbolOfAtos(line);
+		else
+		{
+			const char[] location = readCrashSymbolLine(text, &at);
+			const char[] symbol = findCrashSymbol(symbols, frames[chosen[index]].address);
+			suffixes[chosen[index]] = symbol.length != 0 && symbol.compareTo(line) != 0
+				? (escaped)new $" {symbol}" : (escaped)readCrashSymbolOfAddr2line(line, location);
+		}
+	}
+}
+
+/// Adds the function and source line to each frame of the crash report in [text] that the host's symbolizer can name.
+/// Returns nothing when there is nothing to add, and the report is then shown as the program wrote it.
+/// - program: The program that crashed; its libraries are beside it.
+/// - scratch: A folder of the caller's for the symbolizer's output.
+internal escaped char[] nameCrashReportFrames(const char[] text, const char[] program, const char[] scratch,
+	within allocator)
+{
+	if (!configured(SYSABI_DARWIN || SYSABI_GLIBC) || !hasCrashReport(text))
+		return default;
+	string tool = configured(SYSABI_DARWIN) ? "/usr/bin/atos" : "/usr/bin/addr2line";
+	if (!FileSystem.exists(tool))
+		return default;
+	fixed CrashReportFrame[CRASH_REPORT_FRAMES] frames = default;
+	fixed string[CRASH_REPORT_FRAMES] suffixes = default;
+	fixed bool[CRASH_REPORT_FRAMES] tried = default;
+	uint count = 0;
+	finally
+	{
+		for (uint index = 0; index < count; index++)
+			delete (escaped string)suffixes[index];
+	}
+	for (nuint at = 0; at < text.length && count < CRASH_REPORT_FRAMES;)
+		if (readCrashReportFrame(text, &at, &frames[count]))
+			count++;
+	const char[] folder = Path.directoryNameSpan(program);
+	bool named = false;
+	for (uint index = 0; index < count; index++)
+	{
+		if (tried[index])
+			continue;
+		const char[] module = text[frames[index].moduleStart..(frames[index].moduleStart + frames[index].moduleLength)];
+		fixed uint[CRASH_REPORT_FRAMES] chosen = default;
+		uint chosenCount = 0;
+		for (uint other = index; other < count; other++)
+			if (!tried[other] && text[frames[other].moduleStart..(frames[other].moduleStart + frames[other].moduleLength)]
+				.compareTo(module) == 0)
+			{
+				tried[other] = true;
+				chosen[chosenCount++] = other;
+			}
+		string image = folder.length == 0 ? new $"{module}" : new $"{folder}/{module}";
+		finally delete image;
+		// Only the program and the libraries beside it are named; a system library has no Camp source.
+		if (image != null && FileSystem.exists(image))
+			runCrashSymbolizer(tool, image, frames.elements, chosen.elements, chosenCount, scratch, suffixes.elements);
+	}
+	List<char>* result = new List<char>() finally delete;
+	nuint copied = 0;
+	for (uint index = 0; index < count; index++)
+	{
+		if (suffixes[index] == null)
+			continue;
+		result.addRange(text[copied..frames[index].offsetEnd]);
+		result.addRange(suffixes[index]);
+		copied = frames[index].lineEnd;
+		named = true;
+	}
+	if (!named)
+		return default;
+	result.addRange(text[copied..]);
+	return result.copyArray();
+}
+
+/// Writes the innermost frame of the report that has a Camp source line, as `function (file.camp:12)`, and returns the
+/// number of characters written: zero when no frame has one or it does not fit.
+internal uint copyCrashReportPlace(const char[] text, char[] destination)
+{
+	for (nuint at = 0; at < text.length;)
+	{
+		CrashReportFrame frame = default;
+		if (!readCrashReportFrame(text, &at, &frame))
+			continue;
+		const char[] rest = text[frame.offsetEnd..frame.lineEnd];
+		if (rest.length < 4 || rest[0] != ' ' || rest[rest.length - 1] != ')')
+			continue;
+		nuint open = 1;
+		while (open + 1 < rest.length && (rest[open] != ' ' || rest[open + 1] != '('))
+			open++;
+		if (open + 1 >= rest.length)
+			continue;
+		const char[] location = rest[(open + 2)..(rest.length - 1)];
+		nuint colon = location.length;
+		while (colon != 0 && location[colon - 1] >= '0' && location[colon - 1] <= '9')
+			colon--;
+		if (colon < 7 || colon == location.length || location[(colon - 6)..colon].compareTo(".camp:") != 0)
+			continue;
+		nuint file = location.length;
+		while (file != 0 && location[file - 1] != '/' && location[file - 1] != '\\')
+			file--;
+		const char[] function = rest[1..open];
+		const char[] place = location[file..];
+		nuint length = function.length + place.length + 3;
+		if (length > destination.length)
+			return 0;
+		function.copyTo<char>(destination[..function.length]);
+		destination[function.length] = ' ';
+		destination[function.length + 1] = '(';
+		place.copyTo<char>(destination[(function.length + 2)..(length - 1)]);
+		destination[length - 1] = ')';
+		return (uint)length;
+	}
+	return 0;
+}
+
+/// Asks the program that is about to run to put a crash report in a file, so that its frames can be named before they
+/// are shown. Returns the file's path, or null where the program names its own frames.
+internal escaped string beginNativeCrashCapture(const char[] program, within allocator)
+{
+	if (!configured(SYSABI_DARWIN || SYSABI_GLIBC))
+		return null;
+	char[] directory = Env.getCurrentDirectory();
+	// The program may change its own current folder before it crashes.
+	string report = Path.isRooted(program) ? new $"{program}.crash-report" : new $"{directory}/{program}.crash-report";
+	if (report == null)
+		return null;
+	IoError error = default;
+	FileSystem.deleteFile(report, catch error);
+	return report;
+}
+
+/// Shows on the error stream the report that [beginNativeCrashCapture] asked for, if the program left one.
+internal void endNativeCrashCapture(string report, const char[] program, within allocator)
+{
+	if (report == null)
+		return;
+	IoError error = default;
+	if (!FileSystem.exists(report))
+		return;
+	BuildBinaryReadResult written = readBuildBinaryFile(report);
+	finally delete written.bytes;
+	const char[] text = { .elements = (const char*)written.bytes.elements, .length = written.bytes.length };
+	error = default;
+	string scratch = reserveBuildStagingDirectory(Path.directoryNameSpan(report), ".camp-crash-", out error) finally delete;
+	char[] named = scratch == null ? default : nameCrashReportFrames(text, program, scratch);
+	finally delete named;
+	if (scratch != null)
+		FileSystem.deleteDirectory(scratch, true, catch error);
+	error = default;
+	Console.getError().writeAll(named.length != 0 ? named : text, catch error);
+	error = default;
+	FileSystem.deleteFile(report, catch error);
+}
