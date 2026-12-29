@@ -683,6 +683,24 @@ void pauseBriefly()
 }
 ```
 
+To measure how long something took, read a monotonic clock before and after.
+It doesn't jump when someone changes the system's time, which the date and
+time functions above do:
+
+```camp
+export int main()
+{
+    ulong started = getMonotonicMicroseconds();
+    sleep(50);
+    ulong took = getMonotonicMicroseconds() - started;
+    Console.writeLine(took >= 30000 ? "waited" : "too short");
+    return 0;
+}
+```
+
+This prints `waited`. Only the difference between two readings means
+anything, and a reading of 0 means that the platform gave none.
+
 Async sleep uses the callback form from Chapter 15. How do you test a
 timer without guessing how long to wait for it? For this example we can
 take advantage of two guarantees the library makes about zero:
