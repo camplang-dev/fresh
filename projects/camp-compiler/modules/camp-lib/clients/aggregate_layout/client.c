@@ -40,11 +40,11 @@ int main(void)
 	}
 	/* The witness of an interface with one member is a table too, also when that member is the destructor. */
 	LayoutGauge *gauge = LayoutGauge_create(41);
-	if (Layout_readIt(gauge, Layout_LayoutGauge_LayoutReading) != 41) {
+	if (Layout_readIt(gauge, LayoutGauge_LayoutReading) != 41) {
 		printf("a one-method witness table was not read as a table\n");
 		return 4;
 	}
-	Layout_dropIt(gauge, Layout_LayoutGauge_LayoutDropping);
+	Layout_dropIt(gauge, LayoutGauge_LayoutDropping);
 	if (Layout_droppedCount() != 1) {
 		printf("a destructor-only witness table did not destroy its object\n");
 		return 5;
