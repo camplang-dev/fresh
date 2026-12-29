@@ -233,6 +233,10 @@ void sortScores()
 Call `sortScores()` and you get `1`, `2`, `3`, `4`. That extra parameter
 on `compareInt` is the callback size slot we met in Chapter 13.
 
+`sort` leaves items that compare equal in the order they were in. So to
+order records by name within each age, sort by name first and by age second.
+It allocates nothing, and stays fast on a long array.
+
 Helpers such as `copyTo`, `copyFrom`, `copyArray`, `reverse`, `sort`,
 `binarySearch`, and `findIndex` keep the same generic discipline you saw in
 the generics chapter. Operations that copy or rearrange elements use
