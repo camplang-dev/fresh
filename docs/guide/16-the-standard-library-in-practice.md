@@ -431,6 +431,28 @@ char[] storage = stackalloc char[required];
 total.toString(buffer: storage);
 ```
 
+To append several values to a buffer, keep the number of characters already
+written. In a function with `int total` and `int other` parameters, the formatter
+returns the length needed, so check that it fits before using the result as the
+start of the next slice. If it does not fit, part of the value may already be
+in the buffer:
+
+```camp
+fixed char[32] storage = default;
+nuint used = 0;
+nuint needed = total.toString(buffer: storage[used..]);
+if (needed <= storage.length - used)
+{
+    used += needed;
+    needed = other.toString(buffer: storage[used..]);
+    if (needed <= storage.length - used)
+        used += needed;
+}
+Console.writeLine(storage[..used]);
+```
+
+For `total` 12 and `other` 34, this prints `1234`.
+
 ### Text From `double` And `float`
 
 What should `0.1` print? `toString` on a `double` or a `float` gives the
