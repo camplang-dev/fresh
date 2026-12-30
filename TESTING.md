@@ -484,8 +484,9 @@ library. `gate` includes the check; to run it alone:
 tools/run-tests.sh cross [BOOTSTRAP_CAMPC]
 ```
 
-It builds the committed tree in a scratch copy: `campc`, `camp-lsp`,
-`camp-dap` and the shared library sources. The Bootstrap compiler is the
+It builds the committed tree in a scratch copy: the shared library sources, then
+`campc`, `camp-lsp` and `camp-dap` with that library, not with Bootstrap's own, in
+a scratch copy of the Bootstrap installation. The Bootstrap compiler is the
 argument, else `CAMP_CROSS_TOOL`; without either, the check stops and says so.
 Set the variable for `gate`, which runs this check too. Camp's installer uses
 the folder that Bootstrap's did (`~/.camp`), so keep Bootstrap somewhere else.
