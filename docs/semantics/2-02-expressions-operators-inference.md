@@ -111,10 +111,14 @@ A literal’s *natural type* is the type it supplies when no context selects ano
 | Integer with `u` | `uint` if it fits, otherwise `ulong` |
 | Integer with `l` | `long` |
 | Integer with `ul` or `lu` | `ulong` |
-| Decimal fraction without a suffix | `double` |
+| Decimal fraction or exponent without a suffix | `double` |
 | Decimal digits with `f` or `d`, with or without a decimal point | `float` or `double` respectively |
 
-Write digits without separators. Decimal floating literals use a decimal point or a floating suffix. Exponent notation is not accepted. Suffixes ignore case. In hexadecimal, `f` and `d` are digits. Thus `0x1f` is an integer, `1f` is a `float`, `0xFFFFFFFF` is a `long` and `0xFFFFFFFFu` is a `uint`. Repeated or mixed suffixes such as `uu`, `uf` and `fd`, and integer suffixes on fractions, are errors at the literal.
+Write digits without separators. A decimal floating literal has a decimal point, an exponent or a floating suffix. A decimal point must have a digit on each side. An exponent follows the digits or fraction: write `e` or `E`, an optional `+` or `-`, and at least one decimal digit. Leading zeros in the exponent are allowed. For example, `1e5` and `1.5E-7` have type `double`; `1e5f` has type `float`.
+
+Suffixes ignore case. In hexadecimal, `e`, `f` and `d` are digits; hexadecimal exponents are not supported. Thus `0x1e5` and `0x1f` are integers, `0x1e+5` adds 5 to the integer `0x1e`, `1f` is a `float`, `0xFFFFFFFF` is a `long` and `0xFFFFFFFFu` is a `uint`. Repeated or mixed suffixes such as `uu`, `uf` and `fd`, and integer suffixes on floating literals, are errors at the literal.
+
+A floating literal rounds to the nearest value of its type. A magnitude too large for that type is an error, including when the literal has no exponent. A magnitude that rounds below the smallest nonzero value becomes zero.
 
 ```camp
 export int main()
