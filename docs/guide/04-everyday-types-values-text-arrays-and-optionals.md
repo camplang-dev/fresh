@@ -161,7 +161,7 @@ type, as with `auto`, the literal has a natural type of its own.
 | `42u` | `uint`, or `ulong` when the value needs it | |
 | `42l` | `long` | |
 | `42ul`, `42lu` | `ulong` | |
-| `1.5` | `double` | |
+| `1.5`, `1e3` | `double` | An unsuffixed literal can initialize a `float`, as in `float f = 1.04;` |
 | `1.5f`, `1f` | `float` | The suffix may follow digits with no decimal point |
 | `1.5d`, `2d` | `double` | |
 

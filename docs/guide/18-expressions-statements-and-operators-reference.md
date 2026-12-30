@@ -69,7 +69,7 @@ gives that slot, so `catch auto fault` is a `Fault` when the callee declares
 |---|---|
 | `0`, `42`, `0xFF` | Integer literals are checked against the target type where needed; without a target they are `int`, or `long` when the value needs it |
 | `42u`, `42l`, `42ul` | Suffixed integer literals have the fixed type `uint`, `long` and `ulong` |
-| `1.5` | Floating literal; `double` unless the target is `float` |
+| `1.5`, `1e3` | Floating literal; `double` unless the target is `float` |
 | `1.5f`, `2d` | Suffixed floating literals have the fixed type `float` and `double` |
 | `true`, `false` | `bool` |
 | `'x'`, `'é'`, `'😀'` | Character literal, inferred or target-typed as a compatible character/code type |
