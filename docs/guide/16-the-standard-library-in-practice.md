@@ -483,8 +483,8 @@ This prints:
 
 From `1e16` up, and below `0.0001`, the text has an exponent, as in `1e+16` and
 `1e-07`. Infinity and not-a-number are `inf`, `-inf` and `nan`, and `tryParse`
-reads all of these back. It returns `false` for a number too large for a
-`double`.
+reads all of these back. It reads a `float` too, rounding the text once, and
+returns `false` for a number too large for the type you ask for.
 
 `toFixed` rounds the value the `double` really holds, which isn't always the
 one you typed: `1.005.toFixed(2)` is `1.00`, because the nearest `double` to
