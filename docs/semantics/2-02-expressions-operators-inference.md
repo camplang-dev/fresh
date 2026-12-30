@@ -193,7 +193,7 @@ Unknown escapes, octal escapes such as `\1` and malformed hexadecimal escapes ar
 
 A constant expression can be computed from literals, enum members, other constants, constant casts and unary, binary and conditional operations. Ordinary function calls and reads of variables do not qualify. Global and static field initializers require constant expressions. Reading a `const` global or static field still reads storage. Its address can be an address constant.
 
-Compute each step in the type of that operation. A signed constant overflow is an error at that step, even if a later step or conversion would bring the result back into range. Unsigned arithmetic wraps at its type’s width. For example, `5 - 10 + 20` passes through `-5` and can supply the final value `15` to a `uint` destination.
+Compute each step in the type of that operation. A signed constant overflow is an error at that step, even if a later step or conversion would bring the result back into range. Unsigned arithmetic wraps at its type’s width. Division by zero is an error in every constant, floating-point ones included. At run time `1.0 / 0.0` gives infinity. For example, `5 - 10 + 20` passes through `-5` and can supply the final value `15` to a `uint` destination.
 
 **INVALID EXAMPLE:** The product overflows `int` before conversion to `long`.
 
@@ -215,7 +215,7 @@ Constant parts of larger expressions can be evaluated independently, respecting 
 
 ## 2.6 Inline constants
 
-An `inline` constant declares a typed compile-time value at file scope or as a static member. Its initializer must be constant and convertible to the declared type. Cyclic dependencies and division by zero in an integer constant are errors. Eligible forms include scalar and enum constants, scalar and pointer newtypes, null pointers, function pointers and constant text. Views, optionals and delegates cannot be inline constants. A local `inline` declaration is an error.
+An `inline` constant declares a typed compile-time value at file scope or as a static member. Its initializer must be constant and convertible to the declared type. Cyclic dependencies are errors. Eligible forms include scalar and enum constants, scalar and pointer newtypes, null pointers, function pointers and constant text. Views, optionals and delegates cannot be inline constants. A local `inline` declaration is an error.
 
 ```camp
 inline int ROW_WIDTH = 4;
