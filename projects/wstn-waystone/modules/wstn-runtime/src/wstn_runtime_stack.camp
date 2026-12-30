@@ -1,0 +1,158 @@
+namespace Wstn;
+
+// The call stack of a run that trapped. An interpreter run keeps its frames until it ends, so they are read after the
+// trap, and a run that doesn't trap does nothing for this.
+
+public inline uint WIR_RUNTIME_STACK_FRAMES = 64;
+
+/// One call that was active when a run trapped.
+public struct WirRuntimeStackFrame
+{
+	// The address of the module whose image names the function. It is a number so that a result, which is copied
+	// about, holds no pointer.
+	nuint module;
+	WirFunctionId function;
+	uint pc;
+}
+
+// Adds the calls of one interpreter run to the trap's call stack, innermost first. A run that another one entered adds
+// its calls before that one does.
+internal void recordRuntimeStack(WirRuntimeResult* result, WirRuntimeModule* loaded, WirRuntimeExecutionFrame[] frames,
+	uint frameCount)
+{
+	for (uint index = frameCount; index > 0; index--)
+	{
+		WirRuntimeExecutionFrame* frame = &frames[index - 1];
+		if (result.stackDepth < WIR_RUNTIME_STACK_FRAMES)
+		{
+			// The call that trapped is at the trap itself; every other one is just before where it goes on.
+			bool trappedHere = result.stackDepth == 0 && frame.function.id == result.trap.function;
+			uint pc = trappedHere ? result.trap.pc : frame.pc == 0 ? 0 : frame.pc - 1;
+			WirRuntimeModule* module = frame.owner != null ? frame.owner : loaded;
+			result.stack[result.stackDepth] = { (nuint)(void*)module, frame.function.id, pc };
+		}
+		result.stackDepth++;
+		// Calls are added from the inside out, so these two end as the outermost ones.
+		result.stackBase[1] = result.stackBase[0];
+		WirRuntimeModule* owner = frame.owner != null ? frame.owner : loaded;
+		result.stackBase[0] = { (nuint)(void*)owner, frame.function.id, 0 };
+	}
+}
+
+scoped(image) const char[] runtimeStackString(WirImageView image, WirStringId id)
+{
+	const byte[] text;
+	if (!findWirStringBytes(image, id, out text))
+		return default;
+	return { .elements = (const char*)text.elements, .length = text.length };
+}
+
+scoped(image) const char[] runtimeStackFunctionName(WirImageView image, WirFunctionId function)
+{
+	WirSectionView functions;
+	if (!image.findSection(FUNCTIONS, out functions))
+		return default;
+	const byte[] records = functions.payload();
+	for (uint index = 0; index < functions.entryCount(); index++)
+	{
+		nuint at = (nuint)index * WIR_FUNCTION_RECORD_SIZE;
+		if (readRuntimeU32(records, at) == function.raw())
+			return runtimeStackString(image, (WirStringId)readRuntimeU32(records, at + 4));
+	}
+	return default;
+}
+
+nuint appendRuntimeStackText(char[] destination, nuint length, const char[] text)
+{
+	for (nuint i = 0; i < text.length && length < destination.length; i++)
+		destination[length++] = text[i];
+	return length;
+}
+
+nuint appendRuntimeStackNumber(char[] destination, nuint length, uint number)
+{
+	fixed char[10] digits = default;
+	nuint at = 10;
+	do
+	{
+		digits[--at] = (char)('0' + number % 10);
+		number /= 10;
+	}
+	while (number != 0);
+	const char[] written = digits[at..10];
+	return appendRuntimeStackText(destination, length, written);
+}
+
+bool isRuntimeStackHostCall(const WirRuntimeStackFrame* frame, const char[] prefix)
+{
+	WirRuntimeModule* module = (WirRuntimeModule*)(void*)frame.module;
+	if (module == null)
+		return false;
+	const char[] name = runtimeStackFunctionName(module.image, frame.function);
+	return name.length >= prefix.length && name[..prefix.length].compareTo(prefix) == 0;
+}
+
+/// Writes the call stack of a trap: one line `  #N function (file:line)` per call, innermost first, as the frames of a
+/// native program's crash report read. A call without line information has its function's name alone. When there are
+/// more calls than it writes, a last line says how many more.
+/// @remarks A trap in a callback from native code is reported at the call to that native code, so the stack ends there
+/// and holds none of the callback's own calls.
+/// - frames: The innermost calls, as many as [depth] and [WIR_RUNTIME_STACK_FRAMES] allow.
+/// - outermost: The two outermost calls, the last one first.
+/// - host: When not empty, the outermost calls of functions whose names begin with it are the host's own, around the
+///   program it runs, and are left out.
+/// @returns The number of characters written. Only whole lines are written.
+public nuint copyWirRuntimeStack(const WirRuntimeStackFrame* frames, const WirRuntimeStackFrame* outermost, uint depth,
+	char[] destination, const char[] host = default)
+{
+	uint calls = depth;
+	if (host.length != 0)
+		for (uint index = 0; index < 2 && calls != 0; index++)
+		{
+			if (!isRuntimeStackHostCall(&outermost[index], host))
+				break;
+			calls--;
+		}
+	uint kept = calls < WIR_RUNTIME_STACK_FRAMES ? calls : WIR_RUNTIME_STACK_FRAMES;
+	// Room for the line about the calls that are not written.
+	nuint limit = destination.length > 40 ? destination.length - 40 : 0;
+	nuint length = 0;
+	uint written = 0;
+	for (; written < kept; written++)
+	{
+		WirRuntimeModule* module = (WirRuntimeModule*)(void*)frames[written].module;
+		if (module == null)
+			break;
+		nuint line = appendRuntimeStackText(destination, length, "  #");
+		line = appendRuntimeStackNumber(destination, line, written);
+		line = appendRuntimeStackText(destination, line, " ");
+		const char[] name = runtimeStackFunctionName(module.image, frames[written].function);
+		line = appendRuntimeStackText(destination, line, name.length == 0 ? "?" : name);
+		WirSourceFileId sourceFile;
+		uint sourceLine = 0;
+		uint column = 0;
+		WirStringId path = default;
+		if (findRuntimeDebugLocationInModule(module, frames[written].function, frames[written].pc, out sourceFile,
+				out sourceLine, out column)
+			&& findWirSourceFilePath(module.image, sourceFile, out path))
+		{
+			line = appendRuntimeStackText(destination, line, " (");
+			line = appendRuntimeStackText(destination, line, runtimeStackString(module.image, path));
+			line = appendRuntimeStackText(destination, line, ":");
+			line = appendRuntimeStackNumber(destination, line, sourceLine);
+			line = appendRuntimeStackText(destination, line, ")");
+		}
+		if (line >= limit)
+			break;
+		destination[line++] = '\n';
+		length = line;
+	}
+	if (written != 0 && calls > written)
+	{
+		uint more = calls - written;
+		length = appendRuntimeStackText(destination, length, "  ... ");
+		length = appendRuntimeStackNumber(destination, length, more);
+		length = appendRuntimeStackText(destination, length, more == 1 ? " more call\n" : " more calls\n");
+	}
+	return length;
+}
