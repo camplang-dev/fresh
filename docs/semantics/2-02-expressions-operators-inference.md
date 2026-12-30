@@ -132,7 +132,7 @@ This returns `0`. The unsuffixed hexadecimal value needs `long`, so shifting it 
 
 Include the sign when checking a signed minimum. Negating an unsigned literal is an error. A value beyond the last permitted type is an error. Use `ul` for an untargeted positive integer above the signed `long` range that fits `ulong`.
 
-An unsuffixed literal can take a type from its [destination][literal-conversions]. When a decimal literal must work for both `float` and `double` alternatives of a configured alias, round it once at the lower precision. The `double` alternative widens that value exactly.
+An unsuffixed literal takes the type of its [destination][literal-conversions] when there is one. `float f = 1.04;` needs no `f`, `double d = 1.05;` is just as valid, and `auto d = 1.04;` infers `double`. When a decimal literal must work for both `float` and `double` alternatives of a configured alias, round it once at the lower precision. The `double` alternative widens that value exactly.
 
 <a id="character-string-literals"></a>
 
