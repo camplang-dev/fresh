@@ -186,6 +186,8 @@ export int main()
 
 This returns `7`. Execution starts at `case 1`, sets `x` to `3` and falls through to add `4`. The `break` leaves the switch before `default`.
 
+A switch can have one `default`, and each `case` needs a value of its own. Labels whose values depend on the target are not compared. If two of them are equal, the first one is selected.
+
 **INVALID EXAMPLE:** The second case repeats the value of `1 + 1`.
 
 ```camp
