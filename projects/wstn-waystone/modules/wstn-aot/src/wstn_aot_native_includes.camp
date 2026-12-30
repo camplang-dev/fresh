@@ -1,0 +1,411 @@
+namespace Wstn;
+
+// The object of a tree's C source depends on the headers that the source includes, directly or through other headers.
+// This index reads each of those files once per build and gives each source a context made of its own headers, so that
+// a changed header compiles again only the sources that include it. It trusts plain includes alone: a source that
+// reaches any other kind of include depends on the whole tree, and one that names a file the tree does not hold is
+// compiled again each time.
+
+/// The words that give one bit to each file of a tree.
+inline uint AOT_TREE_INCLUDE_WORDS = (TOOLCHAIN_TREE_FILE_CAPACITY + 63) / 64;
+/// The part of a preprocessor directive that is kept, after its `#`.
+inline uint AOT_TREE_DIRECTIVE_CAPACITY = 512;
+
+internal struct WirAotIncludedFileSet
+{
+	fixed ulong[AOT_TREE_INCLUDE_WORDS] bits;
+
+	bool has(uint index) => (this.bits[index / 64] & (1ul << (index % 64))) != 0;
+	void add(uint index) { this.bits[index / 64] |= 1ul << (index % 64); }
+	void addAll(const WirAotIncludedFileSet* other)
+	{
+		for (uint word = 0; word < AOT_TREE_INCLUDE_WORDS; word++)
+			this.bits[word] |= other.bits[word];
+	}
+}
+
+/// What one file, or a file with everything it includes, asks of a compiled object.
+internal struct WirAotTreeNeeds
+{
+	WirAotIncludedFileSet files;
+	/// An include that is not a plain quoted or angled name: the file depends on the whole tree.
+	bool opaque;
+	/// A quoted include that names no file of the tree, or a file that cannot be read: nothing may be reused.
+	bool unknown;
+
+	void addAll(const WirAotTreeNeeds* other)
+	{
+		this.files.addAll(&other.files);
+		this.opaque = this.opaque || other.opaque;
+		this.unknown = this.unknown || other.unknown;
+	}
+}
+
+internal struct WirAotIncludedFile
+{
+	/// The path below the tree, as the manifest has it.
+	const char* path;
+	uint pathLength;
+	bool read;
+	bool followed;
+	/// The files that this file itself includes.
+	WirAotTreeNeeds direct;
+	/// The files that it includes directly or through them, itself among them.
+	WirAotTreeNeeds all;
+	fixed byte[WIR_CONTENT_HASH_SIZE] digest;
+}
+
+internal struct WirAotTreeIncludes
+{
+	TargetAotText caller;
+	TargetAotText tree;
+	/// The context of a source that depends on the whole tree.
+	TargetAotText wholeTree;
+	WirAotIncludedFile[] files;
+	uint count;
+}
+
+struct WirAotTreeScan
+{
+	WirContentHashState hash;
+	WirAotTreeIncludes* includes;
+	uint file;
+	/// Where the scan is: 0 at the start of a line, 1 within a directive, 2 within another line, 3 within a line that a
+	/// comment starts or goes on in, 4 after the end of a comment in another line and 5 after a `#` there.
+	uint state;
+	char last;
+	uint length;
+	fixed char[AOT_TREE_DIRECTIVE_CAPACITY] directive;
+}
+
+/// Lists the files of the tree with [manifest]. Returns null when they cannot all be listed. The views stay borrowed.
+internal WirAotTreeIncludes* indexWirAotTreeIncludes(TargetAotText caller, TargetAotText tree, const char[] manifest,
+	TargetAotText wholeTree, within Allocator* allocator)
+{
+	WirAotTreeIncludes* includes = new WirAotTreeIncludes();
+	if (includes == null)
+		return null;
+	// The caller keeps these until it releases the index.
+	includes.caller = (escaped TargetAotText)caller;
+	includes.tree = (escaped TargetAotText)tree;
+	includes.wholeTree = (escaped TargetAotText)wholeTree;
+	includes.files = new WirAotIncludedFile[TOOLCHAIN_TREE_FILE_CAPACITY] {};
+	if (includes.files.elements == null)
+	{
+		releaseWirAotTreeIncludes(includes);
+		return null;
+	}
+	uint position = 0;
+	const char[] path = default;
+	while (nextWirAotTreePath(manifest, &position, out path))
+	{
+		if (includes.count == TOOLCHAIN_TREE_FILE_CAPACITY)
+		{
+			releaseWirAotTreeIncludes(includes);
+			return null;
+		}
+		includes.files[includes.count].path = (escaped const char*)path.elements;
+		includes.files[includes.count++].pathLength = (uint)path.length;
+	}
+	return includes;
+}
+
+internal void releaseWirAotTreeIncludes(escaped WirAotTreeIncludes* includes, within Allocator* allocator)
+{
+	if (includes == null)
+		return;
+	delete includes.files;
+	delete includes;
+}
+
+/// Writes the context of the C source [source] to [digest], which holds `TOOLCHAIN_DIGEST_LENGTH` characters.
+/// Returns false when the source's inputs are not all known, so that its object may not be reused.
+internal _wstncall bool wirAotTreeSourceContext(void* context, TargetAotText source, char* digest)
+{
+	WirAotTreeIncludes* includes = (WirAotTreeIncludes*)context;
+	uint file = includes.count;
+	if (source.length > includes.tree.length + 1)
+	{
+		const char[] below = { .elements = (unsafe char*)&source.bytes[includes.tree.length + 1],
+			.length = source.length - includes.tree.length - 1 };
+		file = findWirAotTreeFile(includes, below);
+	}
+	bool whole = file == includes.count;
+	WirAotTreeNeeds needs = default;
+	if (!whole)
+	{
+		readWirAotTreeIncludes(includes, file);
+		needs = includes.files[file].direct;
+		for (uint index = 0; index < includes.count; index++)
+			if (includes.files[file].direct.files.has(index))
+			{
+				followWirAotTreeIncludes(includes, index);
+				needs.addAll(&includes.files[index].all);
+			}
+		if (needs.unknown)
+			return false;
+		whole = needs.opaque;
+	}
+	if (whole)
+	{
+		if (includes.wholeTree.length != TOOLCHAIN_DIGEST_LENGTH)
+			return false;
+		for (uint index = 0; index < TOOLCHAIN_DIGEST_LENGTH; index++)
+			digest[index] = includes.wholeTree.bytes[index];
+		return true;
+	}
+	WirContentHashState hash = default;
+	initializeWirContentHash(&hash);
+	ulong plain = (ulong)WIR_CONTENT_HASH_OFFSET + WIR_CONTENT_HASH_SIZE;
+	appendWirContentHash(&hash, { .elements = (const byte*)includes.caller.bytes, .length = includes.caller.length },
+		plain);
+	fixed byte[1] separator = default;
+	for (uint index = 0; index < includes.count; index++)
+	{
+		if (!needs.files.has(index))
+			continue;
+		const char[] path = wirAotTreeFilePath(includes, index);
+		appendWirContentHash(&hash, { .elements = (const byte*)path.elements, .length = path.length }, plain);
+		appendWirContentHash(&hash, separator[..], plain);
+		appendWirContentHash(&hash, includes.files[index].digest[..], plain);
+	}
+	finishWirAotHexDigest(&hash, { .elements = digest, .length = TOOLCHAIN_DIGEST_LENGTH });
+	return true;
+}
+
+scoped(includes) const char[] wirAotTreeFilePath(const WirAotTreeIncludes* includes, uint file)
+{
+	return { .elements = (unsafe char*)includes.files[file].path, .length = includes.files[file].pathLength };
+}
+
+uint findWirAotTreeFile(const WirAotTreeIncludes* includes, const char[] path)
+{
+	for (uint index = 0; index < includes.count; index++)
+		if (wirAotTreeFilePath(includes, index).compareTo(path) == 0)
+			return index;
+	return includes.count;
+}
+
+/// Gathers everything that [file] includes, once for the whole build. Headers may include each other.
+void followWirAotTreeIncludes(WirAotTreeIncludes* includes, uint file)
+{
+	if (includes.files[file].followed)
+		return;
+	WirAotIncludedFileSet seen = default;
+	WirAotTreeNeeds all = default;
+	all.files.add(file);
+	bool grew = true;
+	while (grew)
+	{
+		grew = false;
+		for (uint index = 0; index < includes.count; index++)
+		{
+			if (!all.files.has(index) || seen.has(index))
+				continue;
+			seen.add(index);
+			readWirAotTreeIncludes(includes, index);
+			all.addAll(&includes.files[index].direct);
+			grew = true;
+		}
+	}
+	includes.files[file].all = all;
+	includes.files[file].followed = true;
+}
+
+/// Reads [file] once: its digest and the files that it includes.
+void readWirAotTreeIncludes(WirAotTreeIncludes* includes, uint file)
+{
+	if (includes.files[file].read)
+		return;
+	includes.files[file].read = true;
+	const char[] path = wirAotTreeFilePath(includes, file);
+	fixed char[TOOLCHAIN_PATH_CAPACITY] full;
+	uint length;
+	WirAotTreeScan scan = default;
+	scan.includes = includes;
+	scan.file = file;
+	initializeWirContentHash(&scan.hash);
+	ToolchainChunkWriter writer = { &scan, (ToolchainWriteChunk)scanWirAotTreeFile, default };
+	if (!joinWirAotNativePath(full[..], includes.tree, path, out length)
+		|| streamToolchainFile({ &full[0], length }, &writer) != OK)
+	{
+		includes.files[file].direct.unknown = true;
+		return;
+	}
+	if (scan.state == 1)
+		readWirAotTreeDirective(&scan);
+	finishWirContentHash(&scan.hash, includes.files[file].digest[..]);
+}
+
+_wstncall TargetAotStatus scanWirAotTreeFile(void* context, const byte* bytes, uint length)
+{
+	WirAotTreeScan* scan = (WirAotTreeScan*)context;
+	appendWirContentHash(&scan.hash, { .elements = bytes, .length = length },
+		(ulong)WIR_CONTENT_HASH_OFFSET + WIR_CONTENT_HASH_SIZE);
+	for (uint index = 0; index < length; index++)
+	{
+		char next = (char)bytes[index];
+		if (next == '\n')
+		{
+			if (scan.state == 1)
+				readWirAotTreeDirective(scan);
+			scan.state = 0;
+			scan.length = 0;
+		}
+		else if (scan.state == 0)
+		{
+			// The bytes of a byte order mark count as space.
+			if (next != ' ' && next != '\t' && next != '\r' && bytes[index] < 0x80)
+				scan.state = next == '#' ? 1u : next == '/' || next == '*' ? 3u : 2u;
+		}
+		else if (scan.state != 1)
+			scanWirAotTreeLine(scan, next);
+		else if (scan.length < AOT_TREE_DIRECTIVE_CAPACITY && next != '\r')
+			scan.directive[scan.length++] = next;
+		scan.last = next;
+	}
+	return OK;
+}
+
+// A comment can hide an include: its line then does not start with `#`, and the file depends on the whole tree.
+void scanWirAotTreeLine(WirAotTreeScan* scan, char next)
+{
+	bool found = false;
+	if (scan.state == 2)
+	{
+		if (next == '/' && scan.last == '*')
+			scan.state = 4;
+	}
+	else if (scan.state == 3)
+		found = next == '#';
+	else if (next != ' ' && next != '\t')
+	{
+		// A generated string can hold the end of a comment and a `#`, so only an `i` after them counts.
+		found = scan.state == 5 && next == 'i';
+		scan.state = scan.state == 4 && next == '#' ? 5u : scan.state == 4 && next == '/' ? 3u : 2u;
+	}
+	if (found)
+		scan.includes.files[scan.file].direct.opaque = true;
+}
+
+bool isWirAotTreeDirectiveLetter(char next) => next >= 'a' && next <= 'z' || next == '_';
+
+internal bool wirAotTreeDirectiveMentions(const char[] text, const char[] word)
+{
+	for (nuint start = 0; start + word.length <= text.length; start++)
+		if (text[start..(start + word.length)].compareTo(word) == 0)
+			return true;
+	return false;
+}
+
+/// Notes what the directive that [scan] holds includes.
+void readWirAotTreeDirective(WirAotTreeScan* scan)
+{
+	const char[] text = scan.directive[..scan.length];
+	WirAotTreeIncludes* includes = scan.includes;
+	nuint at = 0;
+	while (at < text.length && (text[at] == ' ' || text[at] == '\t'))
+		at++;
+	nuint start = at;
+	while (at < text.length && isWirAotTreeDirectiveLetter(text[at]))
+		at++;
+	const char[] word = text[start..at];
+	if (word.compareTo("include") != 0)
+	{
+		// A comment or a line continuation can hide the word, and these forms read files in other ways.
+		if (word.length == 0 && at < text.length && (text[at] == '/' || text[at] == '\\')
+			|| word.compareTo("include_next") == 0 || word.compareTo("import") == 0 || word.compareTo("embed") == 0
+			|| wirAotTreeDirectiveMentions(text, "__has_include") || wirAotTreeDirectiveMentions(text, "__has_embed"))
+			includes.files[scan.file].direct.opaque = true;
+		return;
+	}
+	while (at < text.length && (text[at] == ' ' || text[at] == '\t'))
+		at++;
+	bool quoted = at < text.length && text[at] == '"';
+	if (!quoted && (at >= text.length || text[at] != '<'))
+	{
+		includes.files[scan.file].direct.opaque = true;
+		return;
+	}
+	char close = quoted ? '"' : '>';
+	nuint first = ++at;
+	while (at < text.length && text[at] != close && text[at] != '\\')
+		at++;
+	if (at == first || at >= text.length || text[at] != close)
+	{
+		includes.files[scan.file].direct.opaque = true;
+		return;
+	}
+	const char[] name = text[first..at];
+	if (quoted)
+		addWirAotTreeQuotedInclude(includes, scan.file, name);
+	else
+		addWirAotTreeAngledInclude(includes, scan.file, name);
+}
+
+// A generated tree names each of its headers from the folder of the file that includes it. Any other quoted include
+// would be found by a search whose result this index does not know.
+void addWirAotTreeQuotedInclude(WirAotTreeIncludes* includes, uint file, const char[] name)
+{
+	const char[] from = wirAotTreeFilePath(includes, file);
+	fixed char[TOOLCHAIN_PATH_CAPACITY] path = default;
+	nuint length = from.length;
+	while (length != 0 && from[length - 1] != '/')
+		length--;
+	if (length >= path.length)
+	{
+		includes.files[file].direct.unknown = true;
+		return;
+	}
+	from[..length].copyTo<char>(path[..length]);
+	nuint at = 0;
+	while (at < name.length)
+	{
+		nuint end = at;
+		while (end < name.length && name[end] != '/')
+			end++;
+		const char[] part = name[at..end];
+		at = end + 1;
+		if (part.compareTo("..") == 0)
+		{
+			// `length` ends at a separator or is zero.
+			if (length == 0)
+			{
+				includes.files[file].direct.unknown = true;
+				return;
+			}
+			length--;
+			while (length != 0 && path[length - 1] != '/')
+				length--;
+		}
+		else if (part.length != 0 && part.compareTo(".") != 0)
+		{
+			if (length + part.length + 1 >= path.length)
+			{
+				includes.files[file].direct.unknown = true;
+				return;
+			}
+			part.copyTo<char>(path[length..(length + part.length)]);
+			length += part.length;
+			if (end < name.length)
+				path[length++] = '/';
+		}
+	}
+	uint found = findWirAotTreeFile(includes, path[..length]);
+	if (found == includes.count)
+		includes.files[file].direct.unknown = true;
+	else
+		includes.files[file].direct.files.add(found);
+}
+
+// An angled name is a header of the toolchain, unless the tree has a file that an include folder could give for it.
+void addWirAotTreeAngledInclude(WirAotTreeIncludes* includes, uint file, const char[] name)
+{
+	for (uint index = 0; index < includes.count; index++)
+	{
+		const char[] path = wirAotTreeFilePath(includes, index);
+		if (path.compareTo(name) == 0 || path.length > name.length && path[path.length - name.length - 1] == '/'
+			&& path[(path.length - name.length)..].compareTo(name) == 0)
+			includes.files[file].direct.files.add(index);
+	}
+}
