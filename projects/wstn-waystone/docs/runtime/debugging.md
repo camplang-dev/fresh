@@ -138,6 +138,9 @@ Native imports are not suspension points. A pause requested during a native
 call remains pending until the call returns; the runtime never claims that the
 native function itself is paused. As with ordinary execution control, debugger
 pauses are cooperative and are not a hostile-code isolation mechanism.
+`camp-dap` reads requests between slices, so its client's `pause` and
+`disconnect` wait too: a native call that does not return, such as a long
+`sleep`, holds them until it does.
 
 Debugger commands are synchronous run segments. A `WirRuntimeHost` passed to
 one segment is borrowed only for that segment; pass it again when a later
