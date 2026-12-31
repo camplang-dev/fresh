@@ -123,8 +123,9 @@ int main(int argc, char **argv)
     CampDebugReplacement again = CampDebugSession_replaceCode(session, candidate, issues, 8);
     CampDebugProgram_destroy(candidate);
     CampProject_destroy(project);
+    /* The session retains the accepted candidate's lookup for the new generation. */
     if (again.status != CampDebugReplacementStatus_NO_CHANGE || again.generation != 2
-        || project_memory.live != 0 || candidate_memory.live != 0) {
+        || project_memory.live != 0 || candidate_memory.live == 0) {
         fprintf(stderr, "repeat replacement: status %d, generation %u, project allocations %u, candidate allocations %u\n",
             (int)again.status, again.generation, project_memory.live, candidate_memory.live);
         return 12;
@@ -177,5 +178,5 @@ int main(int argc, char **argv)
         return 15;
     }
     CampDebugSession_destroy(session);
-    return initial_memory.live == 0 && session_memory.live == 0 ? 0 : 16;
+    return initial_memory.live == 0 && candidate_memory.live == 0 && session_memory.live == 0 ? 0 : 16;
 }
