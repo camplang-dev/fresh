@@ -34,14 +34,17 @@ static void release(void *context, void *memory)
 
 
 static const char first[] =
+	"struct Pair { int left; int right; } Pair shared = { .left = 4, .right = 6 }; "
     "public int value() {\n    int oldValue = 35;\n    return oldValue;\n}\n"
     "export int main() {\n    int before = value();\n    return before + value();\n}\n";
 
 static const char second[] =
+	"struct Pair { int left; int right; } Pair shared = { .left = 4, .right = 6 }; "
     "public int value() {\n\n    int newValue = 7;\n    return newValue;\n}\n"
     "export int main() {\n    int before = value();\n    return before + value();\n}\n";
 
 static const char incompatible[] =
+	"struct Pair { int left; int right; } Pair shared = { .left = 4, .right = 6 }; "
     "public int value() {\n    return 7;\n}\n"
     "public int extra() => 9;\n"
     "export int main() {\n    int before = value();\n    return before + value() + extra();\n}\n";
@@ -98,6 +101,13 @@ int main(int argc, char **argv)
     if (stop.status != CampOperationStatus_OK || stop.reason != CampDebugStopReason_BREAKPOINT
         || stop.identifier == 0 || stop.generation != 1)
         return 7;
+    CampDebugExpressionResult evaluated;
+    const char aggregate_expression[] = "shared";
+    if (CampDebugSession_evaluate(session, stop.identifier, 0, aggregate_expression, strlen(aggregate_expression),
+            &evaluated, &session_memory.methods) != CampOperationStatus_OK ||
+        evaluated.status != CampDebugEvaluationStatus_OK || evaluated.aggregate == 0)
+        return 24;
+    uint32_t old_aggregate = evaluated.aggregate;
     CampDebugProgram *bad = prepare(project, incompatible, 2, &document, &candidate_memory);
     if (bad == NULL)
         return 8;
@@ -120,6 +130,12 @@ int main(int argc, char **argv)
             changed.previousGeneration, changed.generation, changed.issueCount);
         return 11;
     }
+    CampDebugValueInfo old_value;
+    uint32_t child = 0;
+    char name[64], type[64];
+    if (CampDebugSession_readEvaluatedPath(session, stop.identifier, old_aggregate, &child, 1,
+            name, sizeof name, type, sizeof type, &old_value, &session_memory.methods) != CampOperationStatus_NOT_FOUND)
+        return 25;
     CampDebugReplacement again = CampDebugSession_replaceCode(session, candidate, issues, 8);
     CampDebugProgram_destroy(candidate);
     CampProject_destroy(project);
@@ -135,7 +151,6 @@ int main(int argc, char **argv)
     if (CampDebugSession_readFrames(session, stop.identifier, 0, frames, 4, &count, &total, &session_memory.methods)
         != CampOperationStatus_OK || count != 2 || frames[0].generation != 1 || frames[0].line != 3)
         return 13;
-    CampDebugExpressionResult evaluated;
     const char old_expression[] = "oldValue + 1";
     if (CampDebugSession_evaluate(session, stop.identifier, 0, old_expression, strlen(old_expression),
             &evaluated, &session_memory.methods) != CampOperationStatus_OK ||
