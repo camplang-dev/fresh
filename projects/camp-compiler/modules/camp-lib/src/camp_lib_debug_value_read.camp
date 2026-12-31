@@ -10,6 +10,8 @@ export struct DebugValueInfo
 	nuint nameLength;
 	nuint typeLength;
 	bool hasText;
+	/// The preview is a character array and should be displayed in quotes.
+	bool textQuoted;
 	bool textTruncated;
 	nuint textLength;
 	ulong textUnits;
@@ -69,6 +71,7 @@ internal struct ProjectDebugValueReader
 	ulong memoryBase;
 	SemanticTypeId delegateReceiver;
 	ulong delegateContext;
+	const ProjectDebugVariable* sourceVariable;
 
 	internal Wstn::WirRuntimeInspectionStatus copyObject(const ProjectDebugVariable* variable, byte[] destination,
 		out nuint written, out nuint total, nuint from = 0, within allocator)
@@ -567,6 +570,124 @@ void appendProjectDebugMapCharacter(List<char>* text, uint code)
 	text.add('\'');
 }
 
+// Returns the number of bytes in one source character unit, or zero for a non-character type.
+uint projectDebugCharacterWidth(const ProjectDebugValueMetadata* metadata, SemanticTypeId id)
+{
+	const ProjectDebugType* element = projectDebugRepresentation(metadata, id);
+	if (element == null) return 0;
+	const char[] name = element.spelling;
+	if (name.compareTo("char") == 0 || name.compareTo("achar") == 0) return 1;
+	if (name.compareTo("wchar") == 0) return 2;
+	if (name.compareTo("uchar") == 0) return 4;
+	return 0;
+}
+
+// Reads an array unit from a view's target or a fixed array's captured object.
+bool readProjectDebugCharacterUnit(ProjectDebugValueReader* reader, ulong address, ulong offset, uint width,
+	out uint unit, within allocator)
+{
+	unit = 0;
+	fixed byte[4] raw;
+	if (address != 0)
+	{
+		if (offset > ulong.MAX - address || reader.execution.copyPointeeBytes(reader.stop, address + offset, raw[..width])
+			!= Wstn::WirRuntimeInspectionStatus.OK)
+			return false;
+	}
+	else if (offset >= reader.byteOffset && offset - reader.byteOffset <= reader.bytes.length
+		&& width <= reader.bytes.length - (offset - reader.byteOffset))
+		reader.bytes[(nuint)(offset - reader.byteOffset)..(nuint)(offset - reader.byteOffset) + width].copyTo<byte>(raw[..width]);
+	else if (reader.memoryBase != 0)
+	{
+		if (offset > ulong.MAX - reader.memoryBase
+			|| reader.execution.copyPointeeBytes(reader.stop, reader.memoryBase + offset, raw[..width])
+				!= Wstn::WirRuntimeInspectionStatus.OK)
+			return false;
+	}
+	else if (reader.sourceVariable != null && offset <= nuint.MAX)
+	{
+		nuint written;
+		nuint total;
+		Wstn::WirRuntimeInspectionStatus status = reader.copyObject(reader.sourceVariable, raw[..width],
+			out written, out total, (nuint)offset);
+		if ((status != Wstn::WirRuntimeInspectionStatus.OK && status != Wstn::WirRuntimeInspectionStatus.INCOMPLETE)
+			|| written != width)
+			return false;
+	}
+	else
+		return false;
+	for (uint index = 0; index < width; index++) unit |= (uint)raw[index] << (8 * index);
+	return true;
+}
+
+// Copies a counted character view, or a zero-terminated preview of a fixed buffer. Expansion remains independent.
+bool captureProjectDebugCharacterArray(ProjectDebugValueReader* reader, ulong address, ulong offset, ulong length,
+	uint width, bool fixedBuffer, DebugValueInfo* value, within allocator)
+{
+	if (width == 0 || length > ulong.MAX / width || offset > ulong.MAX - length * width
+		|| (!fixedBuffer && length != 0 && address == 0))
+		return false;
+	value.textUnits = fixedBuffer ? 0 : length;
+	ulong index = 0;
+	while (index < length)
+	{
+		uint unit;
+		if (!readProjectDebugCharacterUnit(reader, address, offset + index * width, width, out unit))
+			return false;
+		if (fixedBuffer && unit == 0)
+			break;
+		if (width == 1 && unit >= 0x80)
+		{
+			uint count = unit >= 0xC2 && unit <= 0xDF ? 2 : unit >= 0xE0 && unit <= 0xEF ? 3
+				: unit >= 0xF0 && unit <= 0xF4 ? 4 : 0;
+			if (count == 0 || count > length - index)
+				return false;
+			fixed byte[4] encoded;
+			encoded[0] = (byte)unit;
+			for (uint part = 1; part < count; part++)
+			{
+				uint next;
+				if (!readProjectDebugCharacterUnit(reader, address, offset + index + part, 1, out next)
+					|| next < 0x80 || next > 0xBF)
+					return false;
+				encoded[part] = (byte)next;
+			}
+			if ((unit == 0xE0 && encoded[1] < 0xA0) || (unit == 0xED && encoded[1] >= 0xA0)
+				|| (unit == 0xF0 && encoded[1] < 0x90) || (unit == 0xF4 && encoded[1] >= 0x90))
+				return false;
+			if (count > value.text.length - value.textLength) value.textTruncated = true;
+			else if (!value.textTruncated)
+				for (uint part = 0; part < count; part++) value.text[value.textLength++] = (char)encoded[part];
+			index += count;
+		}
+		else
+		{
+			index++;
+			if (width == 2 && unit >= 0xD800 && unit < 0xDC00)
+			{
+				uint low = 0;
+				if (index < length && !readProjectDebugCharacterUnit(reader, address, offset + index * width, width, out low))
+					return false;
+				if (low >= 0xDC00 && low < 0xE000)
+				{
+					index++;
+					unit = 0x10000 + ((unit - 0xD800) << 10) + low - 0xDC00;
+				}
+				else unit = 0xFFFD;
+			}
+			else if ((unit >= 0xD800 && unit < 0xE000) || unit > 0x10FFFF)
+				unit = 0xFFFD;
+			appendProjectDebugCodepoint(value, unit);
+		}
+		if (value.textTruncated && !fixedBuffer)
+			break;
+	}
+	if (fixedBuffer) value.textUnits = index;
+	value.hasText = true;
+	value.textQuoted = true;
+	return true;
+}
+
 // Reads terminated text only through the runtime's bounded inspection operation. The preview is UTF-8;
 // the full length counts the source's UTF-8 or UTF-16 code units.
 bool captureProjectDebugText(ProjectDebugValueReader* reader, ulong address, bool wide, DebugValueInfo* value, within allocator)
@@ -751,6 +872,7 @@ internal OperationStatus describeProjectDebugValue(ProjectDebugValueReader* read
 		{
 			ProjectDebugValueReader local = *reader;
 			local.bytes = bytes[..written];
+			local.sourceVariable = variable;
 			node.size = total;
 			ProjectDebugValueNode selected = node;
 			for (nuint index = 0; index < path.length; index++)
@@ -1084,7 +1206,12 @@ internal OperationStatus describeCapturedProjectDebugValue(ProjectDebugValueRead
 			if (!active.view(node, out elements, out length) || (length != 0 && elements == 0))
 				value.availability = DebugVariableAvailability.UNREADABLE;
 			else
+			{
 				value.childCount = length > uint.MAX ? uint.MAX : (uint)length;
+				uint width = projectDebugCharacterWidth(active.metadata, type.element);
+				if (width != 0 && !captureProjectDebugCharacterArray(&active, elements, 0, length, width, false, &value))
+					value.availability = DebugVariableAvailability.UNREADABLE;
+			}
 		}
 		else if (projectDebugMapType(&active, node.type) != null && active.scalar(node, out value.scalar)
 			&& value.scalar.kind == DebugScalarKind.POINTER && value.scalar.bits != 0)
@@ -1130,7 +1257,12 @@ internal OperationStatus describeCapturedProjectDebugValue(ProjectDebugValueRead
 			}
 		}
 		else if (type.kind == SemanticTypeKind.FIXED_ARRAY)
+		{
 			value.childCount = type.elementCount;
+			uint width = projectDebugCharacterWidth(active.metadata, type.element);
+			if (width != 0 && !captureProjectDebugCharacterArray(&active, 0, node.offset, type.elementCount, width, true, &value))
+				value.availability = DebugVariableAvailability.UNREADABLE;
+		}
 		else if (canonical != null && (type.kind == SemanticTypeKind.STRUCT || type.kind == SemanticTypeKind.GENERIC_INSTANCE))
 			value.childCount = canonical.fieldCount;
 		if (value.childCount == 0 && !value.hasText && !value.hasScalar
