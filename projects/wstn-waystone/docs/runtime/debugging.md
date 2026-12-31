@@ -26,6 +26,17 @@ stop, so every view from it then answers `STALE_STOP`. Closing the execution
 instead releases the frames the same way. A cancellation, a deadline and the
 instruction and frame limits are not traps in this sense and end the run at once.
 
+## Null pointers
+
+In a debug run, an interpreted read, write, field access, copy, fill or atomic
+through a pointer below address `0x10000` traps before it happens, with the
+reason "the program read or wrote through a null pointer". That range holds a
+null pointer and every field or element within 64 KB of one. It is an ordinary
+comparison, so it works where such an address could be read, as in a browser.
+A normal run doesn't make it: there the same access is a memory fault. Native
+code isn't checked, so a null pointer passed to a native function faults in
+that function.
+
 ## Debugging across modules
 
 An execution created from a linked program (`WirRuntimeProgram.createExecution(index)`) debugs every module of the

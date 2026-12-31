@@ -90,7 +90,8 @@ result or first configured stop. It reports the numeric stop reason, function
 and instruction, source-file identity with line and column, and a trap code when
 one occurred. The callable result retains the same debugger data. This is not an
 interactive production debugger: native imports cannot be paused while
-executing, WIR execution is not sandboxed, and a memory fault ends the process.
+executing, WIR execution is not sandboxed, and a memory fault ends the process. An
+access through a null pointer is the exception: it stops the program as a trap.
 `run` and `debug` interpret only the host target; `--target` naming any other
 target is a diagnostic.
 

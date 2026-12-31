@@ -28,6 +28,11 @@ wants checks emits them in its WIR.
 An explicit `TRAP` instruction is still reported as a trap result. A memory
 fault is never converted into a trap.
 
+A debug session has one check that a normal run doesn't make. An interpreted
+access through a pointer below address `0x10000`, which is a null pointer or a
+field or element reached from one, traps before it happens and leaves the
+program's frames readable. See [Debugging](debugging.md).
+
 A library function called by interpreted WIR runs in the Waystone host process
 with that process's full authority. It can access the file system, console,
 network, environment, devices, process state, and any other service available to

@@ -19,7 +19,8 @@ Every call returns `WirRuntimeResult`. `stopReason` distinguishes normal
 completion, cancellation, deadline expiry, instruction/frame limits,
 explicit traps and other ordinary interpreter traps, and `BUSY` when another
 segment owns the loaded module's single mutable interpreter context. There is no
-allocation limit and no memory-error trap: a memory fault ends the process. A
+allocation limit and no memory-error trap: a memory fault ends the process, and
+only a debug session traps a [null pointer access](debugging.md) before it faults. A
 stopped result also retains its instruction
 count, active frame depth, and function/instruction
 location in `trap`; callers can inspect those fields without re-running the
