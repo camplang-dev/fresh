@@ -12,11 +12,59 @@ if (-not (Test-Path -LiteralPath $Adapter -PathType Leaf)) { [Console]::Error.Wr
 
 $work = Join-Path $repoRoot 'tmp/smoke-dap'
 if (Test-Path -LiteralPath $work) { Remove-Item -Recurse -Force -LiteralPath $work }
-New-Item -ItemType Directory -Force -Path (Join-Path $work 'project') | Out-Null
+New-Item -ItemType Directory -Force -Path (Join-Path $work 'project/lib') | Out-Null
 $project = Join-Path $work 'project'
 $source = Join-Path $project 'main.camp'
-[IO.File]::WriteAllText((Join-Path $project 'app.campbuild'), "--artifact exec`n--name app`n--nostdlib`nmain.camp`n")
-[IO.File]::WriteAllText($source, "namespace App;`n`nint add(int a, int b)`n{`n`tint sum = a + b;`n`treturn sum;`n}`n`nexport int main()`n{`n`tint x = 4;`n`tint y = add(x, 5);`n`treturn y;`n}`n")
+[IO.File]::WriteAllText((Join-Path $project 'app.campbuild'), "--artifact exec`n--name app`n--nostdlib`n--project-reference lib/lib.campbuild:static`nmain.camp`n")
+[IO.File]::WriteAllText((Join-Path $project 'lib/lib.campbuild'), @'
+--artifact static
+--name leaf
+--nostdlib
+--import{OS_WINDOWS} natlib=kernel32
+--import{SYSABI_DARWIN} natlib=System
+"--import{!OS_WINDOWS && !SYSABI_DARWIN}" natlib=c
+lib.camp
+'@)
+[IO.File]::WriteAllText((Join-Path $project 'lib/lib.camp'), @'
+namespace Leaf;
+requires (!OS_WINDOWS)
+@import("natlib") @symbol("read") extern nint readInput(int fd, void* data, nuint size);
+requires (OS_WINDOWS)
+@import("natlib") @symbol("GetStdHandle") extern void* getInput(uint kind);
+requires (OS_WINDOWS)
+@import("natlib") @symbol("ReadFile") extern int readInputWindows(void* file, void* data, uint size, out uint count, void* overlapped);
+export int readOne()
+{
+    fixed char[1] data = default;
+    if (configured(OS_WINDOWS))
+    {
+        uint count = 0;
+        if (readInputWindows(getInput(4294967286), &data[0], 1, out count, null) == 0 || count != 1)
+            return -1;
+    }
+    else if (readInput(0, &data[0], 1) != 1)
+        return -1;
+    return (int)data[0];
+}
+'@)
+[IO.File]::WriteAllText((Join-Path $project 'input.txt'), 'K')
+[IO.File]::WriteAllText($source, @'
+namespace App;
+
+int add(int a, int b)
+{
+    int sum = a + b;
+    return sum;
+}
+
+export int main(string[] args)
+{
+    if (args.length != 3 || args[1][0] != 'a' || args[2][0] != 'z' || Leaf::readOne() != 'K') return 29;
+    int x = 4;
+    int y = add(x, 5);
+    return y;
+}
+'@)
 
 $info = New-Object Diagnostics.ProcessStartInfo
 $info.FileName = $Adapter
@@ -78,7 +126,7 @@ function Get-Answer([string] $Command, $Arguments) {
 try {
 	$capabilities = Get-Answer 'initialize' @{ adapterID = 'camp' }
 	if (-not $capabilities.supportsConfigurationDoneRequest) { throw 'smoke-dap: initialize did not advertise configurationDone' }
-	$null = Get-Answer 'launch' @{ project = (Join-Path $project 'app.campbuild') }
+	$null = Get-Answer 'launch' @{ project = (Join-Path $project 'app.campbuild'); cwd = $project; args = @('alpha', 'zulu'); inputFile = 'input.txt' }
 	$null = Read-Until { param($m) $m.event -eq 'initialized' }
 	$set = Get-Answer 'setBreakpoints' @{ source = @{ path = $source }; breakpoints = @(@{ line = 6 }) }
 	if (-not $set.breakpoints[0].verified) { throw 'smoke-dap: the breakpoint was not verified' }
@@ -95,6 +143,13 @@ try {
 	$null = Get-Answer 'continue' @{ threadId = 1 }
 	$exited = Read-Until { param($m) $m.event -eq 'exited' }
 	if ($exited.body.exitCode -ne 9) { throw "smoke-dap: the program exited with $($exited.body.exitCode)" }
+	$null = Read-Until { param($m) $m.event -eq 'terminated' }
+	$null = Get-Answer 'restart' $null
+	$stopped = Read-Until { param($m) $m.event -eq 'stopped' }
+	if ($stopped.body.reason -ne 'breakpoint') { throw "smoke-dap: restart stopped for $($stopped.body.reason)" }
+	$null = Get-Answer 'continue' @{ threadId = 1 }
+	$exited = Read-Until { param($m) $m.event -eq 'exited' }
+	if ($exited.body.exitCode -ne 9) { throw "smoke-dap: restarted program exited with $($exited.body.exitCode)" }
 	$null = Read-Until { param($m) $m.event -eq 'terminated' }
 	$null = Get-Answer 'disconnect' $null
 	if (-not $process.WaitForExit(20000)) { $process.Kill(); throw 'smoke-dap: the adapter did not end after disconnect' }

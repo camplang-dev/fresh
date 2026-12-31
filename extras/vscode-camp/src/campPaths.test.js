@@ -62,30 +62,28 @@ test("finds nearest campbuild and builds launch config", () => {
   const fsImpl = fakeFs([source, project], ["/", "/work", "/work/app", "/work/app/src"]);
   assert.strictEqual(findNearestCampBuild(source, fsImpl, path), project);
 
-  assert.deepStrictEqual(createDebugConfiguration(source, "camp", "lldb", fsImpl, path), {
+  assert.deepStrictEqual(createDebugConfiguration(source, "camp", fsImpl, path), {
     name: "Debug Camp",
     type: "camp",
     request: "launch",
     project,
     cwd: "/work/app",
     args: [],
-    stopOnEntry: false,
-    backend: "lldb"
+    stopOnEntry: false
   });
 });
 
 test("falls back to active camp file when no campbuild exists", () => {
   const source = "/work/tool/main.camp";
   const fsImpl = fakeFs([source], ["/", "/work", "/work/tool"]);
-  assert.deepStrictEqual(createDebugConfiguration(source, "camp", "auto", fsImpl, path), {
+  assert.deepStrictEqual(createDebugConfiguration(source, "camp", fsImpl, path), {
     name: "Debug Camp",
     type: "camp",
     request: "launch",
     project: source,
     cwd: "/work/tool",
     args: [],
-    stopOnEntry: false,
-    backend: "auto"
+    stopOnEntry: false
   });
 });
 
@@ -105,7 +103,7 @@ test("normalizes LSP test command arguments and builds test debug config", () =>
     sourceline: 12
   });
 
-  assert.deepStrictEqual(createTestDebugConfiguration(argument, "gdb"), {
+  assert.deepStrictEqual(createTestDebugConfiguration(argument), {
     name: "Debug Camp Test Tests::validCase",
     type: "camp",
     request: "launch",
@@ -113,7 +111,6 @@ test("normalizes LSP test command arguments and builds test debug config", () =>
     cwd: "/work/app",
     args: [],
     stopOnEntry: false,
-    backend: "gdb",
     testFilter: "Tests::validCase"
   });
 });

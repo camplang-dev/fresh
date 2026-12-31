@@ -63,46 +63,7 @@ You can override this with:
 }
 ```
 
-Native debug sessions require the platform debugger:
-
-- macOS: LLDB, normally installed with Xcode Command Line Tools.
-- Linux: GDB.
-- Windows: CDB from Debugging Tools for Windows.
-
-On macOS, use:
-
-```json
-{
-  "camp.debug.nativeBackend": "lldb"
-}
-```
-
-On Linux, use `"gdb"`. On Windows, use `"cdb"`. `"auto"` selects the platform
-default backend.
-
-To install CDB on Windows from PowerShell, use the official Windows SDK installer
-and request only Debugging Tools for Windows:
-
-```powershell
-$installer = "$env:TEMP\winsdksetup.exe"
-Invoke-WebRequest "https://go.microsoft.com/fwlink/?linkid=2196241" -OutFile $installer
-Start-Process $installer -Wait -ArgumentList "/features OptionId.WindowsDesktopDebuggers /quiet /norestart"
-```
-
-Verify installation:
-
-```powershell
-Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\Debuggers" -Recurse -Filter cdb.exe
-```
-
-`camp-dap` searches the Windows Kits debugger folder directly. Adding CDB to
-`PATH` is optional, but useful for manual checks:
-
-```powershell
-setx PATH "$env:PATH;C:\Program Files (x86)\Windows Kits\10\Debuggers\x64"
-where cdb
-cdb -version
-```
+The adapter runs the program in Camp’s interpreter; no separate debugger is needed.
 
 ## Install From Source
 
@@ -309,17 +270,20 @@ A typical launch configuration is:
   "request": "launch",
   "project": "${workspaceFolder}/app.campbuild",
   "cwd": "${workspaceFolder}",
-  "args": [],
-  "stopOnEntry": false,
-  "backend": "lldb"
+  "args": ["example"],
+  "inputFile": "${workspaceFolder}/input.txt",
+  "stopOnEntry": false
 }
 ```
 
-The debug adapter builds with Camp debug metadata and uses LLDB on macOS, GDB on
-Linux, or CDB on Windows. Breakpoints, basic stepping, stack frames, and simple
-scalar locals/parameters are supported. Expression evaluation is intentionally
-narrow: simple mapped local and parameter names work, while arbitrary Camp
-expressions return a clear unsupported result.
+The `args` array supplies the program arguments. `inputFile` is optional; when
+present, the program reads standard input from that file. A relative input path
+is resolved against `cwd`. Without it, standard input is empty. Restarting
+reuses the arguments and opens the input file from the beginning.
+
+The debug adapter builds with Camp debug metadata and runs the program in the
+interpreter. Breakpoints, stepping, stack frames, variables and expression
+evaluation are available.
 
 `Debug Current Test` builds and launches the generated Camp test harness rather
 than the production executable, then selects one test by exact manifest ID.

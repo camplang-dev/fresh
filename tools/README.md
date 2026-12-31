@@ -154,7 +154,7 @@ Debug output stays under `projects/*/bin`; `bin/` and `lib/std/std.wir` below th
   in the ignored directory above.
 - `smoke-dap.sh [PATH]` (`smoke-dap.ps1 -Adapter PATH`) drives a `camp-dap` executable over real pipes: initialize, launch a
   small project, set a breakpoint, run to it, read the stack, the locals and an evaluation, continue to the program's exit,
-  disconnect, exit code 0 (scratch folder `tmp/smoke-dap`). With no argument it tests `bin/camp-dap`. `build-release`
+  restart with the same arguments and input file, disconnect, exit code 0 (scratch folder `tmp/smoke-dap`). With no argument it tests `bin/camp-dap`. `build-release`
   builds the Release `camp-dap`, runs this on the staged copy, and installs it as `bin/camp-dap` only when it passes. The
   `.sh` needs `python3`.
 

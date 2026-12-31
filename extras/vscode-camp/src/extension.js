@@ -191,10 +191,6 @@ function getDebugAdapterPath() {
   return deriveDebugAdapterPath(vscode.workspace.getConfiguration("camp").get("debugAdapter.path"), getServerPath());
 }
 
-function getNativeDebugBackend() {
-  return vscode.workspace.getConfiguration("camp").get("debug.nativeBackend") || "auto";
-}
-
 function updateStatusItems(editor) {
   const show = editor && (editor.document.languageId === "camp" || editor.document.languageId === "campbuild");
   if (show) {
@@ -680,7 +676,7 @@ async function debugCurrentProject() {
   }
 
   const documentPath = editor.document.uri.fsPath;
-  const configuration = createDebugConfiguration(documentPath, editor.document.languageId, getNativeDebugBackend());
+  const configuration = createDebugConfiguration(documentPath, editor.document.languageId);
   const workspaceFolder = vscode.workspace.getWorkspaceFolder(editor.document.uri);
   await vscode.debug.startDebugging(workspaceFolder, configuration);
 }
@@ -914,7 +910,7 @@ async function debugCampTest(argument) {
   if (editor && editor.document.isDirty) {
     await editor.document.save();
   }
-  const configuration = createTestDebugConfiguration(normalized, getNativeDebugBackend());
+  const configuration = createTestDebugConfiguration(normalized);
   const workspaceFolder = editor ? vscode.workspace.getWorkspaceFolder(editor.document.uri) : undefined;
   await vscode.debug.startDebugging(workspaceFolder, configuration);
 }
@@ -950,9 +946,6 @@ class CampDebugConfigurationProvider {
     if (!config.name) {
       config.name = "Debug Camp";
     }
-    if (!config.backend) {
-      config.backend = getNativeDebugBackend();
-    }
     if (!config.args) {
       config.args = [];
     }
@@ -962,7 +955,7 @@ class CampDebugConfigurationProvider {
     if (!config.project) {
       const editor = vscode.window.activeTextEditor;
       if (editor && (editor.document.languageId === "camp" || editor.document.languageId === "campbuild")) {
-        const generated = createDebugConfiguration(editor.document.uri.fsPath, editor.document.languageId, config.backend);
+        const generated = createDebugConfiguration(editor.document.uri.fsPath, editor.document.languageId);
         config.project = generated.project;
         config.cwd = config.cwd || generated.cwd;
       } else if (folder) {

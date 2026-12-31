@@ -53,7 +53,7 @@ function findNearestCampBuild(filePath, fsImpl = fs, pathImpl = path) {
   }
 }
 
-function createDebugConfiguration(documentPath, languageId, nativeBackend, fsImpl = fs, pathImpl = path) {
+function createDebugConfiguration(documentPath, languageId, fsImpl = fs, pathImpl = path) {
   const projectPath = languageId === "campbuild"
     ? documentPath
     : findNearestCampBuild(documentPath, fsImpl, pathImpl);
@@ -68,8 +68,7 @@ function createDebugConfiguration(documentPath, languageId, nativeBackend, fsImp
     project: targetPath,
     cwd,
     args: [],
-    stopOnEntry: false,
-    backend: nativeBackend || "auto"
+    stopOnEntry: false
   };
 }
 
@@ -83,7 +82,7 @@ function normalizeTestCommandArgument(argument = {}) {
   };
 }
 
-function createTestDebugConfiguration(argument, nativeBackend) {
+function createTestDebugConfiguration(argument) {
   const normalized = normalizeTestCommandArgument(argument);
   return {
     name: normalized.filter ? `Debug Camp Test ${normalized.filter}` : "Debug Camp Test",
@@ -93,7 +92,6 @@ function createTestDebugConfiguration(argument, nativeBackend) {
     cwd: normalized.cwd || path.dirname(normalized.project),
     args: [],
     stopOnEntry: false,
-    backend: nativeBackend || "auto",
     testFilter: normalized.filter
   };
 }

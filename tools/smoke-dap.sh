@@ -16,9 +16,33 @@ command -v python3 > /dev/null || { echo "smoke-dap: python3 is needed to drive 
 
 work="$repo_root/tmp/smoke-dap"
 rm -rf "$work"
-mkdir -p "$work/project"
-printf -- '--artifact exec\n--name app\n--nostdlib\nmain.camp\n' > "$work/project/app.campbuild"
-printf 'namespace App;\n\nint add(int a, int b)\n{\n\tint sum = a + b;\n\treturn sum;\n}\n\nexport int main()\n{\n\tint x = 4;\n\tint y = add(x, 5);\n\treturn y;\n}\n' > "$work/project/main.camp"
+mkdir -p "$work/project/lib"
+printf -- '--artifact exec\n--name app\n--nostdlib\n--project-reference lib/lib.campbuild:static\nmain.camp\n' > "$work/project/app.campbuild"
+printf -- '--artifact static\n--name leaf\n--nostdlib\n--import{OS_WINDOWS} natlib=kernel32\n--import{SYSABI_DARWIN} natlib=System\n"--import{!OS_WINDOWS && !SYSABI_DARWIN}" natlib=c\nlib.camp\n' > "$work/project/lib/lib.campbuild"
+cat > "$work/project/lib/lib.camp" <<'CAMP'
+namespace Leaf;
+requires (!OS_WINDOWS)
+@import("natlib") @symbol("read") extern nint readInput(int fd, void* data, nuint size);
+requires (OS_WINDOWS)
+@import("natlib") @symbol("GetStdHandle") extern void* getInput(uint kind);
+requires (OS_WINDOWS)
+@import("natlib") @symbol("ReadFile") extern int readInputWindows(void* file, void* data, uint size, out uint count, void* overlapped);
+export int readOne()
+{
+    fixed char[1] data = default;
+    if (configured(OS_WINDOWS))
+    {
+        uint count = 0;
+        if (readInputWindows(getInput(4294967286), &data[0], 1, out count, null) == 0 || count != 1)
+            return -1;
+    }
+    else if (readInput(0, &data[0], 1) != 1)
+        return -1;
+    return (int)data[0];
+}
+CAMP
+printf 'K' > "$work/project/input.txt"
+printf 'namespace App;\n\nint add(int a, int b)\n{\n\tint sum = a + b;\n\treturn sum;\n}\n\nexport int main(string[] args)\n{\n\tif (args.length != 3 || args[1][0] != '\''a'\'' || args[2][0] != '\''z'\'' || Leaf::readOne() != '\''K'\'') return 29;\n\tint x = 4;\n\tint y = add(x, 5);\n\treturn y;\n}\n' > "$work/project/main.camp"
 
 python3 -I - "$adapter" "$work/project" << 'PY'
 import json, subprocess, sys, threading, time
@@ -61,9 +85,9 @@ def wait(match, seconds=60):
     deadline = time.time() + seconds
     while time.time() < deadline:
         with lock:
-            for message in messages:
+            for index, message in enumerate(messages):
                 if match(message):
-                    return message
+                    return messages.pop(index)
         time.sleep(0.05)
     print("smoke-dap: timed out waiting for a message; saw:", messages, file=sys.stderr)
     sys.exit(1)
@@ -76,7 +100,7 @@ def answer(command, arguments=None):
 
 capabilities = answer("initialize", {"adapterID": "camp"})
 assert capabilities.get("supportsConfigurationDoneRequest"), capabilities
-answer("launch", {"project": project + "/app.campbuild"})
+answer("launch", {"project": project + "/app.campbuild", "cwd": project, "args": ["alpha", "zulu"], "inputFile": "input.txt"})
 wait(lambda m: m.get("event") == "initialized")
 source = project + "/main.camp"
 set_result = answer("setBreakpoints", {"source": {"path": source}, "breakpoints": [{"line": 6}]})
@@ -91,6 +115,13 @@ variables = answer("variables", {"variablesReference": scopes[0]["variablesRefer
 assert any(v["name"] == "sum" and v["value"] == "9" for v in variables), variables
 result = answer("evaluate", {"expression": "sum + 1", "frameId": frames[0]["id"]})
 assert result["result"] == "10", result
+answer("continue", {"threadId": 1})
+exited = wait(lambda m: m.get("event") == "exited")
+assert exited["body"]["exitCode"] == 9, exited
+wait(lambda m: m.get("event") == "terminated")
+answer("restart")
+stopped = wait(lambda m: m.get("event") == "stopped")
+assert stopped["body"]["reason"] == "breakpoint", stopped
 answer("continue", {"threadId": 1})
 exited = wait(lambda m: m.get("event") == "exited")
 assert exited["body"]["exitCode"] == 9, exited
