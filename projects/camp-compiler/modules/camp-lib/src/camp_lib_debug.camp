@@ -296,6 +296,7 @@ export escaped class DebugSession
 	Table<DebugGeneration> generations;
 	Table<DebugSourceBreakpoint> breakpoints;
 	Table<ProjectDebugBreakpointPolicy> breakpointPolicies;
+	List<char>* breakpointLog;
 	Table<ProjectDebugExpressionValue> evaluatedValues;
 	bool collectionLayoutChecked;
 	ProjectDebugCollectionLayout collectionLayout;
@@ -329,8 +330,9 @@ export escaped class DebugSession
 			this.generations.release();
 			this.breakpoints.release();
 			for (uint index = 0; index < this.breakpointPolicies.count; index++)
-				delete this.breakpointPolicies.items[index].condition;
+				releaseProjectDebugBreakpointPolicy(&this.breakpointPolicies.items[index]);
 			this.breakpointPolicies.release();
+			delete this.breakpointLog;
 			this.clearEvaluatedValues();
 			this.evaluatedValues.release();
 		}
@@ -681,16 +683,32 @@ export escaped class DebugSession
 		for (uint index = 0; index < this.breakpointPolicies.count; index++)
 			if (this.breakpointPolicies.items[index].identifier == identifier)
 			{
-				within (this.allocator) delete this.breakpointPolicies.items[index].condition;
+				within (this.allocator) releaseProjectDebugBreakpointPolicy(&this.breakpointPolicies.items[index]);
 				this.breakpointPolicies.items[index] = this.breakpointPolicies.items[--this.breakpointPolicies.count];
 				return;
 			}
 	}
 
+	/// Reads an evaluation problem recorded when a configured breakpoint was hit.
+	export bool readBreakpointProblem(this, uint identifier, out DebugEvaluationStatus problem)
+	{
+		problem = DebugEvaluationStatus.OK;
+		if (!this.tryEnter())
+			return false;
+		finally this.leave();
+		for (uint index = 0; index < this.breakpointPolicies.count; index++)
+			if (this.breakpointPolicies.items[index].identifier == identifier)
+			{
+				problem = this.breakpointPolicies.items[index].problem;
+				return true;
+			}
+		return false;
+	}
+
 	/// Prepares the condition and hit threshold for a source breakpoint.
 	/// @remarks A zero hit threshold stops on the first matching hit. A condition is parsed once here.
 	export OperationStatus configureBreakpoint(this, uint identifier, const char[] condition, uint hitTarget,
-		out DebugEvaluationStatus problem)
+		bool logPoint, const char[] logMessage, out DebugEvaluationStatus problem)
 	{
 		problem = DebugEvaluationStatus.OK;
 		if (!this.tryEnter())
@@ -702,21 +720,22 @@ export escaped class DebugSession
 				found = true;
 		if (!found)
 			return NOT_FOUND;
-		DebugPreparedExpression* prepared = null;
+		ProjectDebugBreakpointPolicy policy = { .identifier = identifier, .hitTarget = hitTarget, .logPoint = logPoint };
+		bool adopted = false;
+		finally if (!adopted) within (this.allocator) releaseProjectDebugBreakpointPolicy(&policy);
 		if (condition.length != 0)
 		{
-			prepared = within (this.allocator) prepareDebugExpression(condition, out problem);
-			if (prepared == null)
+			policy.condition = within (this.allocator) prepareDebugExpression(condition, out problem);
+			if (policy.condition == null)
 				return problem == DebugEvaluationStatus.LIMIT ? RESOURCE_LIMIT : INVALID_ARGUMENT;
 		}
+		if (logPoint && !within (this.allocator) prepareProjectDebugBreakpointLog(&policy, logMessage, out problem))
+			return problem == DebugEvaluationStatus.LIMIT ? RESOURCE_LIMIT : INVALID_ARGUMENT;
 		if (!within (this.allocator) this.breakpointPolicies.reserve(1))
-		{
-			within (this.allocator) delete prepared;
 			return RESOURCE_LIMIT;
-		}
 		this.removeBreakpointPolicy(identifier);
-		this.breakpointPolicies.items[this.breakpointPolicies.count++] = {
-			identifier, (escaped DebugPreparedExpression*)prepared, hitTarget, 0, DebugEvaluationStatus.OK };
+		this.breakpointPolicies.items[this.breakpointPolicies.count++] = (escaped ProjectDebugBreakpointPolicy)policy;
+		adopted = true;
 		return OK;
 	}
 
@@ -796,10 +815,81 @@ export escaped class DebugSession
 			if (matches && policy.hits != uint.MAX)
 				policy.hits++;
 			if (matches && (policy.hitTarget == 0 || policy.hits >= policy.hitTarget))
-				break;
+			{
+				if (!policy.logPoint)
+					break;
+				if (!this.appendBreakpointLog(policy, event.identifier))
+					break;
+			}
 			event = this.runSegment(sourceStep ? action : DebugAdvance.CONTINUE, false, writer, sourceStep);
 		}
 		return event;
+	}
+
+	bool appendBreakpointLog(ProjectDebugBreakpointPolicy* policy, uint stop, within allocator)
+	{
+		List<char>* message = new List<char>() finally delete;
+		if (message == null)
+		{
+			policy.problem = DebugEvaluationStatus.LIMIT;
+			return false;
+		}
+		for (uint index = 0; index < policy.logParts.count; index++)
+		{
+			ProjectDebugBreakpointLogPart part = policy.logParts.items[index];
+			message.addRange(part.literal);
+			if (part.expression == null)
+				continue;
+			DebugExpressionResult result;
+			OperationStatus status = this.evaluateParsed(stop, 0, part.expression.parsed, true, out result);
+			policy.problem = status != OK ? DebugEvaluationStatus.UNREADABLE : result.status;
+			if (policy.problem != DebugEvaluationStatus.OK)
+				return false;
+			writeProjectDebugBreakpointScalar(message.CharWriter, result.value);
+		}
+		message.add('\n');
+		if (message.getLength() == 0)
+		{
+			policy.problem = DebugEvaluationStatus.LIMIT;
+			return false;
+		}
+		if (this.breakpointLog == null)
+			this.breakpointLog = within (this.allocator) new List<char>();
+		if (this.breakpointLog == null)
+		{
+			policy.problem = DebugEvaluationStatus.LIMIT;
+			return false;
+		}
+		nuint before = this.breakpointLog.getLength();
+		const char[] fragment = { .elements = message.getAddressOf(0), .length = message.getLength() };
+		this.breakpointLog.addRange(fragment);
+		if (this.breakpointLog.getLength() - before != message.getLength())
+		{
+			policy.problem = DebugEvaluationStatus.LIMIT;
+			return false;
+		}
+		return true;
+	}
+
+	/// Copies and clears logpoint output accumulated by the last run segment.
+	export OperationStatus takeBreakpointLog(this, char[] destination, out nuint required)
+	{
+		required = 0;
+		if (!this.tryEnter())
+			return BUSY;
+		finally this.leave();
+		if (this.breakpointLog == null)
+			return OK;
+		required = this.breakpointLog.getLength();
+		if (destination.length < required)
+			return BUFFER_TOO_SMALL;
+		if (required != 0)
+		{
+			const char[] text = { .elements = this.breakpointLog.getAddressOf(0), .length = required };
+			text.copyTo<char>(destination[..required]);
+		}
+		this.breakpointLog.clear();
+		return OK;
 	}
 
 	DebugStop runSegment(DebugAdvance action, bool stopAtEntry, CharWriter writer, bool sourceStep = false,
