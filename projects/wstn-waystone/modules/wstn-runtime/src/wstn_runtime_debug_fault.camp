@@ -1,0 +1,167 @@
+namespace Wstn;
+
+/// Calls `segment` with `state` and returns true, or returns false when a memory fault stopped it.
+/// @remarks A host that wants such a fault to stop the program as a trap supplies one. It catches the fault by whatever its
+/// platform offers, for the length of the call; the runtime installs nothing. What catches it calls `owns` with `state`, on
+/// the thread that runs `segment`, and leaves `segment` only when `owns` returns true: the fault is then one of the
+/// program's. It leaves any other fault alone.
+public newtype WirRuntimeSegmentGuard: fn bool(fn void(void*) segment, fn bool(void*) owns, void* state);
+
+// One segment of a debug run under a guard.
+struct WirRuntimeGuardedSegment
+{
+	WirRuntimeModule* module;
+	WirRuntimeDebugController* debug;
+	WirRuntimeHost* host;
+	Allocator* allocator;
+}
+
+// Runs one segment of the debug run that [module] executes, under the host's guard when it has one.
+internal void runRuntimeDebugSegment(
+	WirRuntimeModule* module,
+	WirRuntimeDebugController* debug,
+	WirRuntimeHost* host,
+	within allocator)
+{
+	WirRuntimeGuardedSegment segment = { .module = module, .debug = debug, .host = host, .allocator = allocator };
+	debug.faultFrame = null;
+	debug.enteringCall = false;
+	debug.nativeCalls = 0;
+	debug.segmentBindings = default;
+	if (debug.guard == default)
+	{
+		executeRuntimeDebugSegment((void*)&segment);
+		return;
+	}
+	if (!debug.guard(executeRuntimeDebugSegment, ownsRuntimeFault, (void*)&segment))
+		within (allocator) recordRuntimeFault(module, debug);
+}
+
+void executeRuntimeDebugSegment(void* state)
+{
+	WirRuntimeGuardedSegment* segment = (WirRuntimeGuardedSegment*)state;
+	WirRuntimeModule* module = segment.module;
+	WirRuntimeDebugController* debug = segment.debug;
+	within (segment.allocator)
+	{
+		debug.finalValue = resumeRuntimeExecutionFrames(
+			&module.context,
+			module.image,
+			&module.bound,
+			module,
+			segment.host,
+			debug.frames,
+			&debug.frameCount,
+			debug.frameLimit,
+			&debug.runtimeResult,
+			debug);
+	}
+}
+
+// Whether the fault that stops a guarded segment is one of the program's: in native code that the program called, in an
+// instruction that reads or writes memory at an address of the program's, or in the copy of a structure argument. Any other
+// is the interpreter's own, and the host
+// lets it end the process. It only reads what is already in memory, as a fault handler has to.
+bool ownsRuntimeFault(void* state)
+{
+	WirRuntimeGuardedSegment* segment = (WirRuntimeGuardedSegment*)state;
+	WirRuntimeDebugController* debug = segment.debug;
+	return debug.nativeCalls != 0 || debug.enteringCall || isRuntimeMemoryInstruction(runtimeFaultOpcode(segment.module, debug));
+}
+
+// The operation of the instruction that the run is on, or zero when there is none.
+byte runtimeFaultOpcode(WirRuntimeModule* module, WirRuntimeDebugController* debug)
+{
+	WirRuntimeExecutionFrame* frame = debug.faultFrame;
+	if (frame == null)
+		return 0;
+	WirRuntimeModule* loaded = frame.owner != null ? frame.owner : module;
+	WirSectionView codeSection;
+	if (!runtimeCachedSection(&loaded.context, loaded.image, CODE, out codeSection))
+		return 0;
+	uint pc = loaded.context.activePc;
+	if (pc >= frame.function.codeCount)
+		return 0;
+	WirCodeView code = loaded.image.codeView(codeSection);
+	byte opcode = (byte)(code.instructionAt(frame.function.codeFirst + pc).raw() & (uint)0xFF);
+	byte wideCompact = runtimeWideCompactOpcode(opcode);
+	return wideCompact != 0 ? wideCompact : opcode;
+}
+
+// Whether an instruction reaches memory at an address that the program computes.
+bool isRuntimeMemoryInstruction(byte opcode)
+{
+	return opcode == (byte)WirOpcode.LOAD || opcode == (byte)WirOpcode.STORE
+		|| opcode == (byte)WirOpcode.LOAD_X || opcode == (byte)WirOpcode.STORE_X
+		|| opcode == (byte)WirOpcode.LOAD_FIELD || opcode == (byte)WirOpcode.STORE_FIELD
+		|| opcode == (byte)WirOpcode.OBJECT_COPY || opcode == (byte)WirOpcode.RET_OBJECT
+		|| opcode == (byte)WirOpcode.MEMCPY || opcode == (byte)WirOpcode.MEMMOVE || opcode == (byte)WirOpcode.MEMSET
+		|| isRuntimeAtomicInstruction(opcode) || opcode == (byte)WirOpcode.LOG
+		|| opcode == (byte)WirOpcode.CALL_INTRINSIC;
+}
+
+bool isRuntimeAtomicInstruction(byte opcode) =>
+	opcode == (byte)WirOpcode.ATOMIC_XCHG || opcode == (byte)WirOpcode.ATOMIC_CMPXCHG;
+
+// Stops the run as a trap where a memory fault left it. The frames stay readable; the program can't run on.
+void recordRuntimeFault(WirRuntimeModule* module, WirRuntimeDebugController* debug, within allocator)
+{
+	bool native = debug.nativeCalls != 0;
+	bool entering = debug.enteringCall;
+	byte opcode = entering ? (byte)0 : runtimeFaultOpcode(module, debug);
+	debug.enteringCall = false;
+	debug.nativeCalls = 0;
+	// The fault left the run without unpublishing what native callbacks enter it through, which was on the stack.
+	module.context.callbackBinding = null;
+	for (uint index = 0; index < module.context.programModules.length; index++)
+	{
+		WirRuntimeModule* participant = module.context.programModules[index].module;
+		if (participant != null)
+			participant.context.callbackBinding = null;
+	}
+	delete debug.segmentBindings;
+	debug.segmentBindings = default;
+	// A callee that was being entered isn't counted yet, but it already holds the storage of its locals.
+	if (entering && debug.frameCount < debug.frameLimit)
+		releaseRuntimeExecutionFrame(&debug.frames[debug.frameCount]);
+	if (debug.frameCount == 0)
+		return;
+	WirRuntimeExecutionFrame* frame = &debug.frames[debug.frameCount - 1];
+	WirRuntimeModule* loaded = frame.owner != null ? frame.owner : module;
+	if (!native && isRuntimeAtomicInstruction(opcode))
+		atomicExchange(&loaded.context.atomicLock, (nuint)0);
+	// Native code runs with the interpreter's lock given up, and the fault left before the call took it back.
+	WirRuntimeGate* gate = loaded.context.gate;
+	if (native && !runtimeGateHeld(gate) && lockRuntimeGate(gate))
+	{
+		WirRuntimeThread* thread = findRuntimeForeignThread(&loaded.context, targetThreadId());
+		makeRuntimeThreadLive(&loaded.context, thread != null ? thread : &loaded.context.primaryThread);
+	}
+	// While a callee is entered, the caller has already moved past its call.
+	frame.pc = !entering ? loaded.context.activePc : frame.pc == 0 ? 0 : frame.pc - 1;
+	trapRuntime(&debug.runtimeResult, loaded.image, native ? RUNTIME_NATIVE_FAULT : RUNTIME_BAD_ACCESS,
+		frame.function.id, frame.pc);
+	debug.runtimeResult.frameDepth = debug.frameCount;
+}
+
+// Marks that native code runs until [leaveRuntimeNativeCall], which takes back what this returns, so that a fault in it is
+// told apart from one of the interpreter's. Returns the debug run to tell, or null outside one.
+internal WirRuntimeDebugController* enterRuntimeNativeCall(WirRuntimeContext* context, out WirRuntimeExecutionFrame* executing)
+{
+	executing = null;
+	WirRuntimeCallbackBinding* binding = (WirRuntimeCallbackBinding*)context.callbackBinding;
+	if (binding == null || binding.session == null || binding.session.debug == null)
+		return null;
+	WirRuntimeDebugController* debug = binding.session.debug;
+	executing = debug.faultFrame;
+	debug.nativeCalls++;
+	return (escaped WirRuntimeDebugController*)debug;
+}
+
+internal void leaveRuntimeNativeCall(WirRuntimeDebugController* debug, WirRuntimeExecutionFrame* executing)
+{
+	if (debug == null)
+		return;
+	debug.faultFrame = (escaped WirRuntimeExecutionFrame*)executing;
+	debug.nativeCalls--;
+}

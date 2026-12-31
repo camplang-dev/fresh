@@ -26,12 +26,18 @@ native code, and a memory fault ends the process. A producing compiler that
 wants checks emits them in its WIR.
 
 An explicit `TRAP` instruction is still reported as a trap result. A memory
-fault is never converted into a trap.
+fault is converted into a trap only in a debug session whose host asks for it,
+as below.
 
 A debug session has one check that a normal run doesn't make. An interpreted
 access through a pointer below address `0x10000`, which is a null pointer or a
 field or element reached from one, traps before it happens and leaves the
 program's frames readable. See [Debugging](debugging.md).
+
+A debug session whose host guards it also turns a memory
+fault into a trap: one in an interpreted instruction that reads or writes through
+a pointer, or in native code that the program calls. The program can't run on
+after either. See [Memory faults](debugging.md#memory-faults).
 
 A library function called by interpreted WIR runs in the Waystone host process
 with that process's full authority. It can access the file system, console,

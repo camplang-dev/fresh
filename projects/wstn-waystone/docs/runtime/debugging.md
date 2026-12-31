@@ -37,6 +37,32 @@ A normal run doesn't make it: there the same access is a memory fault. Native
 code isn't checked, so a null pointer passed to a native function faults in
 that function.
 
+## Memory faults
+
+A host can guard the segments of a debug run with `setSegmentGuard`. A guard is
+a function that runs a segment and returns false when a memory fault stopped
+it. The host installs whatever catches the fault, a signal handler or an
+exception filter, for the length of that call; Waystone installs nothing, and a
+session without a guard ends the process as before. The guard asks the runtime
+whether a fault is the program's: in an interpreted instruction that reads or
+writes through a pointer, in the copy of a structure argument, or in native
+code that the program called. It leaves the segment only then. Any other fault
+is the interpreter's own and still ends the process.
+
+The fault is a trap with its stack and variables readable, and continuing ends
+the program. Its reason is "the program read or wrote at an address it can't
+access", or "native code that the program called has crashed; the program can't
+continue". What the faulting instruction or function had already written stays
+written, and a library that faulted may still hold its own locks.
+
+Some bad accesses don't fault, or aren't caught:
+
+- Only an address that can't be accessed faults. A freed block that the
+  allocator still holds is mapped, so writing to it goes unnoticed. On macOS
+  that includes blocks of hundreds of megabytes.
+- Only the thread that runs the program is guarded, its callbacks included. A
+  fault on a thread that native code started isn't caught.
+
 ## Debugging across modules
 
 An execution created from a linked program (`WirRuntimeProgram.createExecution(index)`) debugs every module of the

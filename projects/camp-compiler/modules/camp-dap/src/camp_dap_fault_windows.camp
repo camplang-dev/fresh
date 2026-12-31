@@ -1,0 +1,106 @@
+requires (OS_WINDOWS);
+
+namespace Camp;
+
+@symbol("RtlCaptureContext")
+extern _winapi void dapCaptureContext(void* context);
+@symbol("SetUnhandledExceptionFilter")
+extern _winapi fn* dapSetExceptionFilter(fn* filter);
+@symbol("GetCurrentThreadId")
+extern _winapi uint dapCurrentThreadId();
+@symbol("SetStdHandle")
+extern _winapi int dapRestoreStdHandle(uint kind, void* handle);
+
+// The filter that runs for an exception that nothing handled.
+newtype DapExceptionFilter: fn _winapi int(void* pointers);
+
+/// The bytes of a processor's saved registers on x64.
+inline nuint DAP_CONTEXT_BYTES = 1232;
+
+// The guarded segment: the thread that runs it (zero outside one), what tells whose a fault is, the registers to leave
+// with, and the filter that the guard replaces. An exception filter takes no argument of its own, and one segment runs at a
+// time.
+uint dapWindowsGuardThread = 0;
+nuint dapWindowsGuardFaulted = 0;
+fn bool(void*) dapWindowsGuardOwns = default;
+void* dapWindowsGuardState = null;
+fixed byte[1248] dapWindowsGuardRegisters = default;
+fn* dapWindowsGuardPrevious = default;
+
+// The filter that the report relay replaces, and the standard error that a report goes to.
+fn* dapWindowsRelayPrevious = default;
+void* dapWindowsRelayError = null;
+
+// The saved registers have to start at a multiple of 16.
+byte* dapWindowsGuardContext()
+{
+	nuint first = (nuint)(void*)&dapWindowsGuardRegisters[0];
+	return (byte*)(void*)((first + 15) & ~(nuint)15);
+}
+
+_winapi int dapWindowsGuardFilter(void* pointers)
+{
+	// An EXCEPTION_POINTERS: the record, which starts with the code, and the registers.
+	void** parts = (unsafe void**)pointers;
+	uint code = *(uint*)parts[0];
+	// An access violation, or a page that could not be read in.
+	if ((code == 0xC0000005 || code == 0xC0000006) && dapWindowsGuardThread == dapCurrentThreadId() && dapWindowsGuardOwns(dapWindowsGuardState))
+	{
+		dapWindowsGuardThread = 0;
+		atomicExchange(&dapWindowsGuardFaulted, (nuint)1);
+		byte* saved = dapWindowsGuardContext();
+		byte* registers = (byte*)parts[1];
+		for (nuint index = 0; index < DAP_CONTEXT_BYTES; index++)
+			registers[index] = saved[index];
+		// Continue execution, where the registers were saved.
+		return -1;
+	}
+	// Not the program's: the filter that was there takes it, or the search goes on.
+	if (dapWindowsGuardPrevious == default)
+		return 0;
+	return ((DapExceptionFilter)dapWindowsGuardPrevious)(pointers);
+}
+
+// Runs a debug segment so that a memory fault of the program's leaves it. While the segment runs, the adapter's own filter
+// for unhandled exceptions replaces the process's, so a native library's handlers see its faults first. On x86 the segment
+// runs unguarded.
+internal bool dapWindowsGuardSegment(fn void(void*) segment, fn bool(void*) owns, void* state)
+{
+	if (configured(ARCH_X86))
+	{
+		segment(state);
+		return true;
+	}
+	dapWindowsGuardOwns = owns;
+	dapWindowsGuardState = (escaped void*)state;
+	atomicExchange(&dapWindowsGuardFaulted, (nuint)0);
+	dapWindowsGuardPrevious = dapSetExceptionFilter((fn*)(DapExceptionFilter)dapWindowsGuardFilter);
+	// A second return is the filter's. Nothing that this function holds in a variable is read after it.
+	dapCaptureContext((void*)dapWindowsGuardContext());
+	if (atomicCompareExchange(&dapWindowsGuardFaulted, (nuint)0, (nuint)0) != 0)
+	{
+		dapSetExceptionFilter(dapWindowsGuardPrevious);
+		return false;
+	}
+	dapWindowsGuardThread = dapCurrentThreadId();
+	segment(state);
+	dapWindowsGuardThread = 0;
+	dapSetExceptionFilter(dapWindowsGuardPrevious);
+	return true;
+}
+
+_winapi int dapWindowsReportRelay(void* pointers)
+{
+	// STD_ERROR_HANDLE.
+	dapRestoreStdHandle(4294967284, dapWindowsRelayError);
+	if (dapWindowsRelayPrevious == default)
+		return 0;
+	return ((DapExceptionFilter)dapWindowsRelayPrevious)(pointers);
+}
+
+// Sends the report of a crash of this process to [standardError], a handle.
+internal void dapWindowsKeepCrashReports(nuint standardError)
+{
+	dapWindowsRelayError = (escaped void*)standardError;
+	dapWindowsRelayPrevious = dapSetExceptionFilter((fn*)(DapExceptionFilter)dapWindowsReportRelay);
+}

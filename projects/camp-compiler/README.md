@@ -35,6 +35,8 @@ campc test app.campbuild                  # run a project's tests
 - A debugged test prints its result as `campc test` does, in place of the harness's records.
 - A failed `assert` or `fail` in a debugged test stops the program on the line that made it, with its message, whether
   or not the test catches it. A continue goes on with the run. The adapter's `traps` exception filter covers it.
+- A memory fault stops the program as a trap, with its stack and variables readable. `camp-dap` built for Windows on
+  x86 doesn't do this: there the fault ends the adapter.
 
 ## Building and testing
 

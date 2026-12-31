@@ -40,6 +40,10 @@ requires (OS_WINDOWS)
 @symbol("VirtualFree")
 internal extern _winapi int targetStubVirtualFree(void* address, nuint size, uint freeType);
 
+requires (OS_WINDOWS && ARCH_X64)
+@symbol("RtlAddFunctionTable")
+extern _winapi byte targetStubAddFunctionTable(void* table, uint count, ulong origin);
+
 // Executable chunks and the stub table live for the whole process.
 void* targetStubChunk;
 nuint targetStubChunkUsed;
@@ -185,9 +189,59 @@ uint stubBucketIndex(uint bucket)
 	return 8 + (bucket - 16) / 16;
 }
 
+// Windows on x64 takes an exception through a function by a table of what its prologue did. Without one for a generated
+// function, an exception in what it calls ends the process before any handler or crash report runs. The prologue is
+// `push rbp`, `mov rbp, rsp`, `push rbx` when [keepsRbx], and last a `sub rsp, frame` that ends at [prologue]. Writes the
+// table after the function's [length] bytes at [code], in the mapping that starts at [origin], and returns how far from
+// [code] the table ends.
+internal uint registerTargetStubUnwind(byte* origin, byte* code, uint length, uint prologue, uint frame, bool keepsRbx)
+{
+	if (!configured(OS_WINDOWS && ARCH_X64))
+		return length;
+	TargetStubEmitter table = default;
+	table.code = code;
+	table.length = (length + 3) & ~(uint)3;
+	uint info = table.length;
+	bool small = frame <= 128;
+	uint codes = (small ? (uint)1 : (uint)2) + (keepsRbx ? (uint)1 : (uint)0) + 2;
+	stubByte(&table, 1);                                  // version 1, no handler
+	stubByte(&table, prologue);
+	stubByte(&table, codes);
+	stubByte(&table, 5);                                  // the frame register is rbp
+	// What the prologue did, the last step first: the allocation, `push rbx`, `mov rbp, rsp`, `push rbp`.
+	stubByte(&table, prologue);
+	if (small)
+		stubByte(&table, 0x02 | ((frame / 8 - 1) << 4));
+	else
+	{
+		stubByte(&table, 0x01);
+		stubByte(&table, (frame / 8) & 0xFF);
+		stubByte(&table, (frame / 8) >> 8);
+	}
+	if (keepsRbx)
+	{
+		stubByte(&table, 5);
+		stubByte(&table, 0x30);
+	}
+	stubByte(&table, 4);
+	stubByte(&table, 0x03);
+	stubByte(&table, 1);
+	stubByte(&table, 0x50);
+	table.length = (table.length + 3) & ~(uint)3;
+	// The function's entry: where it starts and ends, and where the table above is, all from [origin].
+	uint entry = table.length;
+	uint start = (uint)((nuint)code - (nuint)origin);
+	stubUInt32(&table, start);
+	stubUInt32(&table, start + length);
+	stubUInt32(&table, start + info);
+	if (configured(OS_WINDOWS && ARCH_X64))
+		targetStubAddFunctionTable((void*)&code[entry], 1, (ulong)(nuint)origin);
+	return table.length;
+}
+
 // The stub takes its block as the host's C functions take a first argument, and calls by the convention of the callee:
-// Win64 when [windows], and System V otherwise.
-void emitTargetNativeStub(TargetStubEmitter* emitter, bool hostWindows, bool windows, uint stackSlots)
+// Win64 when [windows], and System V otherwise. Returns the bytes its prologue allocates.
+uint emitTargetNativeStub(TargetStubEmitter* emitter, bool hostWindows, bool windows, uint stackSlots)
 {
 	uint shadow = windows ? 32 : 0;
 	uint frame = 8 + ((shadow + stackSlots * 8 + 15) & ~(uint)15);
@@ -230,6 +284,7 @@ void emitTargetNativeStub(TargetStubEmitter* emitter, bool hostWindows, bool win
 	stubByte(emitter, 0x5B);                              // pop rbx
 	stubByte(emitter, 0x5D);                              // pop rbp
 	stubByte(emitter, 0xC3);                              // ret
+	return frame;
 }
 
 // Returns the stub for a callee convention and a stack-argument bucket, generating it on first use.
@@ -261,8 +316,9 @@ byte* findTargetNativeStub(uint bucket, bool windows)
 	}
 	TargetStubEmitter emitter = default;
 	emitter.code = &((byte*)targetStubChunk)[targetStubChunkUsed];
-	emitTargetNativeStub(&emitter, targetStubWindows(), windows, bucket);
-	targetStubChunkUsed = (targetStubChunkUsed + emitter.length + 15) & ~(nuint)15;
+	uint frame = emitTargetNativeStub(&emitter, targetStubWindows(), windows, bucket);
+	uint taken = registerTargetStubUnwind((byte*)targetStubChunk, emitter.code, emitter.length, 15, frame, true);
+	targetStubChunkUsed = (targetStubChunkUsed + taken + 15) & ~(nuint)15;
 	entries[index] = (ulong)(nuint)emitter.code;
 	return emitter.code;
 }

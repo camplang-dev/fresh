@@ -1,0 +1,152 @@
+requires (SYSABI_DARWIN || SYSABI_GLIBC);
+
+namespace Camp;
+
+// The C library's calls that catch a fault and leave it. `sigaction` and the jump buffer are opaque but for the two
+// members of the action that are set, so one declaration serves every processor.
+@symbol("sigaction")
+extern int dapSignalAction(int number, const void* action, void* previous);
+@symbol("siglongjmp")
+extern void dapLongJump(void* environment, int value);
+@symbol("pthread_self")
+extern nuint dapPosixThread();
+@symbol("raise")
+extern int dapRaise(int number);
+@symbol("dup2")
+extern int dapCopyDescriptor(int from, int to);
+// Keeps where to leave a guarded segment to: a call that returns a second time, from `siglongjmp`. The C library's headers
+// name `sigsetjmp` so on Darwin, and `__sigsetjmp` on Linux.
+@symbol("sigsetjmp")
+extern int dapSaveContextDarwin(void* environment, int saveMask);
+@symbol("__sigsetjmp")
+extern int dapSaveContextGlibc(void* environment, int saveMask);
+
+inline int DAP_SIGNAL_ILLEGAL = 4;
+inline int DAP_SIGNAL_ARITHMETIC = 8;
+inline int DAP_SIGNAL_SEGMENT = 11;
+
+// The guarded segment: the thread that runs it (zero outside one), what tells whose a fault is, where to leave to, and the
+// actions that the guard replaces. A signal handler takes no argument of its own, and one segment runs at a time.
+nuint dapPosixGuardThread = 0;
+fn bool(void*) dapPosixGuardOwns = default;
+void* dapPosixGuardState = null;
+fixed ulong[64] dapPosixGuardReturn = default;
+fixed ulong[32] dapPosixGuardSegmentAction = default;
+fixed ulong[32] dapPosixGuardBusAction = default;
+
+// The actions that the report relay replaces, and the standard error that a report goes to.
+fixed ulong[32] dapPosixRelaySegmentAction = default;
+fixed ulong[32] dapPosixRelayBusAction = default;
+fixed ulong[32] dapPosixRelayIllegalAction = default;
+fixed ulong[32] dapPosixRelayArithmeticAction = default;
+int dapPosixRelayError = 2;
+
+int dapSignalBus() => configured(SYSABI_DARWIN) ? 10 : 7;
+
+// Makes [handler] the action of a signal, run on the alternate stack with the signal's information, and keeps the action
+// it replaces.
+void dapPosixInstallHandler(int number, fn void(int, void*, void*) handler, ulong* previous)
+{
+	fixed ulong[32] action = default;
+	byte* bytes = (byte*)(void*)&action[0];
+	*(fn void(int, void*, void*)*)(void*)bytes = handler;
+	// SA_SIGINFO and SA_ONSTACK. The flags follow the handler and the signal mask, which is 4 bytes on Darwin and 128 on
+	// Linux.
+	if (configured(SYSABI_DARWIN))
+		*(int*)(void*)&bytes[sizeof(void*) + 4] = 0x41;
+	else
+		*(int*)(void*)&bytes[sizeof(void*) + 128] = 0x08000004;
+	dapSignalAction(number, (const void*)bytes, (void*)previous);
+}
+
+// The code of a signal. The information starts with the signal, an error number and the code, on both systems.
+int dapSignalCode(void* information) => ((int*)information)[2];
+
+// Whether the signal may have been sent by a program rather than raised by an instruction. Darwin also gives no code, zero,
+// for an address that no pointer can hold, so a signal like that counts as both.
+bool dapSignalMayBeSent(void* information)
+{
+	int code = dapSignalCode(information);
+	return code <= 0 || code >= 0x10000;
+}
+
+bool dapSignalWasSent(void* information)
+{
+	if (configured(SYSABI_DARWIN))
+		return dapSignalCode(information) != 0 && dapSignalMayBeSent(information);
+	return dapSignalMayBeSent(information);
+}
+
+void dapPosixGuardHandler(int number, void* information, void* context)
+{
+	if (!dapSignalWasSent(information) && dapPosixGuardThread == dapPosixThread() && dapPosixGuardOwns(dapPosixGuardState))
+	{
+		dapPosixGuardThread = 0;
+		dapLongJump((void*)&dapPosixGuardReturn[0], 1);
+	}
+	// Not the program's: what was there before takes it, when the instruction faults again or when it is raised again.
+	dapSignalAction(number, number == DAP_SIGNAL_SEGMENT ? (const void*)&dapPosixGuardSegmentAction[0] : (const void*)&dapPosixGuardBusAction[0], null);
+	if (dapSignalMayBeSent(information))
+		dapRaise(number);
+}
+
+void dapPosixRestoreActions()
+{
+	dapSignalAction(DAP_SIGNAL_SEGMENT, (const void*)&dapPosixGuardSegmentAction[0], null);
+	dapSignalAction(dapSignalBus(), (const void*)&dapPosixGuardBusAction[0], null);
+}
+
+// Runs a debug segment so that a memory fault of the program's leaves it. While the segment runs, the adapter's own action
+// replaces the process's for `SIGSEGV` and `SIGBUS`.
+internal bool dapPosixGuardSegment(fn void(void*) segment, fn bool(void*) owns, void* state)
+{
+	dapPosixGuardOwns = owns;
+	dapPosixGuardState = (escaped void*)state;
+	dapPosixInstallHandler(DAP_SIGNAL_SEGMENT, dapPosixGuardHandler, &dapPosixGuardSegmentAction[0]);
+	dapPosixInstallHandler(dapSignalBus(), dapPosixGuardHandler, &dapPosixGuardBusAction[0]);
+	// A second return is the handler's. Nothing that this function holds in a variable is read after it. The call has to
+	// stand here, in the frame that stays, so each C library has its own.
+	if (configured(SYSABI_DARWIN))
+	{
+		if (dapSaveContextDarwin((void*)&dapPosixGuardReturn[0], 1) != 0)
+		{
+			dapPosixRestoreActions();
+			return false;
+		}
+	}
+	else if (dapSaveContextGlibc((void*)&dapPosixGuardReturn[0], 1) != 0)
+	{
+		dapPosixRestoreActions();
+		return false;
+	}
+	dapPosixGuardThread = dapPosixThread();
+	segment(state);
+	dapPosixGuardThread = 0;
+	dapPosixRestoreActions();
+	return true;
+}
+
+void dapPosixReportRelay(int number, void* information, void* context)
+{
+	dapCopyDescriptor(dapPosixRelayError, 2);
+	const void* previous = (const void*)&dapPosixRelayArithmeticAction[0];
+	if (number == DAP_SIGNAL_SEGMENT)
+		previous = (const void*)&dapPosixRelaySegmentAction[0];
+	else if (number == dapSignalBus())
+		previous = (const void*)&dapPosixRelayBusAction[0];
+	else if (number == DAP_SIGNAL_ILLEGAL)
+		previous = (const void*)&dapPosixRelayIllegalAction[0];
+	dapSignalAction(number, previous, null);
+	if (dapSignalMayBeSent(information))
+		dapRaise(number);
+}
+
+// Sends the report of a crash of this process to [standardError], a descriptor.
+internal void dapPosixKeepCrashReports(nuint standardError)
+{
+	dapPosixRelayError = (int)standardError;
+	dapPosixInstallHandler(DAP_SIGNAL_SEGMENT, dapPosixReportRelay, &dapPosixRelaySegmentAction[0]);
+	dapPosixInstallHandler(dapSignalBus(), dapPosixReportRelay, &dapPosixRelayBusAction[0]);
+	dapPosixInstallHandler(DAP_SIGNAL_ILLEGAL, dapPosixReportRelay, &dapPosixRelayIllegalAction[0]);
+	dapPosixInstallHandler(DAP_SIGNAL_ARITHMETIC, dapPosixReportRelay, &dapPosixRelayArithmeticAction[0]);
+}
