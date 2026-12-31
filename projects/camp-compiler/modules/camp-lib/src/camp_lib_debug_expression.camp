@@ -28,6 +28,8 @@ internal inline uint PROJECT_DEBUG_EXPRESSION_LIMIT = 2048;
 internal struct ProjectDebugExpressionCapture
 {
 	ProjectDebugValueNode node;
+	ProjectDebugValueMetadata* metadata;
+	uint module;
 	nuint length;
 	fixed byte[PROJECT_DEBUG_VALUE_BYTES] bytes;
 }
@@ -36,6 +38,8 @@ internal struct ProjectDebugExpressionValue
 {
 	uint frame;
 	ProjectDebugValueNode node;
+	escaped ProjectDebugValueMetadata* metadata;
+	uint module;
 	escaped byte[] bytes;
 }
 
@@ -95,7 +99,7 @@ internal bool readProjectDebugOperand(void* pointer, SyntaxNodeDescriptor expres
 	}
 	if (selected == null)
 	{
-		if (readProjectDebugGlobalOperand(context, segments[..segmentCount], expression.span, out result))
+		if (readProjectDebugGlobalOperand(context, segments[..segmentCount], expression.span, depth, out result))
 			return true;
 		if (known && evaluator.status == DebugEvaluationStatus.UNKNOWN_NAME)
 		{
@@ -151,7 +155,7 @@ internal bool readProjectDebugOperand(void* pointer, SyntaxNodeDescriptor expres
 
 // Resolves source globals with the compiler's own lexical/import lookup, then reads their live storage.
 bool readProjectDebugGlobalOperand(ProjectDebugEvaluationContext* context, const ProjectDebugOperandPart[] parts,
-	TextSpan expression, out DebugScalar result)
+	TextSpan expression, uint depth, out DebugScalar result)
 {
 	result = default;
 	DebugScalarEvaluator* evaluator = context.evaluator;
@@ -216,25 +220,47 @@ bool readProjectDebugGlobalOperand(ProjectDebugEvaluationContext* context, const
 	}
 	if (selected != null)
 	{
-		if (parts.length != consumed || selected.split || selected.wirGlobal == 0)
+		if (selected.wirGlobal == 0)
 			return evaluator.fail(DebugEvaluationStatus.UNSUPPORTED, expression);
 		ProjectDebugValueReader reader = { context.execution, selectedMetadata, context.stop, selectedModule,
 			context.frame, default };
-		ulong size = within (context.allocator) projectDebugPointeeSize(&reader, selected.type, 0);
+		const ProjectDebugType* source = selectedMetadata.findType(selected.type);
+		bool view = selected.split && source != null && source.kind == SemanticTypeKind.ARRAY
+			&& selected.companionKind == LoweringGlobalComponent.LENGTH;
+		bool optional = selected.split && source != null && source.kind == SemanticTypeKind.OPTIONAL
+			&& selected.companionKind == LoweringGlobalComponent.SPECIFIED;
+		bool delegateValue = selected.split && source != null && source.kind == SemanticTypeKind.DELEGATE
+			&& selected.companionKind == LoweringGlobalComponent.CONTEXT;
+		ulong primarySize = optional ? within (context.allocator) projectDebugPointeeSize(&reader, source.element, 0) : sizeof(nuint);
+		ulong secondSize = optional ? 1 : sizeof(nuint);
+		ulong size = selected.split ? ((view || optional || delegateValue) && primarySize != 0
+			&& primarySize <= ulong.MAX - secondSize ? primarySize + secondSize : 0)
+			: within (context.allocator) projectDebugPointeeSize(&reader, selected.type, 0);
 		fixed byte[PROJECT_DEBUG_VALUE_BYTES] bytes;
 		ulong address;
+		ulong companion = 0;
 		if (size == 0 || size > bytes.length
 			|| context.execution.readGlobalAddress(context.stop, selectedModule, selected.wirGlobal, out address)
 				!= Wstn::WirRuntimeInspectionStatus.OK || address == 0
-			|| within (context.allocator) context.execution.copyPointeeBytes(context.stop, address, bytes[..(nuint)size])
-				!= Wstn::WirRuntimeInspectionStatus.OK)
+			|| (selected.split && (selected.companionGlobal == 0
+				|| context.execution.readGlobalAddress(context.stop, selectedModule, selected.companionGlobal, out companion)
+					!= Wstn::WirRuntimeInspectionStatus.OK || companion == 0)))
+			return evaluator.fail(DebugEvaluationStatus.UNREADABLE, expression);
+		nuint first = selected.split ? (nuint)primarySize : (nuint)size;
+		if (within (context.allocator) context.execution.copyPointeeBytes(context.stop, address, bytes[..first])
+				!= Wstn::WirRuntimeInspectionStatus.OK
+			|| (selected.split && within (context.allocator) context.execution.copyPointeeBytes(context.stop,
+				companion, bytes[first..(nuint)size]) != Wstn::WirRuntimeInspectionStatus.OK))
 			return evaluator.fail(DebugEvaluationStatus.UNREADABLE, expression);
 		reader.bytes = bytes[..(nuint)size];
-		context.presentationMetadata = selectedMetadata;
-		context.presentationType = selected.type;
-		if (reader.scalar({ selected.type, 0, size }, out result))
-			return true;
-		return evaluator.fail(DebugEvaluationStatus.TYPE_ERROR, expression);
+		ProjectDebugEvaluationContext selectedContext = *context;
+		selectedContext.metadata = selectedMetadata;
+		selectedContext.module = selectedModule;
+		bool read = readProjectDebugValueMembers(&selectedContext, reader, { selected.type, 0, size },
+			bytes[..], parts[consumed..], expression, depth, out result);
+		context.presentationMetadata = selectedContext.presentationMetadata;
+		context.presentationType = selectedContext.presentationType;
+		return read;
 	}
 	if (parts.length != consumed)
 		return evaluator.fail(DebugEvaluationStatus.UNSUPPORTED, expression);
@@ -367,6 +393,15 @@ bool readProjectDebugMember(ProjectDebugEvaluationContext* context, const Projec
 		return evaluator.fail(DebugEvaluationStatus.UNREADABLE, expression);
 	reader.bytes = bytes[..written];
 	ProjectDebugValueNode node = { variable.row.type, 0, size };
+	return readProjectDebugValueMembers(context, reader, node, bytes[..], members, expression, depth, out result);
+}
+
+bool readProjectDebugValueMembers(ProjectDebugEvaluationContext* context, ProjectDebugValueReader reader,
+	ProjectDebugValueNode node, unscoped(reader) byte[] bytes, const ProjectDebugOperandPart[] members, TextSpan expression,
+	uint depth, out DebugScalar result)
+{
+	result = default;
+	DebugScalarEvaluator* evaluator = context.evaluator;
 	uint memberOrdinal = 0;
 	foreach (ProjectDebugOperandPart member in members)
 	{
@@ -490,6 +525,8 @@ bool readProjectDebugMember(ProjectDebugEvaluationContext* context, const Projec
 			return evaluator.fail(DebugEvaluationStatus.UNREADABLE, expression);
 		ProjectDebugExpressionCapture* value = context.aggregate;
 		value.node = { node.type, 0, node.size };
+		value.metadata = context.metadata;
+		value.module = context.module;
 		value.length = 0;
 		if (node.size != 0)
 		{
