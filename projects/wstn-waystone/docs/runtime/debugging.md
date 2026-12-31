@@ -127,6 +127,13 @@ is waiting for a safe point. Waystone looks for the request with its other
 execution checks, every `instructionCheckInterval` instructions (64 unless set),
 then stops and reports `PAUSE_REQUEST`.
 
+A host with one thread can't call `requestPause()` while a segment runs. After
+`limitSlice(instructions)` the execution stops with `SLICE_END` each time about
+that many instructions have run, and the host looks for its own requests there.
+Other stops don't start the count again. `continueDebug()` from that stop goes
+on, and finishes a step that the slice interrupted; `requestPause()` turns the
+stop into a `PAUSE_REQUEST`.
+
 Native imports are not suspension points. A pause requested during a native
 call remains pending until the call returns; the runtime never claims that the
 native function itself is paused. As with ordinary execution control, debugger

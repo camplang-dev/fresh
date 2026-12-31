@@ -18,6 +18,8 @@ internal inline uint DAP_NATIVE_TARGET_LIMIT = 64;
 internal inline uint DAP_PATH_LIMIT = 8;
 internal inline uint DAP_PATH_CAPACITY = 256;
 internal inline uint DAP_BREAKPOINT_LIMIT = 32;
+/// About how many instructions the program runs before the adapter looks for what the client sent: a few milliseconds.
+internal inline ulong DAP_SLICE_INSTRUCTIONS = 1000000;
 
 /// Where the adapter is in its life.
 public enum DapState
@@ -122,6 +124,15 @@ public escaped class DapServer
 	/// Where the program's standard output and error are read back from, or null.
 	escaped DapProgramOutput* programOutput;
 	escaped DapProgramInput* programInput;
+	/// How messages reach the client and come from it while the program runs, or null.
+	escaped DapRunExchange* runExchange;
+	/// Whether a message is being handled between two slices of a run.
+	bool running;
+	/// Whether the client asked to pause the run.
+	bool pauseAsked;
+	/// A `restart` that arrived during a run, which is handled once the run has been left.
+	List<char>* deferred;
+	List<char>* runBody;
 	/// What runs the program so that a memory fault of its stops it, or nothing.
 	DebugSegmentGuard faultGuard;
 	/// Whether a trap stops the program for inspection; the client's exception filters set it.
@@ -138,6 +149,8 @@ public escaped class DapServer
 	{
 		this.reader = new DapFrameReader();
 		this.body = new List<char>();
+		this.deferred = new List<char>();
+		this.runBody = new List<char>();
 		this.message = new List<char>();
 		this.output = new List<char>();
 		this.project = new List<char>();
@@ -173,6 +186,16 @@ public escaped class DapServer
 		this.programInput = source;
 	}
 
+	/// Lets the adapter take requests and send events while the program runs, so that `pause` and breakpoints set during a
+	/// run work, and output appears as the program writes it. Without it, a command runs to the next stop before the next
+	/// request is read.
+	/// @remarks The host must outlive the server. A native call is not interrupted: what arrives meanwhile takes effect
+	/// when it returns.
+	public void setRunExchange(escaped DapRunExchange* exchange)
+	{
+		this.runExchange = exchange;
+	}
+
 	/// Stops a program that faults on memory as a trap, by running it under [guard] in every later launch.
 	/// @remarks Without one, such a fault ends the process. The process's owner decides, since a guard catches faults for the
 	/// whole process while the program runs.
@@ -194,6 +217,8 @@ public escaped class DapServer
 			}
 			delete this.reader;
 			delete this.body;
+			delete this.deferred;
+			delete this.runBody;
 			delete this.message;
 			delete this.output;
 			delete this.project;
@@ -220,9 +245,15 @@ public escaped class DapServer
 		if (this.state == EXITED)
 			return;
 		this.reader.append(bytes);
+		this.handleMessages(this.body);
+	}
+
+	// Handles every complete message that has arrived, reading each into [body].
+	void handleMessages(List<char>* body, within allocator)
+	{
 		while (this.state != EXITED)
 		{
-			DapFrameStatus status = this.reader.next(this.body);
+			DapFrameStatus status = this.reader.next(body);
 			if (status == NEED_MORE)
 				break;
 			if (status == BAD_HEADER)
@@ -231,9 +262,23 @@ public escaped class DapServer
 				this.sendOutput("stderr", "a message is larger than 16 MB and was skipped\n");
 			else
 			{
-				const char[] text = { .elements = this.body.getAddressOf(0), .length = this.body.getLength() };
+				const char[] text = { .elements = body.getAddressOf(0), .length = body.getLength() };
 				this.handleMessage(text);
+				this.handleDeferred();
 			}
+		}
+	}
+
+	// Handles a `restart` that arrived during a run, now that the run has been left.
+	void handleDeferred(within allocator)
+	{
+		while (!this.running && this.deferred.getLength() != 0 && this.state != EXITED)
+		{
+			// Handling it may defer another, so the message gets its own list.
+			List<char>* text = new List<char>() finally delete;
+			text.addRange(this.deferred.view());
+			this.deferred.clear();
+			this.handleMessage(text.view());
 		}
 	}
 
@@ -292,6 +337,13 @@ public escaped class DapServer
 		JsonView arguments = default;
 		request.hasArguments = findDapProperty(root, "arguments", out arguments);
 		request.arguments = (unscoped(root))arguments;
+		// A restart ends the run it arrives in, so it waits until the run has been left.
+		if (this.running && request.command.compareTo("restart") == 0 && !this.needsImmediateExit()
+			&& this.deferred.getLength() == 0)
+		{
+			this.deferred.addRange(text);
+			return;
+		}
 		this.dispatch(&request);
 	}
 
@@ -337,7 +389,7 @@ public escaped class DapServer
 		else if (command.compareTo("stepOut") == 0)
 			this.handleRun(request, 3);
 		else if (command.compareTo("pause") == 0)
-			this.respondError(request, "pause is not supported: the adapter runs a command to the next stop before it reads another request");
+			this.handlePause(request);
 		else if (command.compareTo("restart") == 0)
 			this.handleRestart(request);
 		else if (command.compareTo("exceptionInfo") == 0)
@@ -456,6 +508,8 @@ public escaped class DapServer
 			session.setSegmentGuard(this.faultGuard);
 			if (this.guarded != null)
 				session.protectMemory(this.guarded);
+			if (this.runExchange != null)
+				session.limitSlice(DAP_SLICE_INSTRUCTIONS);
 			this.build = (escaped)options;
 			this.input = (escaped)input;
 			this.debug = (escaped)session;
@@ -919,9 +973,68 @@ public escaped class DapServer
 		this.reportRun(event);
 	}
 
+	void handlePause(DapRequest* request)
+	{
+		if (!this.running)
+		{
+			this.respondError(request, "the program is not running");
+			return;
+		}
+		this.respondEmpty(request);
+		this.pauseAsked = true;
+	}
+
+	// Goes on through the ends of slices, handling what the client sends in between, until the run stops or ends. It
+	// returns an empty stop when a request ended the run, which leaves nothing to report.
+	DebugStop runSlices(DebugStop event, within allocator)
+	{
+		while (event.reason == DebugStopReason.SLICE)
+		{
+			this.flushBreakpointUpdates();
+			this.flushBreakpointLog();
+			this.flushProgramOutput();
+			this.running = true;
+			this.exchangeWhileRunning();
+			this.running = false;
+			if (this.debug == null || this.state != STARTED || this.deferred.getLength() != 0)
+				return default;
+			if (this.pauseAsked)
+			{
+				this.debug.requestPause();
+				event.reason = DebugStopReason.PAUSE;
+			}
+			else
+				event = this.debug.advance(DebugAdvance.CONTINUE, dapCompilerWriter(this.runtimeOutput));
+			this.pauseAsked = false;
+		}
+		return event;
+	}
+
+	// Sends what is queued and handles the requests that have arrived. A client that is gone ends the program.
+	void exchangeWhileRunning(within allocator)
+	{
+		List<char>* incoming = new List<char>() finally delete;
+		bool connected = this.runExchange.exchange(this.pendingOutput(), incoming);
+		this.clearOutput();
+		if (!connected)
+		{
+			this.exitCode = 1;
+			this.state = EXITED;
+			return;
+		}
+		if (incoming.getLength() == 0)
+			return;
+		const char[] bytes = { .elements = incoming.getAddressOf(0), .length = incoming.getLength() };
+		this.reader.append(bytes);
+		this.handleMessages(this.runBody);
+	}
+
 	// Turns the end of a run command into the events the client waits for.
 	void reportRun(DebugStop event)
 	{
+		event = this.runSlices(event);
+		if (this.state == EXITED || this.state == TERMINATED || this.deferred.getLength() != 0)
+			return;
 		this.flushBreakpointUpdates();
 		this.flushBreakpointLog();
 		this.flushProgramOutput();
@@ -931,7 +1044,9 @@ public escaped class DapServer
 		while (event.identifier != 0 && !this.stopOnTrap
 			&& (event.reason == DebugStopReason.TRAP || event.reason == DebugStopReason.ASSERTION))
 		{
-			event = this.debug.advance(DebugAdvance.CONTINUE, dapCompilerWriter(this.runtimeOutput));
+			event = this.runSlices(this.debug.advance(DebugAdvance.CONTINUE, dapCompilerWriter(this.runtimeOutput)));
+			if (this.state == EXITED || this.state == TERMINATED || this.deferred.getLength() != 0)
+				return;
 			this.flushBreakpointUpdates();
 			this.flushBreakpointLog();
 			this.flushProgramOutput();
