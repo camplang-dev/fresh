@@ -295,6 +295,7 @@ export escaped class DebugSession
 	nuint busy;
 	Table<DebugGeneration> generations;
 	Table<DebugSourceBreakpoint> breakpoints;
+	Table<ProjectDebugBreakpointPolicy> breakpointPolicies;
 	Table<ProjectDebugExpressionValue> evaluatedValues;
 	bool collectionLayoutChecked;
 	ProjectDebugCollectionLayout collectionLayout;
@@ -327,6 +328,9 @@ export escaped class DebugSession
 				this.releaseGeneration(this.generations.items[index]);
 			this.generations.release();
 			this.breakpoints.release();
+			for (uint index = 0; index < this.breakpointPolicies.count; index++)
+				delete this.breakpointPolicies.items[index].condition;
+			this.breakpointPolicies.release();
 			this.clearEvaluatedValues();
 			this.evaluatedValues.release();
 		}
@@ -655,6 +659,7 @@ export escaped class DebugSession
 		if (!this.tryEnter())
 			return false;
 		finally this.leave();
+		this.removeBreakpointPolicy(identifier);
 		bool removed = false;
 		uint index = 0;
 		while (index < this.breakpoints.count)
@@ -669,6 +674,50 @@ export escaped class DebugSession
 				index++;
 		}
 		return removed;
+	}
+
+	void removeBreakpointPolicy(uint identifier)
+	{
+		for (uint index = 0; index < this.breakpointPolicies.count; index++)
+			if (this.breakpointPolicies.items[index].identifier == identifier)
+			{
+				within (this.allocator) delete this.breakpointPolicies.items[index].condition;
+				this.breakpointPolicies.items[index] = this.breakpointPolicies.items[--this.breakpointPolicies.count];
+				return;
+			}
+	}
+
+	/// Prepares the condition and hit threshold for a source breakpoint.
+	/// @remarks A zero hit threshold stops on the first matching hit. A condition is parsed once here.
+	export OperationStatus configureBreakpoint(this, uint identifier, const char[] condition, uint hitTarget,
+		out DebugEvaluationStatus problem)
+	{
+		problem = DebugEvaluationStatus.OK;
+		if (!this.tryEnter())
+			return BUSY;
+		finally this.leave();
+		bool found = false;
+		for (uint index = 0; index < this.breakpoints.count; index++)
+			if (this.breakpoints.items[index].identifier == identifier)
+				found = true;
+		if (!found)
+			return NOT_FOUND;
+		DebugPreparedExpression* prepared = null;
+		if (condition.length != 0)
+		{
+			prepared = within (this.allocator) prepareDebugExpression(condition, out problem);
+			if (prepared == null)
+				return problem == DebugEvaluationStatus.LIMIT ? RESOURCE_LIMIT : INVALID_ARGUMENT;
+		}
+		if (!within (this.allocator) this.breakpointPolicies.reserve(1))
+		{
+			within (this.allocator) delete prepared;
+			return RESOURCE_LIMIT;
+		}
+		this.removeBreakpointPolicy(identifier);
+		this.breakpointPolicies.items[this.breakpointPolicies.count++] = {
+			identifier, (escaped DebugPreparedExpression*)prepared, hitTarget, 0, DebugEvaluationStatus.OK };
+		return OK;
 	}
 
 	/// Requests a cooperative pause at the next safe point.
@@ -696,28 +745,66 @@ export escaped class DebugSession
 
 	/// Runs the requested segment and streams log output to the provided writer.
 	export DebugStop advance(this, DebugAdvance action, CharWriter writer, within allocator)
-		=> this.runSegment(action, false, writer);
+		=> this.runFilteredSegment(action, false, writer);
 
 	/// Starts a prepared program, optionally stopping at the first instruction of its entry.
 	/// @remarks For a string-slice entry, [arguments] includes the program name. When empty, the
 	/// program's module name is supplied. A no-argument entry ignores [arguments].
 	export DebugStop start(this, bool stopAtEntry, CharWriter writer, const string[] arguments = default, within allocator)
-		=> this.runSegment(DebugAdvance.START, stopAtEntry, writer, arguments: arguments);
+		=> this.runFilteredSegment(DebugAdvance.START, stopAtEntry, writer, arguments: arguments);
 
 	/// Steps to a visible Camp statement, or reports an intervening breakpoint, trap or finish.
 	export DebugStop stepSource(this, DebugAdvance action, CharWriter writer, within allocator)
 	{
 		if (action != DebugAdvance.STEP_IN && action != DebugAdvance.STEP_OVER && action != DebugAdvance.STEP_OUT)
 			return { .status = INVALID_ARGUMENT };
-		return this.runSegment(action, false, writer, sourceStep: true);
+		return this.runFilteredSegment(action, false, writer, sourceStep: true);
 	}
 
-	DebugStop runSegment(DebugAdvance action, bool stopAtEntry, CharWriter writer, bool sourceStep = false,
+	DebugStop runFilteredSegment(DebugAdvance action, bool stopAtEntry, CharWriter writer, bool sourceStep = false,
 		const string[] arguments = default, within allocator)
 	{
 		if (!this.tryEnter())
 			return { .status = BUSY };
 		finally this.leave();
+		DebugStop event = this.runSegment(action, stopAtEntry, writer, sourceStep, arguments);
+		while (event.status == OK && event.reason == DebugStopReason.BREAKPOINT && event.identifier != 0)
+		{
+			uint runtimeId = this.execution.stopBreakpoint(event.identifier);
+			uint identifier = 0;
+			for (uint index = 0; index < this.breakpoints.count; index++)
+				if (this.breakpoints.items[index].runtimeId == runtimeId)
+					identifier = this.breakpoints.items[index].identifier;
+			ProjectDebugBreakpointPolicy* policy = null;
+			for (uint index = 0; index < this.breakpointPolicies.count; index++)
+				if (this.breakpointPolicies.items[index].identifier == identifier)
+					policy = &this.breakpointPolicies.items[index];
+			if (policy == null)
+				break;
+			bool matches = true;
+			if (policy.condition != null)
+			{
+				DebugExpressionResult value;
+				OperationStatus status = this.evaluateParsed(event.identifier, 0, policy.condition.parsed, true, out value);
+				policy.problem = status != OK ? DebugEvaluationStatus.UNREADABLE : value.status;
+				if (policy.problem == DebugEvaluationStatus.OK && value.value.kind != DebugScalarKind.BOOL)
+					policy.problem = DebugEvaluationStatus.TYPE_ERROR;
+				if (policy.problem != DebugEvaluationStatus.OK)
+					break;
+				matches = value.value.bits != 0;
+			}
+			if (matches && policy.hits != uint.MAX)
+				policy.hits++;
+			if (matches && (policy.hitTarget == 0 || policy.hits >= policy.hitTarget))
+				break;
+			event = this.runSegment(sourceStep ? action : DebugAdvance.CONTINUE, false, writer, sourceStep);
+		}
+		return event;
+	}
+
+	DebugStop runSegment(DebugAdvance action, bool stopAtEntry, CharWriter writer, bool sourceStep = false,
+		const string[] arguments = default, within allocator)
+	{
 		uint entryFunction = this.core.compilation.entryFunction();
 		Wstn::RuntimeBreakpoint entry = default;
 		finally if (entry.identifier != 0) this.execution.removeBreakpoint(entry.identifier);
@@ -1571,6 +1658,28 @@ export escaped class DebugSession
 		if (!this.tryEnter())
 			return BUSY;
 		finally this.leave();
+		ParsedDebugExpression parsed = parseDebugExpression(expression);
+		finally releaseSyntaxTree(parsed.tree);
+		return this.evaluateParsed(stop, frame, parsed, false, out result);
+	}
+
+	/// Evaluates an expression prepared in advance, using the paused frame's current values.
+	export OperationStatus evaluatePrepared(this, uint stop, uint frame, const DebugPreparedExpression* expression,
+		out DebugExpressionResult result, within allocator)
+	{
+		result = default;
+		if (expression == null)
+			return INVALID_ARGUMENT;
+		if (!this.tryEnter())
+			return BUSY;
+		finally this.leave();
+		return this.evaluateParsed(stop, frame, expression.parsed, true, out result);
+	}
+
+	OperationStatus evaluateParsed(uint stop, uint frame, ParsedDebugExpression parsed, bool validated,
+		out DebugExpressionResult result, within allocator)
+	{
+		result = default;
 		Wstn::RuntimeFrame selected;
 		uint runtimeFrame;
 		ProjectDebugLocals locals;
@@ -1581,8 +1690,6 @@ export escaped class DebugSession
 		if (locals.lookup != null && !locals.lookup.tryEnter())
 			return BUSY;
 		finally if (locals.lookup != null) locals.lookup.leave();
-		ParsedDebugExpression parsed = parseDebugExpression(expression);
-		finally releaseSyntaxTree(parsed.tree);
 		if (parsed.status != DebugEvaluationStatus.OK)
 		{
 			result.status = parsed.status;
@@ -1604,7 +1711,7 @@ export escaped class DebugSession
 				break;
 			}
 		evaluator.context = &context;
-		if (evaluator.validate(parsed.node, 0))
+		if (validated || evaluator.validate(parsed.node, 0))
 		{
 			evaluator.nodes = 0;
 			evaluator.evaluate(parsed.node, out result.value, 0);
