@@ -32,6 +32,9 @@ campc test app.campbuild                  # run a project's tests
   code instead.
 - A step into a function stops at its first statement, not at its signature or opening brace, and a breakpoint on those
   lines moves to that statement.
+- A debugged test prints its result as `campc test` does, in place of the harness's records.
+- A failed `assert` or `fail` in a debugged test stops the program on the line that made it, with its message, whether
+  or not the test catches it. A continue goes on with the run. The adapter's `traps` exception filter covers it.
 
 ## Building and testing
 

@@ -11,6 +11,8 @@ export enum DebugStopReason
 	TRAP,
 	LIMIT,
 	ENTRY,
+	/// A test's assertion failed: `Std::fail` is about to throw.
+	ASSERTION,
 }
 
 /// How the next debugger segment advances.
@@ -275,6 +277,8 @@ export escaped class DebugSession
 	escaped Wstn::RuntimeExecution* execution;
 	uint entryModule;
 	uint currentGeneration;
+	// Set for a session that debugs one test.
+	escaped DebugTestRun* test;
 	Wstn::WirDiagnosticCode lastTrap;
 	Wstn::RuntimeDebugStop lastStop;
 	nuint busy;
@@ -290,6 +294,11 @@ export escaped class DebugSession
 		this.execution = execution;
 		this.entryModule = entryModule;
 		this.currentGeneration = 1;
+		if (core.testName != null)
+		{
+			this.test = new DebugTestRun(core.testName);
+			this.armAssertionStop();
+		}
 	}
 
 	/// Closes the execution and releases its program references.
@@ -297,6 +306,7 @@ export escaped class DebugSession
 	{
 		within (this.allocator)
 		{
+			delete this.test;
 			delete this.execution;
 			delete this.program;
 			for (uint index = 0; index < this.generations.count; index++)
@@ -693,6 +703,13 @@ export escaped class DebugSession
 		}
 		DebugLogOutput output = { writer, IoError.OK };
 		Wstn::RuntimeCallbacks callbacks = { &output, default, (fn bool(void*, const char*, nuint))writeDebugLog };
+		DebugTestRun* test = this.test;
+		finally if (test != null) test.output = null;
+		if (test != null && writer != default)
+		{
+			test.output = (escaped DebugLogOutput*)&output;
+			callbacks = { test, default, (fn bool(void*, const char*, nuint))writeDebugTestLog };
+		}
 		const Wstn::RuntimeCallbacks* callback = writer == default ? null : &callbacks;
 		Wstn::RuntimeDebugStop stopped = default;
 		fixed string[1] defaultArguments = { this.core.name };
@@ -735,9 +752,95 @@ export escaped class DebugSession
 			stopped.line = source.line;
 			stopped.column = source.column;
 		}
+		if (test != null && reason == DebugStopReason.BREAKPOINT && test.breakpoint != 0
+			&& this.execution.stopBreakpoint(stopped.stopId) == test.breakpoint)
+		{
+			reason = DebugStopReason.ASSERTION;
+			this.readAssertionMessage(stopped.stopId);
+			// The stop is where the assertion was made, not inside `Std::fail`.
+			fixed Wstn::RuntimeFrame[1] top;
+			uint count;
+			uint total;
+			uint first;
+			if (this.listFrames(stopped.stopId, 0, top[..], out count, out total, out first) == OK && count == 1)
+			{
+				stopped.module = top[0].module;
+				stopped.generation = top[0].generation;
+				stopped.line = top[0].line;
+				stopped.column = top[0].column;
+				document = this.sourceDocument(top[0].module, top[0].generation, top[0].sourceFile);
+			}
+		}
 		this.releaseUnusedGenerations();
 		return { status, reason, stopped.stopId, stopped.module, stopped.generation,
 			document, stopped.line, stopped.column, stopped.runtime.returnValue, output.error };
+	}
+
+	// A failed assertion stops the test where it fails: at the entry of `Std::fail`, which every `assert` ends in.
+	void armAssertionStop()
+	{
+		DebugTestRun* test = this.test;
+		for (uint index = 0; test != null && index < this.core.inputs.count; index++)
+		{
+			const Wstn::WirModuleImage* image = this.core.inputs.at(index).image;
+			uint module = 0;
+			if (image == null || !this.program.findModule(index, out module))
+				continue;
+			nuint length;
+			const byte* bytes = image.getBytes(out length);
+			const char[] fail = "camp_fail";
+			uint function = Wstn::findPublishedWirFunction(bytes, length, fail.elements, fail.length);
+			if (function == 0)
+				continue;
+			Wstn::RuntimeBreakpoint placed = this.execution.addModuleInstructionBreakpoint(module, function, 0);
+			if (placed.status != Wstn::WirRuntimeBreakpointStatus.BOUND)
+				return;
+			const char[] assertion = "camp_assert";
+			test.module = module;
+			test.failFunction = function;
+			test.assertFunction = Wstn::findPublishedWirFunction(bytes, length, assertion.elements, assertion.length);
+			test.breakpoint = placed.identifier;
+			return;
+		}
+	}
+
+	// Reads the message `Std::fail` was given, its first argument, while the stop is at its entry.
+	void readAssertionMessage(uint stop)
+	{
+		DebugTestRun* test = this.test;
+		test.stop = stop;
+		test.messageLength = 0;
+		Wstn::RuntimeFrameValue message;
+		within (this.allocator)
+		{
+			if (this.execution.readFrameValue(stop, 0, Wstn::RuntimeFrameValueSource.ARGUMENT, 0, out message)
+				!= Wstn::WirRuntimeInspectionStatus.OK || !message.hasScalar || message.bits == 0)
+				return;
+			fixed byte[1] next;
+			while (test.messageLength < test.message.length
+				&& this.execution.copyPointeeBytes(stop, message.bits + test.messageLength, next[..])
+					== Wstn::WirRuntimeInspectionStatus.OK
+				&& next[0] != 0)
+				test.message[test.messageLength++] = (char)next[0];
+		}
+	}
+
+	/// Copies the message of the failed assertion the program is stopped at.
+	export OperationStatus copyAssertionMessage(this, char[] destination, out nuint required)
+	{
+		required = 0;
+		if (!this.tryEnter())
+			return BUSY;
+		finally this.leave();
+		DebugTestRun* test = this.test;
+		if (test == null || test.stop == 0 || test.stop != this.lastStop.stopId)
+			return NOT_FOUND;
+		required = test.messageLength;
+		if (destination.length < required)
+			return BUFFER_TOO_SMALL;
+		const char[] message = test.message[..test.messageLength];
+		message.copyTo<char>(destination[..required]);
+		return OK;
 	}
 
 	Wstn::RuntimeDebugStop stepBetweenStatements(Wstn::RuntimeStepKind kind, const Wstn::RuntimeCallbacks* callback,
@@ -848,11 +951,14 @@ export escaped class DebugSession
 		total = 0;
 		first = 0;
 		fixed Wstn::RuntimeFrame[16] page;
+		DebugTestRun* test = this.test;
 		for (uint pass = 0; pass < 2; pass++)
 		{
 			uint next = 0;
 			uint written;
 			uint all;
+			// At a failed assertion the list starts where it was made: above that are `fail` and `assert`.
+			bool leading = pass == 0 && test != null && stop != 0 && stop == test.stop;
 			do
 			{
 				Wstn::WirRuntimeInspectionStatus status = this.execution.readFrames(stop, next, page[..], out written, out all);
@@ -861,6 +967,11 @@ export escaped class DebugSession
 				for (uint index = 0; index < written; index++)
 				{
 					Wstn::RuntimeFrame frame = page[index];
+					if (leading && ((frame.module == test.module
+							&& (frame.function == test.failFunction || frame.function == test.assertFunction))
+						|| (uint)this.sourceDocument(frame.module, frame.generation, frame.sourceFile) == 0))
+						continue;
+					leading = false;
 					if (pass == 0 && this.isHiddenFunction(frame.module, frame.generation, frame.function))
 						continue;
 					if (total >= start && count < destination.length)
@@ -1474,13 +1585,13 @@ DebugBreakpoint describeProjectBreakpoint(Wstn::RuntimeBreakpoint placed, Docume
 	return { status, placed.identifier, document, placed.line == 0 ? line : placed.line };
 }
 
-struct DebugLogOutput
+internal struct DebugLogOutput
 {
 	CharWriter writer;
 	IoError error;
 }
 
-bool writeDebugLog(void* context, const char* bytes, nuint length)
+internal bool writeDebugLog(void* context, const char* bytes, nuint length)
 {
 	DebugLogOutput* output = (DebugLogOutput*)context;
 	const char[] text = { .elements = bytes, .length = length };
