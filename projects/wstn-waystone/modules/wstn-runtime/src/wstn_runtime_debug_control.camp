@@ -1,7 +1,8 @@
 namespace Wstn;
 
-/// Specifies the maximum breakpoints retained by one debugger execution.
-public inline uint WIR_RUNTIME_MAX_BREAKPOINT_COUNT = 64;
+/// The opcode that marks a breakpoint in a debugger's copy of the code. The WIR format reserves it, so a loaded image
+/// never holds it.
+internal inline byte WIR_RUNTIME_BREAK_OPCODE = (byte)0xF0;
 
 inline nuint WIR_DEBUG_STATE_IDLE = 0;
 internal inline nuint WIR_DEBUG_STATE_RUNNING = 1;
@@ -153,6 +154,24 @@ internal struct WirRuntimeInspectionRange
 
 inline uint WIR_RUNTIME_INSPECTION_HANDLE_CAPACITY = 256;
 
+// A breakpoint and where it stands in the debugger's code.
+internal struct WirRuntimeBreakpointEntry
+{
+	WirRuntimeBreakpoint breakpoint;
+	// The opcode byte that holds the breakpoint, or null while none does, and the opcode it replaced.
+	escaped byte* site;
+	byte replaced;
+}
+
+// The debugger's own copy of one module generation's code section, which its breakpoints are written into.
+internal struct WirRuntimeDebugCode
+{
+	/// The address of the code it was copied from, which only identifies it.
+	nuint original;
+	WirRuntimeModuleGenerationId generation;
+	byte[] copy;
+}
+
 internal struct WirRuntimeDebugController
 {
 	// Inspection handles are valid for one stop. The table is refilled lazily when a handle is
@@ -160,9 +179,13 @@ internal struct WirRuntimeDebugController
 	fixed WirRuntimeInspectionRange[WIR_RUNTIME_INSPECTION_HANDLE_CAPACITY] inspectionRanges;
 	uint inspectionRangeCount;
 	uint inspectionRangeStop;
-	fixed WirRuntimeBreakpoint[WIR_RUNTIME_MAX_BREAKPOINT_COUNT] breakpoints;
+	// What holds the breakpoints and the code copies.
+	escaped Allocator* allocator;
+	escaped WirRuntimeBreakpointEntry[] breakpoints;
 	uint breakpointCount;
 	uint nextBreakpointId;
+	escaped WirRuntimeDebugCode[] codes;
+	uint codeCount;
 	escaped WirRuntimeExecutionFrame[] frames;
 	uint frameCount;
 	uint frameLimit;
@@ -210,10 +233,21 @@ internal struct WirRuntimeDebugController
 	uint nativeCalls;
 }
 
-internal void initializeRuntimeDebugController(WirRuntimeDebugController* controller)
+internal void initializeRuntimeDebugController(WirRuntimeDebugController* controller, within allocator)
 {
 	*controller = default;
+	controller.allocator = (escaped Allocator*)allocator;
 	controller.nextBreakpointId = 1;
+}
+
+/// Frees the breakpoints and the code copies, which outlast a run.
+internal void releaseRuntimeDebugBreakpoints(WirRuntimeDebugController* controller)
+{
+	releaseRuntimeDebugCode(controller);
+	within (controller.allocator)
+		delete controller.breakpoints;
+	controller.breakpoints = default;
+	controller.breakpointCount = 0;
 }
 
 internal void disposeRuntimeDebugController(
@@ -334,13 +368,16 @@ internal void completeRuntimeDebugController(
 		WIR_DEBUG_STATE_COMPLETED);
 }
 
+/// What the interpreter asks between instructions: every few dozen, and before each one while a step is under way.
+/// [site] is the opcode byte of the next instruction in the debugger's code, or null when it has no copy.
 internal bool shouldStopRuntimeDebugController(
 	WirRuntimeDebugController* controller,
 	WirRuntimeModule* module,
 	WirFunctionId function,
 	uint pc,
 	uint frameDepth,
-	WirRuntimeModuleGenerationId generation)
+	WirRuntimeModuleGenerationId generation,
+	const byte* site)
 {
 	if (atomicCompareExchange(&controller.pauseRequested, 1, 0) == 1)
 	{
@@ -354,37 +391,11 @@ internal bool shouldStopRuntimeDebugController(
 		return true;
 	}
 
-	if (controller.skipCurrent
-		&& controller.skipFunction.raw() == function.raw()
-		&& controller.skipPc == pc
-		&& controller.skipDepth == frameDepth
-		&& controller.skipModule == runtimeModuleProgramIndex(module))
-	{
-		controller.skipCurrent = false;
+	bool resumed = runtimeDebugResumesAt(controller, module, function, pc, frameDepth);
+	// The instruction that a run resumes from does not stop it again; a breakpoint there is passed when it is reached.
+	controller.skipCurrent = resumed && site != null && *site == WIR_RUNTIME_BREAK_OPCODE;
+	if (resumed)
 		return false;
-	}
-	controller.skipCurrent = false;
-
-	for (uint index = 0; index < controller.breakpointCount; index++)
-	{
-		WirRuntimeBreakpoint breakpoint = controller.breakpoints[index];
-		if (breakpoint.status == BOUND
-			&& breakpoint.function.raw() == function.raw()
-			&& breakpoint.pc == pc
-			&& (breakpoint.generation == (WirRuntimeModuleGenerationId)0 || breakpoint.generation == generation)
-			&& breakpoint.module == runtimeModuleProgramIndex(module))
-		{
-			recordRuntimeDebugStop(
-				controller,
-				module,
-				BREAKPOINT,
-				function,
-				pc,
-				frameDepth,
-				breakpoint.id);
-			return true;
-		}
-	}
 
 	bool step = controller.stepMode == IN
 		|| (controller.stepMode == OVER && frameDepth <= controller.stepDepth)
@@ -394,8 +405,153 @@ internal bool shouldStopRuntimeDebugController(
 	WirRuntimeDebugStopReason reason = controller.stepMode == IN
 		? STEP_IN
 		: controller.stepMode == OVER ? STEP_OVER : STEP_OUT;
-	recordRuntimeDebugStop(controller, module, reason, function, pc, frameDepth);
+	WirRuntimeBreakpointEntry* hit = findRuntimeBreakpointAt(controller, site, generation);
+	if (hit != null)
+		recordRuntimeDebugStop(controller, module, BREAKPOINT, function, pc, frameDepth, hit.breakpoint.id);
+	else
+		recordRuntimeDebugStop(controller, module, reason, function, pc, frameDepth);
 	return true;
+}
+
+/// What the interpreter asks when it reaches the breakpoint opcode at [site]. False runs the instruction it replaced.
+internal bool stopAtRuntimeBreakpoint(
+	WirRuntimeDebugController* controller,
+	WirRuntimeModule* module,
+	WirFunctionId function,
+	uint pc,
+	uint frameDepth,
+	WirRuntimeModuleGenerationId generation,
+	const byte* site)
+{
+	if (controller.skipCurrent && runtimeDebugResumesAt(controller, module, function, pc, frameDepth))
+	{
+		controller.skipCurrent = false;
+		return false;
+	}
+	WirRuntimeBreakpointEntry* hit = findRuntimeBreakpointAt(controller, site, generation);
+	if (hit == null)
+		return false;
+	recordRuntimeDebugStop(controller, module, BREAKPOINT, function, pc, frameDepth, hit.breakpoint.id);
+	return true;
+}
+
+bool runtimeDebugResumesAt(WirRuntimeDebugController* controller, WirRuntimeModule* module, WirFunctionId function,
+	uint pc, uint frameDepth) =>
+	controller.skipCurrent
+		&& controller.skipFunction.raw() == function.raw()
+		&& controller.skipPc == pc
+		&& controller.skipDepth == frameDepth
+		&& controller.skipModule == runtimeModuleProgramIndex(module);
+
+WirRuntimeBreakpointEntry* findRuntimeBreakpointAt(WirRuntimeDebugController* controller, const byte* site,
+	WirRuntimeModuleGenerationId generation)
+{
+	// A breakpoint that is nowhere in the code has no site either.
+	for (uint index = 0; site != null && index < controller.breakpointCount; index++)
+	{
+		WirRuntimeBreakpointEntry* entry = &controller.breakpoints[index];
+		if (entry.site == site
+			&& (entry.breakpoint.generation == (WirRuntimeModuleGenerationId)0 || entry.breakpoint.generation == generation))
+			return entry;
+	}
+	return null;
+}
+
+/// Returns the debugger's copy of [code], the code section of the generation [generation], and makes it at the first
+/// call. [module] is the module of the program that the generation belongs to.
+internal byte[] runtimeDebugCode(WirRuntimeDebugController* controller, WirRuntimeModule* module,
+	WirRuntimeModuleGenerationId generation, const byte[] code)
+{
+	for (uint index = 0; index < controller.codeCount; index++)
+	{
+		WirRuntimeDebugCode* existing = &controller.codes[index];
+		if (existing.original == (nuint)code.elements && existing.generation == generation)
+			return existing.copy;
+	}
+	within (controller.allocator)
+	{
+		if (controller.codeCount >= controller.codes.length)
+		{
+			WirRuntimeDebugCode[] grown = new WirRuntimeDebugCode[controller.codes.length + 8];
+			if (grown.elements == null)
+				return default;
+			for (uint index = 0; index < controller.codeCount; index++)
+				grown[index] = controller.codes[index];
+			delete controller.codes;
+			controller.codes = (escaped WirRuntimeDebugCode[])grown;
+		}
+		byte[] copy = new byte[code.length];
+		if (copy.elements == null)
+			return default;
+		for (nuint index = 0; index < code.length; index++)
+			copy[index] = code[index];
+		controller.codes[controller.codeCount] = { (nuint)code.elements, generation, copy };
+		controller.codeCount++;
+		// A breakpoint on a function or an instruction holds in every generation, so a new one takes it too.
+		for (uint index = 0; module != null && index < controller.breakpointCount; index++)
+			if (controller.breakpoints[index].breakpoint.generation == (WirRuntimeModuleGenerationId)0
+				&& controller.breakpoints[index].breakpoint.module == runtimeModuleProgramIndex(module))
+				plantRuntimeBreakpoint(controller, module, &controller.breakpoints[index]);
+		return copy;
+	}
+}
+
+void releaseRuntimeDebugCode(WirRuntimeDebugController* controller)
+{
+	for (uint index = 0; index < controller.breakpointCount; index++)
+		controller.breakpoints[index].site = null;
+	within (controller.allocator)
+	{
+		for (uint index = 0; index < controller.codeCount; index++)
+			delete controller.codes[index].copy;
+		delete controller.codes;
+	}
+	controller.codes = default;
+	controller.codeCount = 0;
+}
+
+// Writes the breakpoint opcode over the instruction of a bound breakpoint, in the current version of its function.
+void plantRuntimeBreakpoint(WirRuntimeDebugController* controller, WirRuntimeModule* module,
+	WirRuntimeBreakpointEntry* entry)
+{
+	if (entry.breakpoint.status != BOUND)
+		return;
+	WirRuntimeFunctionVersion version;
+	if (!findRuntimeFunctionVersion(module, entry.breakpoint.function, out version))
+		return;
+	WirRuntimeModule* source = getRuntimeFunctionVersionModule(module, version);
+	if (source == null)
+		source = module;
+	WirSectionView section;
+	if (!runtimeCachedSection(&source.context, source.image, CODE, out section))
+		return;
+	const byte[] code = section.payload();
+	byte[] copy = runtimeDebugCode(controller, module, source.generationId, code);
+	if (copy.elements == null)
+		return;
+	nuint word = (nuint)version.definition.codeFirst + entry.breakpoint.pc;
+	// The instruction after a bank prefix runs as one with it, so the breakpoint goes on the prefix.
+	if (entry.breakpoint.pc != 0 && code[(word - 1) * WIR_INSTRUCTION_SIZE] == (byte)WirOpcode.BANK)
+		word--;
+	nuint offset = word * WIR_INSTRUCTION_SIZE;
+	if (offset >= copy.length)
+		return;
+	entry.site = (escaped byte*)&copy[offset];
+	entry.replaced = code[offset];
+	copy[offset] = WIR_RUNTIME_BREAK_OPCODE;
+}
+
+// Takes a breakpoint out of the code, unless another one stands on the same instruction.
+void liftRuntimeBreakpoint(WirRuntimeDebugController* controller, WirRuntimeBreakpointEntry* entry)
+{
+	byte* site = entry.site;
+	if (site == null)
+		return;
+	entry.site = null;
+	for (uint index = 0; index < controller.breakpointCount; index++)
+		if (controller.breakpoints[index].site == site)
+			return;
+	*site = entry.replaced;
 }
 
 void recordRuntimeDebugStop(
@@ -538,14 +694,27 @@ WirRuntimeBreakpoint addRuntimeBreakpoint(
 {
 	if (controller.breakpointCount >= controller.breakpoints.length)
 	{
-		breakpoint.status = LIMIT_REACHED;
-		return breakpoint;
+		within (controller.allocator)
+		{
+			WirRuntimeBreakpointEntry[] grown = new WirRuntimeBreakpointEntry[controller.breakpoints.length * 2 + 16];
+			if (grown.elements == null)
+			{
+				breakpoint.status = LIMIT_REACHED;
+				return breakpoint;
+			}
+			for (uint index = 0; index < controller.breakpointCount; index++)
+				grown[index] = controller.breakpoints[index];
+			delete controller.breakpoints;
+			controller.breakpoints = (escaped WirRuntimeBreakpointEntry[])grown;
+		}
 	}
 	breakpoint.id = (WirRuntimeBreakpointId)controller.nextBreakpointId++;
 	breakpoint.module = runtimeModuleProgramIndex(module);
 	resolveRuntimeBreakpoint(module, &breakpoint);
-	controller.breakpoints[controller.breakpointCount] = breakpoint;
+	WirRuntimeBreakpointEntry* entry = &controller.breakpoints[controller.breakpointCount];
+	*entry = { .breakpoint = breakpoint };
 	controller.breakpointCount++;
+	plantRuntimeBreakpoint(controller, module, entry);
 	return breakpoint;
 }
 
@@ -555,8 +724,9 @@ internal bool removeRuntimeBreakpoint(
 {
 	for (uint index = 0; index < controller.breakpointCount; index++)
 	{
-		if ((uint)controller.breakpoints[index].id != (uint)id)
+		if ((uint)controller.breakpoints[index].breakpoint.id != (uint)id)
 			continue;
+		liftRuntimeBreakpoint(controller, &controller.breakpoints[index]);
 		for (uint move = index + 1; move < controller.breakpointCount; move++)
 			controller.breakpoints[move - 1] = controller.breakpoints[move];
 		controller.breakpointCount--;
@@ -572,9 +742,9 @@ internal bool getRuntimeBreakpoint(
 {
 	for (uint index = 0; index < controller.breakpointCount; index++)
 	{
-		if ((uint)controller.breakpoints[index].id == (uint)id)
+		if ((uint)controller.breakpoints[index].breakpoint.id == (uint)id)
 		{
-			breakpoint = controller.breakpoints[index];
+			breakpoint = controller.breakpoints[index].breakpoint;
 			return true;
 		}
 	}
@@ -589,12 +759,19 @@ internal void resolveRuntimeBreakpoints(
 {
 	// Only the breakpoints in the module that was replaced resolve again; the other modules of the program stay as they are.
 	uint moduleIndex = runtimeModuleProgramIndex(module);
+	// The copies are of the code that was replaced, so every breakpoint goes into a new one.
+	releaseRuntimeDebugCode(controller);
 	for (uint index = 0; index < controller.breakpointCount; index++)
 	{
-		if (controller.breakpoints[index].module != previousIndex)
-			continue;
-		controller.breakpoints[index].module = moduleIndex;
-		resolveRuntimeBreakpoint(module, &controller.breakpoints[index]);
+		WirRuntimeBreakpointEntry* entry = &controller.breakpoints[index];
+		if (entry.breakpoint.module == previousIndex)
+		{
+			entry.breakpoint.module = moduleIndex;
+			resolveRuntimeBreakpoint(module, &entry.breakpoint);
+		}
+		WirRuntimeModule* target = entry.breakpoint.module < module.context.programModules.length
+			? module.context.programModules[entry.breakpoint.module].module : module;
+		plantRuntimeBreakpoint(controller, target, entry);
 	}
 }
 
@@ -675,11 +852,13 @@ internal bool rebindRuntimeSourceBreakpoint(WirRuntimeDebugController* controlle
 {
 	for (uint index = 0; index < controller.breakpointCount; index++)
 	{
-		WirRuntimeBreakpoint* breakpoint = &controller.breakpoints[index];
-		if (breakpoint.id != identifier || breakpoint.kind != SOURCE)
+		WirRuntimeBreakpointEntry* entry = &controller.breakpoints[index];
+		if (entry.breakpoint.id != identifier || entry.breakpoint.kind != SOURCE)
 			continue;
-		breakpoint.sourceFile = sourceFile;
-		resolveRuntimeBreakpoint(module, breakpoint);
+		liftRuntimeBreakpoint(controller, entry);
+		entry.breakpoint.sourceFile = sourceFile;
+		resolveRuntimeBreakpoint(module, &entry.breakpoint);
+		plantRuntimeBreakpoint(controller, module, entry);
 		return true;
 	}
 	return false;

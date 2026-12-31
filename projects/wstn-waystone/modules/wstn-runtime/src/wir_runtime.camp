@@ -292,6 +292,9 @@ public struct WirRuntimeContext
 	ulong maxInstructions;
 	uint instructionCheckInterval;
 	ulong executedInstructions;
+	// The instruction count at which the interpreter next looks at the limits, cancellation and a debugger. It lives
+	// here, so that a nested run or a resuming debugger can bring the next look forward.
+	ulong nextCheck;
 	nuint cancellationAddress;
 	escaped WirRuntimeDeadlineProbe deadlineProbe;
 	WirFunctionId activeFunction;
@@ -1835,8 +1838,6 @@ long executeRuntimeFrame(
 	WirRuntimeFunction function = frame.function;
 	WirFunctionId functionId = function.id;
 	ulong guardedBelow = context.guardedBelow;
-	if (debug != null)
-		debug.faultFrame = (escaped WirRuntimeExecutionFrame*)frame;
 	WirRuntimeContext* tableOwner = sourceModule != null ? &sourceModule.context : context;
 	const WirRuntimeRegisterInfo[] registerInfo = runtimeFunctionRegisterInfo(tableOwner, function);
 
@@ -1848,6 +1849,17 @@ long executeRuntimeFrame(
 	}
 
 	WirCodeView code = image.codeView(codeSection);
+	// A debugger's run reads its own copy of the code, which holds its breakpoints.
+	WirCodeView written = code;
+	byte[] debugCode = default;
+	if (debug != null)
+	{
+		debug.faultFrame = (escaped WirRuntimeExecutionFrame*)frame;
+		debugCode = runtimeDebugCode(debug, loaded, sourceModule != null ? sourceModule.generationId
+			: loaded != null ? loaded.generationId : default, codeSection.payload());
+		if (debugCode.elements != null)
+			code = WirCodeView.over(debugCode);
+	}
 	// The sections that instructions of this frame read, found once for the frame.
 	WirSectionView localObjectSection;
 	bool hasLocalObjects = runtimeCachedSection(tableOwner, image, LOCAL_OBJECTS, out localObjectSection);
@@ -1867,7 +1879,8 @@ long executeRuntimeFrame(
 	// The instruction count at which the instruction limit, cancellation, deadline and yield checks next
 	// have to run: the next multiple of the check interval or the instruction limit, whichever comes first.
 	// Zero makes the first instruction run them.
-	ulong nextCheck = 0;
+	ulong limitCheck = 0;
+	context.nextCheck = 0;
 	WirRuntimeGenerationCoverage* coverage = loaded == null ? null
 		: findRuntimeCoverageGeneration(loaded.storage.coverage, frame.version.generation);
 	WirRuntimeCoveredFunction covered = default;
@@ -1878,45 +1891,59 @@ long executeRuntimeFrame(
 	{
 		context.activeFunction = function.id;
 		context.activePc = pc;
-		if (context.executedInstructions >= nextCheck)
+		if (context.executedInstructions >= context.nextCheck)
 		{
-			if (shouldStopRuntimeExecution(context, result, function.id, pc))
+			if (context.executedInstructions >= limitCheck)
 			{
-				frame.pc = pc;
-				return 0;
-			}
-			if (context.executedInstructions % context.instructionCheckInterval == 0)
-			{
-				yieldRuntimeInterpreter(context, result);
-				if (result.trapped)
+				if (shouldStopRuntimeExecution(context, result, function.id, pc))
 				{
 					frame.pc = pc;
 					return 0;
 				}
+				if (context.executedInstructions % context.instructionCheckInterval == 0)
+				{
+					yieldRuntimeInterpreter(context, result);
+					if (result.trapped)
+					{
+						frame.pc = pc;
+						return 0;
+					}
+				}
+				limitCheck = (context.executedInstructions / context.instructionCheckInterval + 1) * context.instructionCheckInterval;
+				if (context.maxInstructions != 0 && context.maxInstructions < limitCheck)
+					limitCheck = context.maxInstructions;
 			}
-			nextCheck = (context.executedInstructions / context.instructionCheckInterval + 1) * context.instructionCheckInterval;
-			if (context.maxInstructions != 0 && context.maxInstructions < nextCheck)
-				nextCheck = context.maxInstructions;
+			context.nextCheck = limitCheck;
+			if (debug != null)
+			{
+				// Without a copy of the code, which takes memory, there is no breakpoint to meet, and pause and step still work.
+				const byte* site = debugCode.elements != null
+					? &debugCode[(function.codeFirst + pc) * WIR_INSTRUCTION_SIZE] : null;
+				if (shouldStopRuntimeDebugController(debug, loaded, function.id, pc, context.activeFrameDepth,
+					frame.version.generation, site))
+				{
+					frame.pc = pc;
+					return 0;
+				}
+				if (debug.stepMode != NONE)
+					context.nextCheck = context.executedInstructions + 1;
+			}
+			if (loaded != null && (loaded.debugStep || loaded.hasBreakpoint))
+			{
+				if (shouldStopRuntimeDebug(loaded, function.id, pc))
+				{
+					trapRuntime(result, image, RUNTIME_TRAP, function.id, pc);
+					return 0;
+				}
+				context.nextCheck = context.executedInstructions + 1;
+			}
 		}
-		if (debug != null && shouldStopRuntimeDebugController(
-			debug,
-			loaded,
-			function.id,
-			pc,
-			context.activeFrameDepth,
-			frame.version.generation))
-		{
-			frame.pc = pc;
-			return 0;
-		}
-		if (shouldStopRuntimeDebug(loaded, function.id, pc))
-		{
-			trapRuntime(result, image, RUNTIME_TRAP, function.id, pc);
-			return 0;
-		}
-		if (coverage != null)
-			coveragePrevious = recordRuntimeCoverage(coverage, covered.counterFirst + pc, coveragePrevious);
 		WirInstruction instruction = code.instructionAt(function.codeFirst + pc);
+		// A breakpoint that lets the run pass comes back here with the instruction it replaced.
+		decode:
+		// A breakpoint counts with the instruction it replaced, once that runs.
+		if (coverage != null && (byte)(instruction.raw() & (uint)0xFF) != WIR_RUNTIME_BREAK_OPCODE)
+			coveragePrevious = recordRuntimeCoverage(coverage, covered.counterFirst + pc, coveragePrevious);
 		// The operands are decoded here once: the accessors live in another module, so each call stays a call.
 		uint instructionBits = instruction.raw();
 		byte opcode = (byte)(instructionBits & (uint)0xFF);
@@ -2928,6 +2955,21 @@ long executeRuntimeFrame(
 			context.activePc = pc;
 			goto dispatch;
 		}
+		else if (opcode == WIR_RUNTIME_BREAK_OPCODE && debugCode.elements != null)
+		{
+			// The instruction has not run yet.
+			context.executedInstructions--;
+			if (loaded != null)
+				loaded.profile.executedInstructions--;
+			if (stopAtRuntimeBreakpoint(debug, loaded, function.id, pc, context.activeFrameDepth,
+				frame.version.generation, &debugCode[(function.codeFirst + pc) * WIR_INSTRUCTION_SIZE]))
+			{
+				frame.pc = pc;
+				return 0;
+			}
+			instruction = written.instructionAt(function.codeFirst + pc);
+			goto decode;
+		}
 		else
 		{
 			trapRuntime(result, image, RUNTIME_UNSUPPORTED_INSTRUCTION, functionId, pc);
@@ -3790,6 +3832,8 @@ long executeNativeImport(WirRuntimeContext* context, WirImageView image, WirRunt
 // destination of an aggregate result.
 long callNativeImport(WirRuntimeContext* context, WirImageView image, WirRuntimeModule* loaded, WirBoundModule* module, WirRuntimeHost* host, WirBoundImport import, long* values, byte argumentCount, ushort resultRegister, const long* callerResult, WirRuntimeResult* result, WirFunctionId caller, uint pc, within allocator)
 {
+	// A pause requested while native code runs takes effect at the return, and so does a step begun in a callback.
+	finally context.nextCheck = 0;
 	WirNativeImportCall nativeCall = default;
 	nativeCall.libraryName = import.libraryName();
 	nativeCall.entryName = import.entryName();
@@ -3879,6 +3923,7 @@ long executeNativeIndirect(WirRuntimeContext* context, WirImageView image, WirBo
 	long address, ushort pointerRegister, WirCallsiteId callsite, long[] registers, ushort resultRegister,
 	WirRuntimeResult* result, WirFunctionId caller, uint pc, within allocator)
 {
+	finally context.nextCheck = 0;
 	ushort firstArgumentRegister = 0;
 	byte argumentCount = 0;
 	WirTypeId returnType = (WirTypeId)0;

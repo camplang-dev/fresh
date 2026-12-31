@@ -103,7 +103,7 @@ Use `addSourceBreakpoint()`, `addInstructionBreakpoint()`, or
 - `UNBOUND` when the source or function is known but the exact requested
   location is not executable;
 - `PENDING` when a source file is absent and may appear after reload; or
-- `LIMIT_REACHED` when the execution already retains 64 breakpoints.
+- `LIMIT_REACHED` when there is no memory left for another breakpoint.
 
 Source breakpoints are exact. Waystone does not silently move a breakpoint from
 an inactive or unreachable line to a nearby active line. A producer that wants to know
@@ -111,6 +111,9 @@ whether a function or block the facts of the target leave out holds an instructi
 `WirLoadedModule.isInstructionActive()`, which is also how coverage tells inactive code. Function breakpoints
 bind to instruction zero. `findBreakpoint()` reads the current resolution, and
 `removeBreakpoint()` removes it.
+
+A debugger run reads its own copy of each module's code, and a breakpoint takes the place of the instruction there.
+There is no limit on their number, and they cost nothing until one is reached.
 
 `reloadDebugModule()` switches an idle or paused execution to another module
 from the same runtime instance. Reload invalidates the current stop and
@@ -120,8 +123,9 @@ re-resolves retained breakpoints, so a pending breakpoint can become bound.
 
 `requestPause()` atomically publishes a cooperative request only while an
 interpreter segment is running. `getPausePending()` reports whether that request
-is waiting for a safe point. Waystone stops before the next interpreted
-instruction and reports `PAUSE_REQUEST`.
+is waiting for a safe point. Waystone looks for the request with its other
+execution checks, every `instructionCheckInterval` instructions (64 unless set),
+then stops and reports `PAUSE_REQUEST`.
 
 Native imports are not suspension points. A pause requested during a native
 call remains pending until the call returns; the runtime never claims that the
