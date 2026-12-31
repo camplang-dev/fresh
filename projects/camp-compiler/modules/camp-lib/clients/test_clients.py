@@ -31,7 +31,8 @@ def check_debugger(root, dist, rpath, env):
     client = dist / "debug-test"
     compile_client(selected / "client.c", client, dist, rpath)
     result = subprocess.run([client], cwd=selected, env=env, check=True, capture_output=True, text=True)
-    if "camp-test-child:2" not in result.stdout or "camp-test-record:1passed" not in result.stdout:
+    if ("passed: Fixture::chosen" not in result.stdout or "> passed: child" not in result.stdout
+            or "camp-test-record:" in result.stdout):
         raise RuntimeError(f"Selected debugger test did not report a passing child: {result.stdout}")
     expressions = root / "debug_expression"
     for name in ("expression", "expression-rebind"):
