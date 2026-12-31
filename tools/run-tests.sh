@@ -92,8 +92,25 @@ campc_test() {
 		# The build compiler builds WIR by default; unit tests run as native programs.
 		[ "$tool" != "$builder" ] || set -- $(native_target_options "$tool") "$@"
 	fi
+	# Debugger collection tests need the Std image the current tree produces, rather than the test executable's
+	# inferred installation. The image belongs to the test scratch and is built by the same compiler as the tests.
+	local dap_home=""
+	if [ "$build" = camp-dap.campbuild ]; then
+		dap_home="$logdir/dap-home"
+		mkdir -p "$dap_home/lib/std"
+		if ! (cd "$repo_root/projects/std-lib" && env -u CAMP_HOME "$tool" build std-lib.campbuild --profile RELEASE \
+			-o "$dap_home/lib/std/std.wir") >> "$log" 2>&1; then
+			echo "run-tests: could not build Std for the debugger tests" | tee -a "$log" >&2
+			failed_groups=$((failed_groups + 1))
+			passed_lines+=("$dir: Std build failed")
+			return 1
+		fi
+	fi
 	local out="$logdir/run.$$.txt"
-	if [ -n "$scenario_compiler" ]; then
+	if [ -n "$dap_home" ]; then
+		echo "+ (cd $dir && CAMP_HOME=$dap_home $tool test $build $*)" | tee -a "$log"
+		(cd "$repo_root/$dir" && CAMP_HOME="$dap_home" "$tool" test "$build" "$@") > "$out" 2>&1
+	elif [ -n "$scenario_compiler" ]; then
 		echo "+ (cd $dir && env -u CAMP_HOME CAMP_SCENARIO_COMPILER=$scenario_compiler $tool test $build $*)" | tee -a "$log"
 		(cd "$repo_root/$dir" && env -u CAMP_HOME CAMP_SCENARIO_COMPILER="$scenario_compiler" "$tool" test "$build" "$@") > "$out" 2>&1
 	else

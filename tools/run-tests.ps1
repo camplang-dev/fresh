@@ -100,6 +100,24 @@ function Invoke-CampcTest([string]$Dir, [string]$Build, [string[]]$Options = @()
 	Push-Location (Join-Path $repoRoot $Dir)
 	try {
 		Remove-Item Env:CAMP_HOME -ErrorAction SilentlyContinue
+		if ($Build -eq 'camp-dap.campbuild') {
+			$dapHome = Join-Path $logDir 'dap-home'
+			$stdDir = Join-Path $dapHome 'lib/std'
+			New-Item -ItemType Directory -Force -Path $stdDir | Out-Null
+			Push-Location (Join-Path $repoRoot 'projects/std-lib')
+			try {
+				$stdOut = Invoke-Captured { & $compiler build 'std-lib.campbuild' --profile RELEASE -o (Join-Path $stdDir 'std.wir') }
+				$stdStatus = $LASTEXITCODE
+			} finally { Pop-Location }
+			Add-Content -Path $log -Value $stdOut
+			if ($stdStatus -ne 0) {
+				$script:failed++
+				$script:lines += "${Dir}: Std build failed"
+				Write-Output 'run-tests: could not build Std for the debugger tests'
+				return
+			}
+			$env:CAMP_HOME = $dapHome
+		}
 		if ($usesScenarioCompiler) { $env:CAMP_SCENARIO_COMPILER = $compiler }
 		$out = Invoke-Captured { & $compiler test $Build @Options }
 		$status = $LASTEXITCODE
