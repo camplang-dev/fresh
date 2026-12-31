@@ -13,6 +13,9 @@ export enum DebugStopReason
 	ENTRY,
 	/// A test's assertion failed: `Std::fail` is about to throw.
 	ASSERTION,
+	/// The instructions that the caller allowed are used up. `CONTINUE` goes on with what was running, and
+	/// `requestPause` turns this stop into a pause.
+	SLICE,
 }
 
 /// How the next debugger segment advances.
@@ -280,6 +283,21 @@ export escaped class DebugProgram
 		=> openCapturedDebugSession(this.core, out status);
 }
 
+/// Where a step by statement, or by instruction, stands between the runtime's steps.
+internal struct DebugSourceStep
+{
+	bool active;
+	/// Whether the step is by instruction.
+	bool instructions;
+	Wstn::RuntimeStepKind kind;
+	Wstn::RuntimeStepKind next;
+	Wstn::RuntimeDebugStop start;
+	DebugSourceLocation startLocation;
+	uint startDepth;
+	uint walked;
+	uint guard;
+}
+
 /// Owns a linked program and its cooperative execution state.
 export escaped class DebugSession
 {
@@ -292,6 +310,10 @@ export escaped class DebugSession
 	escaped DebugTestRun* test;
 	Wstn::WirDiagnosticCode lastTrap;
 	Wstn::RuntimeDebugStop lastStop;
+	// The step by statement that a slice interrupted.
+	DebugSourceStep sourceStep;
+	// The breakpoint that `start` stops at the entry with, kept while slices end before the program reaches it.
+	Wstn::RuntimeBreakpoint entryBreakpoint;
 	nuint busy;
 	Table<DebugGeneration> generations;
 	Table<DebugSourceBreakpoint> breakpoints;
@@ -756,8 +778,30 @@ export escaped class DebugSession
 		return OK;
 	}
 
-	/// Requests a cooperative pause at the next safe point.
-	export bool requestPause(this) => this.execution.requestPause();
+	/// Requests a cooperative pause at the next safe point. At a `SLICE` stop, that stop becomes the pause.
+	export bool requestPause(this)
+	{
+		// While a segment runs, the request is all: the session's own state belongs to the thread that runs it.
+		if (!this.tryEnter())
+			return this.execution.requestPause();
+		finally this.leave();
+		if (!this.execution.requestPause())
+			return false;
+		if (projectDebugStopReason(this.lastStop.stopReason) == DebugStopReason.SLICE)
+		{
+			this.lastStop.stopReason = Wstn::WirRuntimeDebugStopReason.PAUSE_REQUEST;
+			this.sourceStep.active = false;
+			this.dropEntryBreakpoint();
+		}
+		return true;
+	}
+
+	void dropEntryBreakpoint()
+	{
+		if (this.entryBreakpoint.identifier != 0)
+			this.execution.removeBreakpoint(this.entryBreakpoint.identifier);
+		this.entryBreakpoint = default;
+	}
 
 	/// Runs the program under [guard] from the next segment on, so that a memory fault of the program's stops it as a trap.
 	/// See `DebugSegmentGuard`.
@@ -778,6 +822,13 @@ export escaped class DebugSession
 
 	/// Reports whether a native caller is waiting for a paused interpreted callback.
 	export bool nativeCallbackPaused(this) => this.execution.nativeCallbackPaused();
+
+	/// Ends each segment that follows with `SLICE` once it has run about [instructions] instructions; zero removes the
+	/// limit.
+	/// @remarks A host with one thread looks for its own requests between the slices, and goes on with `CONTINUE`, which
+	/// finishes a step that the slice interrupted, or calls `requestPause`, which makes the stop a pause. A native call is
+	/// not interrupted.
+	export void limitSlice(this, ulong instructions) => this.execution.limitSlice(instructions);
 
 	/// Runs the requested segment and streams log output to the provided writer.
 	export DebugStop advance(this, DebugAdvance action, CharWriter writer, within allocator)
@@ -803,9 +854,11 @@ export escaped class DebugSession
 		if (!this.tryEnter())
 			return { .status = BUSY };
 		finally this.leave();
+		// Going on from a slice that interrupted a step is still that step, which judges its own breakpoints.
+		bool stepping = sourceStep || action == DebugAdvance.STEP_IN || action == DebugAdvance.STEP_OVER
+			|| action == DebugAdvance.STEP_OUT || (action == DebugAdvance.CONTINUE && this.sourceStep.active);
 		DebugStop event = this.runSegment(action, stopAtEntry, writer, sourceStep, arguments);
-		while (!sourceStep && action != DebugAdvance.STEP_IN && action != DebugAdvance.STEP_OVER
-			&& action != DebugAdvance.STEP_OUT && event.status == OK
+		while (!stepping && event.status == OK
 			&& event.reason == DebugStopReason.BREAKPOINT && event.identifier != 0)
 		{
 			bool shouldStop;
@@ -947,13 +1000,19 @@ export escaped class DebugSession
 		const string[] arguments = default, within allocator)
 	{
 		uint entryFunction = this.core.compilation.entryFunction();
-		Wstn::RuntimeBreakpoint entry = default;
-		finally if (entry.identifier != 0) this.execution.removeBreakpoint(entry.identifier);
+		// Anything but going on from the end of a slice leaves what the slice interrupted.
+		if (action != DebugAdvance.CONTINUE || projectDebugStopReason(this.lastStop.stopReason) != DebugStopReason.SLICE)
+		{
+			this.sourceStep.active = false;
+			this.dropEntryBreakpoint();
+		}
+		finally if (projectDebugStopReason(this.lastStop.stopReason) != DebugStopReason.SLICE) this.dropEntryBreakpoint();
 		if (stopAtEntry)
 		{
-			entry = this.execution.addInstructionBreakpoint(entryFunction, 0);
+			Wstn::RuntimeBreakpoint entry = this.execution.addInstructionBreakpoint(entryFunction, 0);
 			if (entry.status != Wstn::WirRuntimeBreakpointStatus.BOUND)
 				return { .status = entry.status == Wstn::WirRuntimeBreakpointStatus.LIMIT_REACHED ? RESOURCE_LIMIT : NOT_FOUND };
+			this.entryBreakpoint = entry;
 		}
 		DebugLogOutput output = { writer, IoError.OK };
 		Wstn::RuntimeCallbacks callbacks = { &output, default, (fn bool(void*, const char*, nuint))writeDebugLog };
@@ -975,7 +1034,8 @@ export escaped class DebugSession
 						: arguments.length == 0 ? defaultArguments[..] : arguments);
 				break;
 			case DebugAdvance.CONTINUE:
-				stopped = this.execution.resume(callback);
+				stopped = !this.sourceStep.active ? this.execution.resume(callback)
+					: this.sourceStep.instructions ? this.walkInstructions(callback, true) : this.walkStatements(callback, true);
 				break;
 			case DebugAdvance.STEP_IN:
 			case DebugAdvance.STEP_OVER:
@@ -995,8 +1055,8 @@ export escaped class DebugSession
 		this.lastStop = stopped;
 		if (action == DebugAdvance.START || reason == DebugStopReason.TRAP)
 			this.lastTrap = stopped.runtime.diagnostic;
-		if (stopAtEntry && reason == DebugStopReason.BREAKPOINT && stopped.module == this.entryModule
-			&& this.execution.stopBreakpoint(stopped.stopId) == entry.identifier)
+		if (this.entryBreakpoint.identifier != 0 && reason == DebugStopReason.BREAKPOINT && stopped.module == this.entryModule
+			&& this.execution.stopBreakpoint(stopped.stopId) == this.entryBreakpoint.identifier)
 			reason = DebugStopReason.ENTRY;
 		DocumentId document = this.sourceDocument(stopped.module, stopped.generation, stopped.sourceFile);
 		DebugSourceLocation source = this.statementLocation(stopped);
@@ -1106,32 +1166,69 @@ export escaped class DebugSession
 		if (!this.lastStop.paused || this.execution.readFrames(this.lastStop.stopId, 0, default, out written, out startDepth)
 			!= Wstn::WirRuntimeInspectionStatus.OK)
 			return this.execution.step(kind, callback);
-		Wstn::RuntimeStepKind next = kind;
-		for (uint guard = 0; guard < 200000; guard++)
+		this.sourceStep = { .instructions = true, .kind = kind, .next = kind, .startDepth = startDepth };
+		return this.walkInstructions(callback, false);
+	}
+
+	// Takes the instruction steps of `sourceStep` until the step the caller asked for is done.
+	Wstn::RuntimeDebugStop walkInstructions(const Wstn::RuntimeCallbacks* callback, bool resume, within allocator)
+	{
+		DebugSourceStep* walk = &this.sourceStep;
+		walk.active = false;
+		while (walk.guard++ < 200000)
 		{
 			uint depth;
-			Wstn::RuntimeDebugStop stopped = this.execution.stepWithDepth(next, callback, out depth);
-			if (!stopped.paused)
+			bool ended;
+			Wstn::RuntimeDebugStop stopped = this.takeWalkStep(callback, resume, out depth, out ended);
+			resume = false;
+			if (ended || walk.kind == Wstn::RuntimeStepKind.INTO
+				|| (walk.kind == Wstn::RuntimeStepKind.OVER && depth <= walk.startDepth)
+				|| (walk.kind == Wstn::RuntimeStepKind.OUT && depth < walk.startDepth))
 				return stopped;
-			DebugStopReason reason = projectDebugStopReason(stopped.stopReason);
-			if (reason == DebugStopReason.BREAKPOINT)
-			{
-				bool shouldStop;
-				if (this.filterBreakpoint(stopped.stopId, out shouldStop) != OK)
-					return { .status = Wstn::WirRuntimeDebugStatus.ALLOCATION_FAILED };
-				if (shouldStop)
-					return stopped;
-				stopped.stopReason = Wstn::WirRuntimeDebugStopReason.STEP;
-			}
-			else if (reason != DebugStopReason.STEP)
-				return stopped;
-			if (kind == Wstn::RuntimeStepKind.INTO
-				|| (kind == Wstn::RuntimeStepKind.OVER && depth <= startDepth)
-				|| (kind == Wstn::RuntimeStepKind.OUT && depth < startDepth))
-				return stopped;
-			next = Wstn::RuntimeStepKind.OUT;
+			walk.next = Wstn::RuntimeStepKind.OUT;
 		}
 		return { .status = Wstn::WirRuntimeDebugStatus.OK, .stopReason = Wstn::WirRuntimeDebugStopReason.INSTRUCTION_LIMIT };
+	}
+
+	// Takes the next step of the walk, or with [resume] finishes the one that a slice interrupted. [ended] says that the
+	// walk stops here: at the end of a slice, or at anything but an ordinary step. A breakpoint whose policy does not
+	// stop counts as an ordinary step.
+	Wstn::RuntimeDebugStop takeWalkStep(const Wstn::RuntimeCallbacks* callback, bool resume, out uint depth, out bool ended,
+		within allocator)
+	{
+		depth = 0;
+		ended = true;
+		Wstn::RuntimeDebugStop stopped;
+		if (resume)
+		{
+			stopped = this.execution.resume(callback);
+			uint written;
+			if (stopped.paused)
+				this.execution.readFrames(stopped.stopId, 0, default, out written, out depth);
+		}
+		else
+			stopped = this.execution.stepWithDepth(this.sourceStep.next, callback, out depth);
+		if (!stopped.paused)
+			return stopped;
+		DebugStopReason reason = projectDebugStopReason(stopped.stopReason);
+		if (reason == DebugStopReason.SLICE)
+		{
+			this.sourceStep.active = true;
+			return stopped;
+		}
+		if (reason == DebugStopReason.BREAKPOINT)
+		{
+			bool shouldStop;
+			if (this.filterBreakpoint(stopped.stopId, out shouldStop) != OK)
+				return { .status = Wstn::WirRuntimeDebugStatus.ALLOCATION_FAILED };
+			if (shouldStop)
+				return stopped;
+			stopped.stopReason = Wstn::WirRuntimeDebugStopReason.STEP;
+		}
+		else if (reason != DebugStopReason.STEP)
+			return stopped;
+		ended = false;
+		return stopped;
 	}
 
 	Wstn::RuntimeDebugStop stepBetweenStatements(Wstn::RuntimeStepKind kind, const Wstn::RuntimeCallbacks* callback,
@@ -1144,38 +1241,37 @@ export escaped class DebugSession
 		uint startDepth;
 		if (this.execution.readFrames(start.stopId, 0, default, out written, out startDepth) != Wstn::WirRuntimeInspectionStatus.OK)
 			return this.execution.step(kind, callback);
-		DebugSourceLocation startLocation = this.statementLocation(start);
-		Wstn::RuntimeStepKind next = kind;
-		uint walked = 0;
-		for (uint guard = 0; guard < 200000; guard++)
+		this.sourceStep = { .kind = kind, .next = kind, .start = start, .startLocation = this.statementLocation(start),
+			.startDepth = startDepth };
+		return this.walkStatements(callback, false);
+	}
+
+	/// Takes instruction steps until the step by statement of `sourceStep` is done. [resume] first finishes the step that a
+	/// slice interrupted.
+	Wstn::RuntimeDebugStop walkStatements(const Wstn::RuntimeCallbacks* callback, bool resume, within allocator)
+	{
+		DebugSourceStep* walk = &this.sourceStep;
+		Wstn::RuntimeStepKind kind = walk.kind;
+		walk.active = false;
+		while (walk.guard++ < 200000)
 		{
 			uint depth;
-			Wstn::RuntimeDebugStop stopped = this.execution.stepWithDepth(next, callback, out depth);
-			if (!stopped.paused)
-				return stopped;
-			DebugStopReason reason = projectDebugStopReason(stopped.stopReason);
-			if (reason == DebugStopReason.BREAKPOINT)
-			{
-				bool shouldStop;
-				if (this.filterBreakpoint(stopped.stopId, out shouldStop) != OK)
-					return { .status = Wstn::WirRuntimeDebugStatus.ALLOCATION_FAILED };
-				if (shouldStop)
-					return stopped;
-				stopped.stopReason = Wstn::WirRuntimeDebugStopReason.STEP;
-			}
-			else if (reason != DebugStopReason.STEP)
+			bool ended;
+			Wstn::RuntimeDebugStop stopped = this.takeWalkStep(callback, resume, out depth, out ended);
+			resume = false;
+			if (ended)
 				return stopped;
 			DebugSourceLocation location = this.statementLocation(stopped);
-			if (depth > startDepth)
+			if (depth > walk.startDepth)
 			{
 				// Step into stops at the first statement of the user's that it reaches. It walks through generated
 				// and library code, which may call back into the user's, but not without end.
 				if (kind != Wstn::RuntimeStepKind.INTO)
-					next = Wstn::RuntimeStepKind.OUT;
+					walk.next = Wstn::RuntimeStepKind.OUT;
 				else if (location.statement)
 					return stopped;
 				else
-					next = walked++ < DEBUG_STEP_WALK_LIMIT ? Wstn::RuntimeStepKind.INTO : Wstn::RuntimeStepKind.OUT;
+					walk.next = walk.walked++ < DEBUG_STEP_WALK_LIMIT ? Wstn::RuntimeStepKind.INTO : Wstn::RuntimeStepKind.OUT;
 				continue;
 			}
 			// A return may land in code the user did not write: go on to a frame of theirs.
@@ -1183,27 +1279,27 @@ export escaped class DebugSession
 				|| (stopped.sourceFile != 0
 					&& (uint)this.sourceDocument(stopped.module, stopped.generation, stopped.sourceFile) == 0))
 			{
-				next = Wstn::RuntimeStepKind.OUT;
+				walk.next = Wstn::RuntimeStepKind.OUT;
 				continue;
 			}
 			if (location.line == 0)
 			{
-				next = Wstn::RuntimeStepKind.OVER;
+				walk.next = Wstn::RuntimeStepKind.OVER;
 				continue;
 			}
-			if (depth < startDepth)
+			if (depth < walk.startDepth)
 				return stopped;
 			if (kind == Wstn::RuntimeStepKind.OUT)
 			{
-				next = Wstn::RuntimeStepKind.OUT;
+				walk.next = Wstn::RuntimeStepKind.OUT;
 				continue;
 			}
-			bool moved = location.document != startLocation.document || location.line != startLocation.line
-				|| depth != startDepth || stopped.module != start.module || stopped.function != start.function
-				|| stopped.pc <= start.pc;
+			bool moved = location.document != walk.startLocation.document || location.line != walk.startLocation.line
+				|| depth != walk.startDepth || stopped.module != walk.start.module || stopped.function != walk.start.function
+				|| stopped.pc <= walk.start.pc;
 			if (location.statement && moved)
 				return stopped;
-			next = kind;
+			walk.next = kind;
 		}
 		return { .status = Wstn::WirRuntimeDebugStatus.OK, .stopReason = Wstn::WirRuntimeDebugStopReason.INSTRUCTION_LIMIT };
 	}
@@ -2330,6 +2426,7 @@ DebugStopReason projectDebugStopReason(Wstn::WirRuntimeDebugStopReason reason)
 		case Wstn::WirRuntimeDebugStopReason.STEP_OVER:
 		case Wstn::WirRuntimeDebugStopReason.STEP_OUT: return STEP;
 		case Wstn::WirRuntimeDebugStopReason.PAUSE_REQUEST: return PAUSE;
+		case Wstn::WirRuntimeDebugStopReason.SLICE_END: return SLICE;
 		case Wstn::WirRuntimeDebugStopReason.RETURNED: return RETURNED;
 		case Wstn::WirRuntimeDebugStopReason.TRAP: return TRAP;
 		default: return LIMIT;

@@ -131,6 +131,28 @@ int main(void)
             &session_memory.methods) != CampOperationStatus_OK || evaluation.status != CampDebugEvaluationStatus_OK ||
         evaluation.value.bits != 37)
         return 14;
+    /* A host with one thread runs in slices: the first one ends in the called function, and becomes a pause. */
+    CampDebugSession_limitSlice(session, 1);
+    CampDebugStop sliced = CampDebugSession_advance(session, CampDebugAdvance_CONTINUE, print_record, NULL,
+        &session_memory.methods);
+    if (sliced.reason != CampDebugStopReason_SLICE || !CampDebugSession_requestPause(session))
+        return 17;
+    /* A step goes on across the slices that interrupt it. */
+    CampDebugStop stepped = CampDebugSession_stepSource(session, CampDebugAdvance_STEP_OUT, print_record, NULL,
+        &session_memory.methods);
+    unsigned slices = 0;
+    while (stepped.reason == CampDebugStopReason_SLICE && slices < 100000) {
+        ++slices;
+        stepped = CampDebugSession_advance(session, CampDebugAdvance_CONTINUE, print_record, NULL,
+            &session_memory.methods);
+    }
+    if (slices == 0 || stepped.reason != CampDebugStopReason_STEP || stepped.document != document ||
+        CampDebugSession_requestPause(session)) {
+        fprintf(stderr, "step status %d reason %d line %u slices %u\n", (int)stepped.status, (int)stepped.reason,
+            stepped.line, slices);
+        return 18;
+    }
+    CampDebugSession_limitSlice(session, 0);
     CampDebugStop end = CampDebugSession_advance(session, CampDebugAdvance_CONTINUE, print_record, NULL,
         &session_memory.methods);
     if (end.status != CampOperationStatus_OK || end.reason != CampDebugStopReason_RETURNED || end.returnValue != 0) {

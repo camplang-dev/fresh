@@ -80,6 +80,8 @@ public enum WirRuntimeDebugStopReason: byte
 	DEADLINE_EXCEEDED = 10,
 	INSTRUCTION_LIMIT = 11,
 	FRAME_LIMIT = 13,
+	/// The instructions that the caller allowed one segment are used up. See `limitSlice`.
+	SLICE_END = 14,
 }
 
 /// Selects the legacy one-shot debugger behavior.
@@ -184,6 +186,10 @@ internal struct WirRuntimeDebugController
 	escaped WirRuntimeBreakpointEntry[] breakpoints;
 	uint breakpointCount;
 	uint nextBreakpointId;
+	/// How many instructions one segment may run, or zero for no limit, and the count at which this segment ends, or zero
+	/// before its first look.
+	ulong sliceInstructions;
+	ulong sliceEnd;
 	escaped WirRuntimeDebugCode[] codes;
 	uint codeCount;
 	escaped WirRuntimeExecutionFrame[] frames;
@@ -315,6 +321,7 @@ internal bool prepareRuntimeDebugStart(
 	controller.stoppedFrameDepth = 0;
 	controller.stepMode = NONE;
 	controller.skipCurrent = false;
+	controller.sliceEnd = 0;
 	return atomicCompareExchange(
 		&controller.runState,
 		state,
@@ -326,14 +333,21 @@ internal bool prepareRuntimeDebugResume(
 	WirRuntimeStepMode mode)
 {
 	controller.pauseRequested = 0;
-	controller.stepMode = mode;
-	controller.stepDepth = controller.frameCount;
-	controller.skipCurrent = true;
+	// Continuing from the end of a slice finishes what the slice interrupted: a step goes on, and the instruction there
+	// has not been looked at yet.
+	bool sliced = controller.stopReason == SLICE_END && mode == NONE;
+	if (!sliced)
+	{
+		controller.stepMode = mode;
+		controller.stepDepth = controller.frameCount;
+	}
+	controller.skipCurrent = !sliced;
 	controller.skipFunction = controller.stoppedFunction;
 	controller.skipModule = controller.stoppedModule;
 	controller.skipPc = controller.stoppedPc;
 	controller.skipDepth = controller.stoppedFrameDepth;
 	controller.stopReason = NONE;
+	controller.sliceEnd = 0;
 	return atomicCompareExchange(
 		&controller.runState,
 		WIR_DEBUG_STATE_PAUSED,
@@ -377,8 +391,11 @@ internal bool shouldStopRuntimeDebugController(
 	uint pc,
 	uint frameDepth,
 	WirRuntimeModuleGenerationId generation,
-	const byte* site)
+	const byte* site,
+	ulong executed)
 {
+	if (controller.sliceInstructions != 0 && controller.sliceEnd == 0)
+		controller.sliceEnd = executed + controller.sliceInstructions;
 	if (atomicCompareExchange(&controller.pauseRequested, 1, 0) == 1)
 	{
 		recordRuntimeDebugStop(
@@ -401,7 +418,15 @@ internal bool shouldStopRuntimeDebugController(
 		|| (controller.stepMode == OVER && frameDepth <= controller.stepDepth)
 		|| (controller.stepMode == OUT && frameDepth < controller.stepDepth);
 	if (!step)
-		return false;
+	{
+		if (controller.sliceEnd == 0 || executed < controller.sliceEnd)
+			return false;
+		// The step in progress, if there is one, is still to be finished.
+		WirRuntimeStepMode pending = controller.stepMode;
+		recordRuntimeDebugStop(controller, module, SLICE_END, function, pc, frameDepth);
+		controller.stepMode = pending;
+		return true;
+	}
 	WirRuntimeDebugStopReason reason = controller.stepMode == IN
 		? STEP_IN
 		: controller.stepMode == OVER ? STEP_OVER : STEP_OUT;
@@ -593,6 +618,13 @@ void recordRuntimeDebugStop(
 
 internal bool requestRuntimeDebugPause(WirRuntimeDebugController* controller)
 {
+	// Between two slices the program is stopped already: the slice's end becomes the pause.
+	if (controller.stopReason == SLICE_END && readRuntimeDebugState(controller) == WIR_DEBUG_STATE_PAUSED)
+	{
+		controller.stopReason = PAUSE_REQUEST;
+		controller.stepMode = NONE;
+		return true;
+	}
 	if (readRuntimeDebugState(controller) != WIR_DEBUG_STATE_RUNNING)
 		return false;
 	if (atomicCompareExchange(&controller.pauseRequested, 0, 1) != 0)

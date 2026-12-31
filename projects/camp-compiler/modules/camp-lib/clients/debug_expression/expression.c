@@ -32,12 +32,25 @@ static void release(void *context, void *memory)
     free(memory);
 }
 
-static int check_filtered_instruction_step(CampProject *project, const char *source, CampAllocator **allocator)
+/* Goes on from the end of each slice, which leaves the step that it interrupted in progress. */
+static CampDebugStop finish_slices(CampDebugSession *session, CampDebugStop stop, CampCharWriter writer,
+    unsigned *slices, CampAllocator **allocator)
+{
+    while (stop.status == CampOperationStatus_OK && stop.reason == CampDebugStopReason_SLICE && *slices < 100000) {
+        ++*slices;
+        stop = CampDebugSession_advance(session, CampDebugAdvance_CONTINUE, writer, NULL, allocator);
+    }
+    return stop;
+}
+
+static int check_filtered_instruction_step(CampProject *project, const char *source, CampAllocator **allocator,
+    uint64_t slice)
 {
     const char edit[] = "int helper(int input)\n{\n    int value = input + 1;\n    return value;\n}\n"
                         "export int main()\n{\n    int before = 1;\n    int result = helper(before);\n    return result;\n}\n";
     CampDocumentId document;
-    if (CampProject_setText(project, source, strlen(source), edit, sizeof edit - 1, 2, &document) != CampOperationStatus_OK)
+    if (CampProject_setText(project, source, strlen(source), edit, sizeof edit - 1, slice == 0 ? 2 : 3, &document)
+        != CampOperationStatus_OK)
         return 41;
     CampOperationStatus status;
     CampCompilerDiagnosticSet *diagnostics = NULL;
@@ -62,13 +75,17 @@ static int check_filtered_instruction_step(CampProject *project, const char *sou
             inner_message, sizeof inner_message - 1, &problem) != CampOperationStatus_OK || problem != CampDebugEvaluationStatus_OK)
         return 44;
     CampCharWriter writer = {0};
+    unsigned slices = 0;
+    CampDebugSession_limitSlice(session, slice);
     CampDebugStop stop = CampDebugSession_advance(session, CampDebugAdvance_START, writer, NULL, allocator);
+    stop = finish_slices(session, stop, writer, &slices, allocator);
     if (stop.status != CampOperationStatus_OK || stop.reason != CampDebugStopReason_BREAKPOINT || stop.line != 8)
         return 45;
     int observed = 0;
     for (unsigned index = 0; index < 200 && observed < 2; ++index) {
         CampDebugAdvance step = observed == 0 ? CampDebugAdvance_STEP_IN : CampDebugAdvance_STEP_OVER;
         stop = CampDebugSession_advance(session, step, writer, NULL, allocator);
+        stop = finish_slices(session, stop, writer, &slices, allocator);
         if (stop.status != CampOperationStatus_OK || stop.reason != CampDebugStopReason_STEP ||
             CampDebugSession_stopBreakpoint(session, stop.identifier) != 0)
             return 46;
@@ -94,6 +111,8 @@ static int check_filtered_instruction_step(CampProject *project, const char *sou
         }
     }
     CampDebugSession_destroy(session);
+    if (slice != 0 && slices == 0)
+        return 50;
     return observed == 2 ? 0 : 49;
 }
 
@@ -236,7 +255,11 @@ int main(int argc, char **argv)
     int structured = check_structured_expressions(project, source, &session_memory.methods);
     if (structured != 0)
         return structured;
-    int stepping = check_filtered_instruction_step(project, source, &session_memory.methods);
+    int stepping = check_filtered_instruction_step(project, source, &session_memory.methods, 0);
+    if (stepping != 0)
+        return stepping;
+    /* The same steps, each interrupted by slices, still end where they did. */
+    stepping = check_filtered_instruction_step(project, source, &session_memory.methods, 1);
     if (stepping != 0)
         return stepping;
     const char edit[] = "public int add() {\n    int value = 35;\n    return value + 2;\n}\n"
@@ -244,7 +267,7 @@ int main(int argc, char **argv)
     CampDocumentId document;
     char logical[128];
     uintptr_t logical_length;
-    if (CampProject_setText(project, source, strlen(source), edit, strlen(edit), 3, &document)
+    if (CampProject_setText(project, source, strlen(source), edit, strlen(edit), 4, &document)
             != CampOperationStatus_OK || document == 0 ||
         CampProject_pathOf(project, document, logical, sizeof logical, &logical_length) != CampOperationStatus_OK) {
         fprintf(stderr, "missing project document %s\n", source);
