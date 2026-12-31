@@ -175,6 +175,76 @@ internal struct ProjectDebugValueReader
 			result |= (ulong)this.bytes[(nuint)(node.offset - this.byteOffset) + index] << (index * 8);
 		return true;
 	}
+
+	internal bool view(ProjectDebugValueNode node, out ulong elements, out ulong length)
+	{
+		elements = 0;
+		length = 0;
+		if (node.size < 2 * sizeof(nuint) || node.offset > ulong.MAX - sizeof(nuint))
+			return false;
+		ProjectDebugValueNode part = { node.type, node.offset, sizeof(nuint) };
+		if (!this.address(part, out elements))
+			return false;
+		part.offset += sizeof(nuint);
+		return this.address(part, out length);
+	}
+
+	internal bool component(const ProjectDebugVariable* variable, uint index, byte[] destination, within allocator)
+	{
+		if (variable.row.storage == CampWirVariableStorage.ARGUMENT)
+		{
+			Wstn::RuntimeFrameValue argument;
+			if (this.execution.readFrameValue(this.stop, this.frame, Wstn::RuntimeFrameValueSource.ARGUMENT,
+				index, out argument) != Wstn::WirRuntimeInspectionStatus.OK
+				|| argument.availability != Wstn::WirRuntimeInspectionAvailability.AVAILABLE || !argument.hasScalar
+				|| argument.byteSize < destination.length)
+				return false;
+			for (nuint part = 0; part < destination.length; part++)
+				destination[part] = (byte)(argument.bits >> (part * 8));
+			return true;
+		}
+		if (variable.row.storage != CampWirVariableStorage.LOCAL_OBJECT)
+			return false;
+		nuint written;
+		nuint total;
+		return this.execution.copyFrameObjectBytes(this.stop, this.frame, index, destination, out written, out total)
+			== Wstn::WirRuntimeInspectionStatus.OK && written == destination.length && total == destination.length;
+	}
+
+	internal bool expanded(const ProjectDebugVariable* variable, const ProjectDebugType* type,
+		byte[] destination, out nuint written, within allocator)
+	{
+		written = 0;
+		ulong extent = type.kind == SemanticTypeKind.ARRAY ? sizeof(nuint)
+			: projectDebugPointeeSize(this, type.element, 0);
+		if (extent > nuint.MAX)
+			return false;
+		nuint first = (nuint)extent;
+		nuint second = type.kind == SemanticTypeKind.ARRAY ? sizeof(nuint) : 1;
+		if (first == 0 || first > destination.length || second > destination.length - first
+			|| !this.component(variable, variable.row.index, destination[..first])
+			|| !this.component(variable, variable.row.companionIndex, destination[first..first + second]))
+			return false;
+		written = first + second;
+		return true;
+	}
+
+	internal bool optional(ProjectDebugValueNode node, const ProjectDebugType* type,
+		out bool specified, out ProjectDebugValueNode payload, within allocator)
+	{
+		specified = false;
+		payload = default;
+		ulong size = projectDebugPointeeSize(this, type.element, 0);
+		if (size == 0 || size >= ulong.MAX || node.size != size + 1 || node.offset > ulong.MAX - size)
+			return false;
+		ProjectDebugValueNode flag = { node.type, node.offset + size, 1 };
+		ulong bits;
+		if (!this.address(flag, out bits))
+			return false;
+		specified = bits != 0;
+		payload = { type.element, node.offset, size };
+		return true;
+	}
 }
 
 internal scoped(metadata) const ProjectDebugType* projectDebugRepresentation(const ProjectDebugValueMetadata* metadata,
@@ -318,6 +388,23 @@ internal OperationStatus describeProjectDebugValue(ProjectDebugValueReader* read
 
 	if (!projectVariableInScope(variable, pc))
 		value.availability = DebugVariableAvailability.OUT_OF_SCOPE;
+	else if (variable.row.hasCompanion && variable.row.storage != CampWirVariableStorage.FRAME_FIELD
+		&& reader.metadata.findType(node.type) != null && (reader.metadata.findType(node.type).kind == SemanticTypeKind.ARRAY
+			|| reader.metadata.findType(node.type).kind == SemanticTypeKind.OPTIONAL))
+	{
+		fixed byte[PROJECT_DEBUG_VALUE_BYTES] raw;
+		nuint written;
+		if (!reader.expanded(variable, reader.metadata.findType(node.type), raw[..], out written))
+			value.availability = DebugVariableAvailability.UNREADABLE;
+		else
+		{
+			ProjectDebugValueReader local = *reader;
+			local.bytes = raw[..written];
+			node.size = written;
+			return describeCapturedProjectDebugValue(&local, node, variable.name, variable.type,
+				path, name, spelling, out value);
+		}
+	}
 	else if (variable.row.storage == CampWirVariableStorage.ARGUMENT)
 	{
 		Wstn::RuntimeFrameValue argument;
@@ -372,7 +459,8 @@ internal OperationStatus describeProjectDebugValue(ProjectDebugValueReader* read
 			for (nuint index = 0; index < path.length; index++)
 			{
 				const ProjectDebugType* selectedType = local.metadata.findType(selected.type);
-				if (selectedType != null && isProjectDebugAddressType(local.metadata, selectedType))
+				if (selectedType != null && (selectedType.kind == SemanticTypeKind.ARRAY
+					|| isProjectDebugAddressType(local.metadata, selectedType)))
 					break;
 				ProjectDebugValueNode child;
 				const char[] field;
@@ -420,6 +508,42 @@ internal OperationStatus describeCapturedProjectDebugValue(ProjectDebugValueRead
 	for (nuint index = 0; index < path.length; index++)
 	{
 		const ProjectDebugType* parentType = active.metadata.findType(node.type);
+		if (parentType != null && parentType.kind == SemanticTypeKind.OPTIONAL)
+		{
+			bool specified;
+			ProjectDebugValueNode payload;
+			if (path[index] != 0 || !active.optional(node, parentType, out specified, out payload) || !specified)
+				return NOT_FOUND;
+			node = payload;
+			if (index + 1 == path.length)
+				label = "value";
+			continue;
+		}
+		if (parentType != null && parentType.kind == SemanticTypeKind.ARRAY)
+		{
+			ulong elements;
+			ulong length;
+			ulong size = projectDebugPointeeSize(&active, parentType.element, 0);
+			if (!active.view(node, out elements, out length) || path[index] >= length || elements == 0
+				|| size == 0 || path[index] > (ulong.MAX - elements) / size)
+				return NOT_FOUND;
+			ulong address = elements + path[index] * size;
+			nuint amount = size < pointee.length ? (nuint)size : pointee.length;
+			if (active.execution.copyPointeeBytes(active.stop, address, pointee[..amount])
+				!= Wstn::WirRuntimeInspectionStatus.OK)
+				return NOT_FOUND;
+			active.bytes = pointee[..amount];
+			active.byteOffset = 0;
+			node = { parentType.element, 0, size };
+			if (index + 1 == path.length)
+			{
+				arrayIndex = new $"[{path[index]}]";
+				if (arrayIndex == null)
+					return RESOURCE_LIMIT;
+				label = arrayIndex;
+			}
+			continue;
+		}
 		if (parentType != null && isProjectDebugAddressType(active.metadata, parentType))
 		{
 			if (!readProjectDebugPointee(&active, &node, parentType, 0, pointee[..]))
@@ -472,6 +596,33 @@ internal OperationStatus describeCapturedProjectDebugValue(ProjectDebugValueRead
 			if (!active.address(node, out address)
 				|| !captureProjectDebugText(&active, address, representation.spelling.compareTo("wstring") == 0, &value))
 				value.availability = DebugVariableAvailability.UNREADABLE;
+		}
+		else if (type.kind == SemanticTypeKind.OPTIONAL)
+		{
+			bool specified;
+			ProjectDebugValueNode payload;
+			if (!active.optional(node, type, out specified, out payload))
+				value.availability = DebugVariableAvailability.UNREADABLE;
+			else if (!specified)
+			{
+				const char[] text = "unspecified";
+				text.copyTo<char>(value.text[..text.length]);
+				value.textLength = text.length;
+				value.hasText = true;
+			}
+			else if (!active.scalar(payload, out value.scalar))
+				value.childCount = 1;
+			else
+				value.hasScalar = true;
+		}
+		else if (type.kind == SemanticTypeKind.ARRAY)
+		{
+			ulong elements;
+			ulong length;
+			if (!active.view(node, out elements, out length) || (length != 0 && elements == 0))
+				value.availability = DebugVariableAvailability.UNREADABLE;
+			else
+				value.childCount = length > uint.MAX ? uint.MAX : (uint)length;
 		}
 		else if (isProjectDebugAddressType(active.metadata, type))
 		{

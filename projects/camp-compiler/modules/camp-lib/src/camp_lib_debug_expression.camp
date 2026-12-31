@@ -206,9 +206,44 @@ bool readProjectDebugMember(ProjectDebugEvaluationContext* context, const Projec
 		return evaluator.fail(DebugEvaluationStatus.UNREADABLE, expression);
 	reader.bytes = bytes[..written];
 	ProjectDebugValueNode node = { variable.row.type, 0, size };
+	uint memberOrdinal = 0;
 	foreach (ProjectDebugOperandPart member in members)
 	{
+		uint position = memberOrdinal++;
 		const ProjectDebugType* type = context.metadata.findType(node.type);
+		if (type != null && type.kind == SemanticTypeKind.OPTIONAL && member.index.id == (SyntaxId)0 && !member.dereference)
+		{
+			bool specified;
+			ProjectDebugValueNode payload;
+			if (!within (context.allocator) reader.optional(node, type, out specified, out payload))
+				return evaluator.fail(DebugEvaluationStatus.UNREADABLE, member.name);
+			const char[] name = evaluator.tree.viewSource(member.name);
+			if (name.compareTo("specified") == 0)
+			{
+				if (position + 1 != members.length)
+					return evaluator.fail(DebugEvaluationStatus.TYPE_ERROR, member.name);
+				result = { DebugScalarKind.BOOL, specified ? 1 : 0, 0 };
+				return true;
+			}
+			if (name.compareTo("value") != 0)
+				return evaluator.fail(DebugEvaluationStatus.UNKNOWN_NAME, member.name);
+			if (!specified)
+				return evaluator.fail(DebugEvaluationStatus.UNREADABLE, member.name);
+			node = payload;
+			continue;
+		}
+		if (type != null && type.kind == SemanticTypeKind.ARRAY && member.index.id == (SyntaxId)0 && !member.dereference
+			&& evaluator.tree.viewSource(member.name).compareTo("length") == 0)
+		{
+			if (position + 1 != members.length)
+				return evaluator.fail(DebugEvaluationStatus.TYPE_ERROR, member.name);
+			ulong elements;
+			ulong length;
+			if (!reader.view(node, out elements, out length))
+				return evaluator.fail(DebugEvaluationStatus.UNREADABLE, member.name);
+			result = { DebugScalarKind.ULONG, (long)length, 0 };
+			return true;
+		}
 		bool address = type != null && (type.kind == SemanticTypeKind.POINTER || type.kind == SemanticTypeKind.CLASS
 			|| (type.kind == SemanticTypeKind.GENERIC_INSTANCE && isProjectDebugAddressType(context.metadata, type)));
 		if (member.dereference || (member.index.id == (SyntaxId)0 && address))
@@ -246,6 +281,27 @@ bool readProjectDebugMember(ProjectDebugEvaluationContext* context, const Projec
 				if (!within (context.allocator) readProjectDebugPointee(&reader, &node, type, number.bits, bytes[..]))
 					return evaluator.fail(DebugEvaluationStatus.UNREADABLE, location);
 				reader.bytes = bytes[..(nuint)node.size];
+				continue;
+			}
+			if (type != null && type.kind == SemanticTypeKind.ARRAY)
+			{
+				ulong elements;
+				ulong length;
+				ulong elementSize = within (context.allocator) projectDebugPointeeSize(&reader, type.element, 0);
+				if (!reader.view(node, out elements, out length) || elementSize == 0)
+					return evaluator.fail(DebugEvaluationStatus.UNREADABLE, location);
+				if (number.bits < 0 || (ulong)number.bits >= length)
+					return evaluator.fail(DebugEvaluationStatus.OUT_OF_RANGE, location);
+				if (elements == 0 || (ulong)number.bits > (ulong.MAX - elements) / elementSize
+					|| elementSize > bytes.length)
+					return evaluator.fail(DebugEvaluationStatus.UNREADABLE, location);
+				ulong elementAddress = elements + (ulong)number.bits * elementSize;
+				if (within (context.allocator) reader.execution.copyPointeeBytes(reader.stop, elementAddress,
+					bytes[..(nuint)elementSize]) != Wstn::WirRuntimeInspectionStatus.OK)
+					return evaluator.fail(DebugEvaluationStatus.UNREADABLE, location);
+				node = { type.element, 0, elementSize };
+				reader.bytes = bytes[..(nuint)elementSize];
+				reader.byteOffset = 0;
 				continue;
 			}
 			if (type == null || type.kind != SemanticTypeKind.FIXED_ARRAY)
@@ -287,12 +343,24 @@ bool isProjectDebugAggregate(const ProjectDebugValueMetadata* metadata, const Pr
 {
 	return type != null && (type.kind == SemanticTypeKind.STRUCT || type.kind == SemanticTypeKind.FIXED_ARRAY
 		|| type.kind == SemanticTypeKind.DELEGATE
+		|| type.kind == SemanticTypeKind.ARRAY || type.kind == SemanticTypeKind.OPTIONAL
 		|| (type.kind == SemanticTypeKind.GENERIC_INSTANCE && !isProjectDebugAddressType(metadata, type)));
 }
 
 bool readProjectDebugOperandBytes(ProjectDebugValueReader* reader, const ProjectDebugVariable* variable,
 	byte[] destination, out nuint written, out nuint size, within allocator)
 {
+	const ProjectDebugType* type = reader.metadata.findType(variable.row.type);
+	if (variable.row.hasCompanion && type != null
+		&& (type.kind == SemanticTypeKind.ARRAY || type.kind == SemanticTypeKind.OPTIONAL))
+	{
+		written = 0;
+		size = 0;
+		if (!reader.expanded(variable, type, destination, out written))
+			return false;
+		size = written;
+		return true;
+	}
 	if (variable.row.storage != CampWirVariableStorage.ARGUMENT)
 	{
 		Wstn::WirRuntimeInspectionStatus status = reader.copyObject(variable, destination, out written, out size);
@@ -360,6 +428,8 @@ internal ulong projectDebugPointeeSize(ProjectDebugValueReader* reader, Semantic
 	}
 	if (type.kind == SemanticTypeKind.POINTER || type.kind == SemanticTypeKind.RAW_FUNCTION_POINTER)
 		return sizeof(nuint);
+	if (type.kind == SemanticTypeKind.ARRAY)
+		return 2 * sizeof(nuint);
 	const ProjectDebugType* canonical = reader.metadata.findType(type.canonical);
 	if (canonical == null)
 		return 0;
@@ -386,7 +456,8 @@ internal ulong projectDebugPointeeSize(ProjectDebugValueReader* reader, Semantic
 		return 4;
 	if (name.compareTo("long") == 0 || name.compareTo("ulong") == 0 || name.compareTo("double") == 0)
 		return 8;
-	if (name.compareTo("nint") == 0 || name.compareTo("nuint") == 0)
+	if (name.compareTo("nint") == 0 || name.compareTo("nuint") == 0 || name.compareTo("string") == 0
+		|| name.compareTo("wstring") == 0 || name.compareTo("astring") == 0)
 		return sizeof(nuint);
 	return 0;
 }
