@@ -66,6 +66,10 @@ export struct DebugBreakpointResolution
 	uint line;
 }
 
+// How many instructions a step into walks through code the user did not write, looking for a call back into
+// theirs, before it returns out of that code.
+inline uint DEBUG_STEP_WALK_LIMIT = 50000;
+
 /// Describes a detached frame read from one paused stop.
 export struct DebugFrame
 {
@@ -748,6 +752,7 @@ export escaped class DebugSession
 			return this.execution.step(kind, callback);
 		DebugSourceLocation startLocation = this.statementLocation(start);
 		Wstn::RuntimeStepKind next = kind;
+		uint walked = 0;
 		for (uint guard = 0; guard < 200000; guard++)
 		{
 			uint depth;
@@ -755,13 +760,29 @@ export escaped class DebugSession
 			if (!stopped.paused || projectDebugStopReason(stopped.stopReason) != DebugStopReason.STEP)
 				return stopped;
 			DebugSourceLocation location = this.statementLocation(stopped);
+			if (depth > startDepth)
+			{
+				// Step into stops at the first statement of the user's that it reaches. It walks through generated
+				// and library code, which may call back into the user's, but not without end.
+				if (kind != Wstn::RuntimeStepKind.INTO)
+					next = Wstn::RuntimeStepKind.OUT;
+				else if (location.statement)
+					return stopped;
+				else
+					next = walked++ < DEBUG_STEP_WALK_LIMIT ? Wstn::RuntimeStepKind.INTO : Wstn::RuntimeStepKind.OUT;
+				continue;
+			}
+			// A return may land in code the user did not write: go on to a frame of theirs.
+			if (this.isHiddenFunction(stopped.module, stopped.generation, stopped.function)
+				|| (stopped.sourceFile != 0
+					&& (uint)this.sourceDocument(stopped.module, stopped.generation, stopped.sourceFile) == 0))
+			{
+				next = Wstn::RuntimeStepKind.OUT;
+				continue;
+			}
 			if (location.line == 0)
 			{
-				bool entersSource = kind == Wstn::RuntimeStepKind.INTO && depth > startDepth
-					&& stopped.module == this.entryModule
-					&& debugFunctionHasStatement(this.sourceInstructions(stopped.generation), stopped.function);
-				next = entersSource ? Wstn::RuntimeStepKind.INTO
-					: depth > startDepth ? Wstn::RuntimeStepKind.OUT : Wstn::RuntimeStepKind.OVER;
+				next = Wstn::RuntimeStepKind.OVER;
 				continue;
 			}
 			if (depth < startDepth)
@@ -785,7 +806,78 @@ export escaped class DebugSession
 	{
 		if (stopped.module == this.entryModule)
 			return debugInstructionLocation(this.sourceInstructions(stopped.generation), stopped.function, stopped.pc);
-		return { .line = stopped.line, .column = stopped.column, .statement = stopped.line != 0 };
+		// A linked module's lines come from its image. Its table, when it has one, says which of them start a
+		// statement; a source that the project does not hold has none.
+		DocumentId document = this.sourceDocument(stopped.module, stopped.generation, stopped.sourceFile);
+		bool statement = stopped.line != 0 && (uint)document != 0;
+		const ProjectDebugInstruction[] rows = this.instructionsOf(stopped.module, stopped.generation);
+		if (rows.length != 0)
+			statement = statement && debugInstructionLocation(rows, stopped.function, stopped.pc).statement;
+		return { .document = document, .line = stopped.line, .column = stopped.column, .statement = statement };
+	}
+
+	// The instruction table of a loaded module, or an empty one for a module that has none.
+	scoped(this) const ProjectDebugInstruction[] instructionsOf(const this, uint module, uint generation)
+	{
+		if (module == this.entryModule)
+			return this.sourceInstructions(generation);
+		for (uint index = 1; generation <= 1 && index < this.core.inputs.count; index++)
+		{
+			const ProjectProvider* provider = this.core.inputs.at(index).source;
+			uint loaded;
+			if (this.program.findModule(index, out loaded) && loaded == module)
+				return provider.debugLocals.instructions;
+		}
+		return default;
+	}
+
+	// A function the user did not write holds no statement of theirs: a thunk, a wrapper or the test runner.
+	bool isHiddenFunction(const this, uint module, uint generation, uint function)
+	{
+		const ProjectDebugInstruction[] rows = this.instructionsOf(module, generation);
+		return rows.length != 0 && !debugFunctionHasStatement(rows, function);
+	}
+
+	// Reads the frames of a stop, innermost first, numbering only those of functions the user wrote. A stop with
+	// no such frame lists them all. [first] receives the runtime's number of the first frame copied, which differs
+	// from [start] when a hidden frame lies above it; the runtime reads variables by that number.
+	OperationStatus listFrames(uint stop, uint start, Wstn::RuntimeFrame[] destination, out uint count, out uint total,
+		out uint first, within allocator)
+	{
+		count = 0;
+		total = 0;
+		first = 0;
+		fixed Wstn::RuntimeFrame[16] page;
+		for (uint pass = 0; pass < 2; pass++)
+		{
+			uint next = 0;
+			uint written;
+			uint all;
+			do
+			{
+				Wstn::WirRuntimeInspectionStatus status = this.execution.readFrames(stop, next, page[..], out written, out all);
+				if (status != Wstn::WirRuntimeInspectionStatus.OK)
+					return projectDebugInspectionStatus(status);
+				for (uint index = 0; index < written; index++)
+				{
+					Wstn::RuntimeFrame frame = page[index];
+					if (pass == 0 && this.isHiddenFunction(frame.module, frame.generation, frame.function))
+						continue;
+					if (total >= start && count < destination.length)
+					{
+						if (count == 0)
+							first = next + index;
+						destination[count++] = frame;
+					}
+					total++;
+				}
+				next += written;
+			}
+			while (written != 0 && next < all);
+			if (total != 0)
+				break;
+		}
+		return OK;
 	}
 
 	/// Copies frames from one current paused stop, innermost first.
@@ -802,9 +894,10 @@ export escaped class DebugSession
 		do
 		{
 			uint room = destination.length - count < page.length ? (uint)(destination.length - count) : (uint)page.length;
-			Wstn::WirRuntimeInspectionStatus status = this.execution.readFrames(stop, start + count, page[..room], out written, out total);
-			if (status != Wstn::WirRuntimeInspectionStatus.OK)
-				return status == Wstn::WirRuntimeInspectionStatus.STALE_STOP ? STALE : FAILED;
+			uint first;
+			OperationStatus status = this.listFrames(stop, start + count, page[..room], out written, out total, out first);
+			if (status != OK)
+				return status == STALE ? STALE : FAILED;
 			for (uint index = 0; index < written; index++)
 			{
 				Wstn::RuntimeFrame frame = page[index];
@@ -826,8 +919,9 @@ export escaped class DebugSession
 			return BUSY;
 		finally this.leave();
 		Wstn::RuntimeFrame selected;
+		uint runtimeFrame;
 		ProjectDebugLocals locals;
-		OperationStatus status = this.selectVariableFrame(stop, frame, out selected, out locals);
+		OperationStatus status = this.selectVariableFrame(stop, frame, out selected, out locals, out runtimeFrame);
 		if (status != OK)
 			return status;
 		const ProjectDebugVariable[] variables = locals.variables;
@@ -917,8 +1011,9 @@ export escaped class DebugSession
 			return BUSY;
 		finally this.leave();
 		Wstn::RuntimeFrame selected;
+		uint runtimeFrame;
 		ProjectDebugLocals locals;
-		OperationStatus status = this.selectVariableFrame(stop, frame, out selected, out locals);
+		OperationStatus status = this.selectVariableFrame(stop, frame, out selected, out locals, out runtimeFrame);
 		if (status != OK)
 			return status;
 		const ProjectDebugVariable[] variables = locals.variables;
@@ -942,8 +1037,9 @@ export escaped class DebugSession
 			return BUSY;
 		finally this.leave();
 		Wstn::RuntimeFrame selected;
+		uint runtimeFrame;
 		ProjectDebugLocals locals;
-		OperationStatus status = this.selectVariableFrame(stop, frame, out selected, out locals);
+		OperationStatus status = this.selectVariableFrame(stop, frame, out selected, out locals, out runtimeFrame);
 		if (status != OK)
 			return status;
 		const ProjectDebugVariable[] variables = locals.variables;
@@ -964,7 +1060,7 @@ export escaped class DebugSession
 			}
 			fixed byte[8] bytes;
 			nuint written;
-			ProjectDebugValueReader reader = { this.execution, locals.metadata, stop, selected.module, frame, default };
+			ProjectDebugValueReader reader = { this.execution, locals.metadata, stop, selected.module, runtimeFrame, default };
 			Wstn::WirRuntimeInspectionStatus read = reader.copyObject(source, bytes[..], out written, out value.byteSize);
 			if (read == Wstn::WirRuntimeInspectionStatus.UNAVAILABLE || read == Wstn::WirRuntimeInspectionStatus.UNREADABLE)
 			{
@@ -984,7 +1080,7 @@ export escaped class DebugSession
 		Wstn::RuntimeFrameValue physical;
 		Wstn::RuntimeFrameValueSource kind = source.row.storage == CampWirVariableStorage.ARGUMENT
 			? Wstn::RuntimeFrameValueSource.ARGUMENT : Wstn::RuntimeFrameValueSource.LOCAL;
-		Wstn::WirRuntimeInspectionStatus read = this.execution.readFrameValue(stop, frame, kind, source.row.index, out physical);
+		Wstn::WirRuntimeInspectionStatus read = this.execution.readFrameValue(stop, runtimeFrame, kind, source.row.index, out physical);
 		value = { projectVariableAvailability(physical.availability), physical.byteSize, physical.hasScalar,
 			physical.hasBytes, physical.signedValue, physical.bits, physical.floatingValue };
 		return projectDebugInspectionStatus(read);
@@ -1000,8 +1096,9 @@ export escaped class DebugSession
 			return BUSY;
 		finally this.leave();
 		Wstn::RuntimeFrame selected;
+		uint runtimeFrame;
 		ProjectDebugLocals locals;
-		OperationStatus status = this.selectVariableFrame(stop, frame, out selected, out locals);
+		OperationStatus status = this.selectVariableFrame(stop, frame, out selected, out locals, out runtimeFrame);
 		if (status != OK)
 			return status;
 		const ProjectDebugVariable[] variables = locals.variables;
@@ -1010,7 +1107,7 @@ export escaped class DebugSession
 		ProjectDebugValueMetadata* metadata = locals.metadata;
 		if (metadata == null)
 			return NOT_FOUND;
-		ProjectDebugValueReader reader = { this.execution, metadata, stop, selected.module, frame, default };
+		ProjectDebugValueReader reader = { this.execution, metadata, stop, selected.module, runtimeFrame, default };
 		return describeProjectDebugValue(&reader, &variables[variable - 1], selected.pc, path, name, type, out value);
 	}
 
@@ -1025,8 +1122,9 @@ export escaped class DebugSession
 			return BUSY;
 		finally this.leave();
 		Wstn::RuntimeFrame selected;
+		uint runtimeFrame;
 		ProjectDebugLocals locals;
-		OperationStatus status = this.selectVariableFrame(stop, frame, out selected, out locals);
+		OperationStatus status = this.selectVariableFrame(stop, frame, out selected, out locals, out runtimeFrame);
 		if (status != OK)
 			return status;
 		ParsedDebugExpression parsed = parseDebugExpression(expression);
@@ -1041,7 +1139,7 @@ export escaped class DebugSession
 		ProjectDebugExpressionCapture aggregate = default;
 		ProjectDebugEvaluationContext context = { &evaluator, this.execution,
 			locals.variables, locals.metadata, selected.module,
-			selected.function, selected.pc, stop, frame, allocator, &aggregate };
+			selected.function, selected.pc, stop, runtimeFrame, allocator, &aggregate };
 		evaluator.context = &context;
 		if (evaluator.validate(parsed.node, 0))
 		{
@@ -1104,29 +1202,31 @@ export escaped class DebugSession
 			return NOT_FOUND;
 		const ProjectDebugExpressionValue* selectedValue = &this.evaluatedValues.items[aggregate - 1];
 		Wstn::RuntimeFrame selected;
+		uint runtimeFrame;
 		ProjectDebugLocals locals;
-		OperationStatus status = this.selectVariableFrame(stop, selectedValue.frame, out selected, out locals);
+		OperationStatus status = this.selectVariableFrame(stop, selectedValue.frame, out selected, out locals, out runtimeFrame);
 		if (status != OK)
 			return status;
 		if (locals.metadata == null)
 			return NOT_FOUND;
 		ProjectDebugValueReader reader = { this.execution, locals.metadata, stop, selected.module,
-			selectedValue.frame, selectedValue.bytes };
+			runtimeFrame, selectedValue.bytes };
 		return describeCapturedProjectDebugValue(&reader, selectedValue.node, default, default,
 			path, name, type, out value);
 	}
 
 	OperationStatus selectVariableFrame(uint stop, uint frame, out Wstn::RuntimeFrame selected,
-		out ProjectDebugLocals locals, within allocator)
+		out ProjectDebugLocals locals, out uint runtimeFrame, within allocator)
 	{
+		runtimeFrame = 0;
 		selected = default;
 		locals = default;
 		fixed Wstn::RuntimeFrame[1] page;
 		uint count;
 		uint total;
-		Wstn::WirRuntimeInspectionStatus status = this.execution.readFrames(stop, frame, page[..], out count, out total);
-		if (status != Wstn::WirRuntimeInspectionStatus.OK)
-			return projectDebugInspectionStatus(status);
+		OperationStatus status = this.listFrames(stop, frame, page[..], out count, out total, out runtimeFrame);
+		if (status != OK)
+			return status;
 		if (count == 0)
 			return NOT_FOUND;
 		selected = page[0];

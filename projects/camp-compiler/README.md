@@ -19,6 +19,20 @@ campc build app.campbuild --target host   # build a native program
 campc test app.campbuild                  # run a project's tests
 ```
 
+## What the debugger shows
+
+`camp-lib`'s `DebugSession`, and the `camp-dap` adapter on it, show and step through the user's own source:
+
+- A function with none of the user's statements in it isn't listed in the stack: an interface thunk, a constructor
+  wrapper, the test runner. A stop with no other frame lists them all.
+- A library function whose source isn't part of the project stays in the stack, without a file or a line. The adapter
+  marks it `subtle`, so that an editor greys it.
+- A step stops only at a statement of the user's. Step into goes over library code, and stops in a function of the
+  user's that the library calls back. After 50,000 instructions in code the user didn't write, it returns from that
+  code instead.
+- A step into a function stops at its first statement, not at its signature or opening brace, and a breakpoint on those
+  lines moves to that statement.
+
 ## Building and testing
 
 [`BUILDING.md`](../../BUILDING.md) says what you need and how to get a first `campc`. Then, from the repository root,
