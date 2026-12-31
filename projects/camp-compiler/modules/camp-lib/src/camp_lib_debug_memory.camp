@@ -1,0 +1,488 @@
+namespace Camp;
+
+requires (OS_WINDOWS)
+@symbol("VirtualAlloc")
+internal extern _winapi void* debugMemoryVirtualAlloc(void* address, nuint size, uint allocationType, uint protection);
+
+requires (OS_WINDOWS)
+@symbol("VirtualFree")
+internal extern _winapi int debugMemoryVirtualFree(void* address, nuint size, uint freeType);
+
+requires (!OS_WINDOWS)
+@symbol("mmap")
+internal extern void* debugMemoryMmap(void* address, nuint length, int protection, int flags, int descriptor, long offset);
+
+requires (!OS_WINDOWS)
+@symbol("mprotect")
+internal extern int debugMemoryMprotect(void* address, nuint length, int protection);
+
+requires (!OS_WINDOWS)
+@symbol("munmap")
+internal extern int debugMemoryMunmap(void* address, nuint length);
+
+requires (!OS_WINDOWS)
+@symbol("madvise")
+internal extern int debugMemoryMadvise(void* address, nuint length, int advice);
+
+// The address space asked for, halved until the operating system gives it, and the least worth having.
+internal inline ulong DEBUG_MEMORY_RESERVE_WIDE = 34359738368;
+internal inline ulong DEBUG_MEMORY_RESERVE_NARROW = 536870912;
+internal inline ulong DEBUG_MEMORY_RESERVE_LEAST = 67108864;
+// The unit that memory is committed and released in.
+internal inline nuint DEBUG_MEMORY_PAGE = 65536;
+// A free block at least this large gives its pages back.
+internal inline nuint DEBUG_MEMORY_RELEASE = 1048576;
+// The pages after the last block are given back when they span this much.
+internal inline nuint DEBUG_MEMORY_SPARE = 16777216;
+// Precedes every block. Sizes are multiples of 16 that include it.
+internal inline nuint DEBUG_MEMORY_HEADER = 16;
+internal inline nuint DEBUG_MEMORY_SMALLEST = 32;
+internal inline nuint DEBUG_MEMORY_FREE = 1;
+internal inline uint DEBUG_MEMORY_BINS = 256;
+internal inline uint DEBUG_MEMORY_BIN_WORDS = 4;
+// One bit for each page of the widest reservation.
+internal inline uint DEBUG_MEMORY_PAGE_WORDS = 8192;
+
+// Precedes every block. [size] includes the header and is marked while the block is free; [before] is the size of the
+// block in front of it, or zero.
+internal struct DebugMemoryHeader
+{
+	nuint size;
+	nuint before;
+}
+
+// What a block holds after its header while it is free: its neighbors in the list of its bin.
+internal struct DebugMemoryLinks
+{
+	void* next;
+	void* previous;
+}
+
+internal DebugMemoryHeader* debugMemoryHeader(nuint block) => (DebugMemoryHeader*)(void*)block;
+
+internal DebugMemoryLinks* debugMemoryLinks(nuint block)
+	=> (DebugMemoryLinks*)(void*)(block + DEBUG_MEMORY_HEADER);
+
+internal nuint debugMemorySize(nuint block) => debugMemoryHeader(block).size & ~DEBUG_MEMORY_FREE;
+
+internal bool debugMemoryIsFree(nuint block) => (debugMemoryHeader(block).size & DEBUG_MEMORY_FREE) != 0;
+
+internal nuint debugMemoryRoundUp(nuint value, nuint unit) => (value + unit - 1) / unit * unit;
+
+// The bin of a free block of [size] bytes. Sizes below 512 have a bin each; above that each power of two has eight.
+internal uint debugMemoryBin(nuint size)
+{
+	nuint units = size / 16;
+	if (units < 32)
+		return (uint)units;
+	uint bit = 5;
+	while ((units >> (bit + 1)) != 0)
+		bit++;
+	return 32 + (bit - 5) * 8 + (uint)((units >> (bit - 3)) & (nuint)7);
+}
+
+// The first bin whose every block holds [size] bytes.
+internal uint debugMemoryFittingBin(nuint size)
+{
+	nuint units = size / 16;
+	if (units < 32)
+		return (uint)units;
+	uint bit = 5;
+	while ((units >> (bit + 1)) != 0)
+		bit++;
+	return debugMemoryBin((units + ((nuint)1 << (bit - 3)) - 1) * 16);
+}
+
+/// Memory for a debug session: one block of address space taken from the operating system, committed as it is needed,
+/// and never the C library's heap, which the debugged program uses.
+/// @remarks Allocate the project, program and session from `getAllocator`, and tell the session of the memory with
+/// `DebugSession.protectMemory`: it then stops the program when it writes into the block. The allocator can be used from
+/// several threads. Destroying the memory releases the whole block, so everything allocated from it must be gone by
+/// then.
+export escaped class DebugMemory
+{
+	DebugMemoryBlock* block;
+
+	internal DebugMemory(within this.allocator)
+	{
+		this.block = new DebugMemoryBlock();
+	}
+
+	/// Reserves the address space, or returns null when there is no memory to set it up.
+	/// @remarks When the operating system gives no address space, every allocation comes from the C library's heap, and
+	/// the block is empty.
+	export static DebugMemory* begin(within allocator)
+	{
+		DebugMemory* memory = new DebugMemory();
+		if (memory != null && memory.block == null)
+		{
+			delete memory;
+			return null;
+		}
+		return memory;
+	}
+
+	export ~DebugMemory()
+	{
+		within (this.allocator) delete this.block;
+	}
+
+	/// The allocator that gives out the block.
+	export escaped Allocator* getAllocator(this) => this.block;
+
+	/// The first address of the block, or null when nothing was reserved.
+	export const void* getStart(const this) => this.block.getStart();
+
+	/// The number of bytes of address space the block spans.
+	export nuint getLength(const this) => this.block.getLength();
+}
+
+// The block of a DebugMemory, and the allocator over it. Blocks lie one after another up to `top`. No two free blocks
+// are neighbors, and none ends at `top`.
+internal escaped class DebugMemoryBlock : Allocator
+{
+	byte* start;
+	nuint length;
+	// The offset after the last block, and the size of that block.
+	nuint top;
+	nuint last;
+	// The highest offset that may have committed pages under it.
+	nuint reach;
+	nuint lock;
+	fixed void*[DEBUG_MEMORY_BINS] bins;
+	fixed ulong[DEBUG_MEMORY_BIN_WORDS] filled;
+	// The pages that are committed.
+	fixed ulong[DEBUG_MEMORY_PAGE_WORDS] pages;
+
+	DebugMemoryBlock()
+	{
+		ulong wanted = sizeof(nuint) >= 8 ? DEBUG_MEMORY_RESERVE_WIDE : DEBUG_MEMORY_RESERVE_NARROW;
+		for (; this.start == null && wanted >= DEBUG_MEMORY_RESERVE_LEAST; wanted /= 2)
+		{
+			this.start = reserveDebugMemory((nuint)wanted);
+			if (this.start != null)
+				this.length = (nuint)wanted;
+		}
+	}
+
+	~DebugMemoryBlock()
+	{
+		if (this.start != null)
+			releaseDebugMemory(this.start, this.length);
+	}
+
+	internal const void* getStart(const this) => this.start;
+
+	internal nuint getLength(const this) => this.length;
+
+	internal escaped void* alloc(nuint size): Allocator
+	{
+		if (this.start == null)
+			return Std::realloc(null, size);
+		if (size > this.length)
+			return null;
+		nuint need = this.blockSize(size);
+		this.acquire();
+		finally this.unlock();
+		nuint block = this.take(need);
+		if (block == 0)
+			block = this.extend(need);
+		return block == 0 ? null : (escaped void*)(block + DEBUG_MEMORY_HEADER);
+	}
+
+	internal escaped void* realloc(void* ptr, nuint newSize): Allocator
+	{
+		if (ptr == null)
+			return this.alloc(newSize);
+		if (!this.contains(ptr))
+			return Std::realloc(ptr, newSize);
+		if (newSize > this.length)
+			return null;
+		nuint block = (nuint)ptr - DEBUG_MEMORY_HEADER;
+		if (this.growInPlace(block, this.blockSize(newSize)))
+			return (escaped void*)ptr;
+		void* moved = this.alloc(newSize);
+		if (moved == null)
+			return null;
+		nuint held = debugMemorySize(block) - DEBUG_MEMORY_HEADER;
+		byte[] from = { .elements = (byte*)ptr, .length = held };
+		byte[] to = { .elements = (byte*)moved, .length = held };
+		from.copyTo<byte>(to);
+		this.free(ptr);
+		return moved;
+	}
+
+	internal void free(void* ptr): Allocator
+	{
+		if (ptr == null)
+			return;
+		// What another allocator gave out goes back to the C library, never onto a list of this one.
+		if (!this.contains(ptr))
+		{
+			Std::free(ptr);
+			return;
+		}
+		nuint block = (nuint)ptr - DEBUG_MEMORY_HEADER;
+		this.acquire();
+		finally this.unlock();
+		nuint size = debugMemorySize(block);
+		// The bytes whose pages may still be committed: what is freed here, and a neighbor too small to have given
+		// its pages back.
+		nuint held = block;
+		nuint heldEnd = block + size;
+		nuint after = heldEnd;
+		if (after < this.address(this.top) && debugMemoryIsFree(after))
+		{
+			nuint more = debugMemorySize(after);
+			this.remove(after);
+			size += more;
+			if (more < DEBUG_MEMORY_RELEASE)
+				heldEnd += more;
+		}
+		nuint before = debugMemoryHeader(block).before;
+		if (before != 0 && debugMemoryIsFree(block - before))
+		{
+			block -= before;
+			this.remove(block);
+			size += before;
+			if (before < DEBUG_MEMORY_RELEASE)
+				held = block;
+		}
+		if (block + size == this.address(this.top))
+		{
+			this.top = this.offsetOf(block);
+			this.last = debugMemoryHeader(block).before;
+			if (this.reach - this.top >= DEBUG_MEMORY_SPARE)
+			{
+				this.release(this.top, debugMemoryRoundUp(this.reach, DEBUG_MEMORY_PAGE));
+				this.reach = this.top;
+			}
+			return;
+		}
+		this.add(block, size);
+		if (size < DEBUG_MEMORY_RELEASE)
+			return;
+		// The pages that hold any of those bytes, short of the header and links that the free block keeps.
+		nuint low = this.offsetOf(held) / DEBUG_MEMORY_PAGE * DEBUG_MEMORY_PAGE;
+		nuint kept = this.offsetOf(block) + DEBUG_MEMORY_SMALLEST;
+		nuint high = debugMemoryRoundUp(this.offsetOf(heldEnd), DEBUG_MEMORY_PAGE);
+		nuint limit = this.offsetOf(block) + size;
+		this.release(low > kept ? low : kept, high < limit ? high : limit);
+	}
+
+	bool contains(const this, const void* address)
+		=> (ulong)(nuint)address - (ulong)(nuint)this.start < (ulong)this.length;
+
+	nuint address(const this, nuint offset) => (nuint)this.start + offset;
+
+	// Moves the end of the last block to the offset [end].
+	void setTop(nuint end)
+	{
+		this.top = end;
+		if (end > this.reach)
+			this.reach = end;
+	}
+
+	nuint offsetOf(const this, nuint block) => block - (nuint)this.start;
+
+	// The size of the block that holds [size] bytes.
+	nuint blockSize(const this, nuint size)
+	{
+		nuint need = debugMemoryRoundUp(size, 16) + DEBUG_MEMORY_HEADER;
+		return need < DEBUG_MEMORY_SMALLEST ? DEBUG_MEMORY_SMALLEST : need;
+	}
+
+	// Takes [need] bytes from a free block, or returns zero when none is large enough.
+	nuint take(nuint need)
+	{
+		uint bin = debugMemoryFittingBin(need);
+		while (bin < DEBUG_MEMORY_BINS)
+		{
+			ulong word = this.filled[bin / 64] >> (bin % 64);
+			if (word == 0)
+			{
+				bin = (bin / 64 + 1) * 64;
+				continue;
+			}
+			while ((word & 1UL) == 0)
+			{
+				word >>= 1;
+				bin++;
+			}
+			nuint block = (nuint)this.bins[bin];
+			nuint size = debugMemorySize(block);
+			nuint used = size - need >= DEBUG_MEMORY_SMALLEST ? need : size;
+			if (!this.commit(this.offsetOf(block), this.offsetOf(block) + used + (used < size ? DEBUG_MEMORY_SMALLEST : 0)))
+				return 0;
+			this.remove(block);
+			debugMemoryHeader(block).size = used;
+			if (used < size)
+			{
+				debugMemoryHeader(block + used).before = used;
+				this.add(block + used, size - used);
+			}
+			return block;
+		}
+		return 0;
+	}
+
+	// A new block of [need] bytes after the last, or zero when the block is full.
+	nuint extend(nuint need)
+	{
+		if (need > this.length - this.top || !this.commit(this.top, this.top + need))
+			return 0;
+		nuint block = this.address(this.top);
+		debugMemoryHeader(block).size = need;
+		debugMemoryHeader(block).before = this.last;
+		this.setTop(this.top + need);
+		this.last = need;
+		return block;
+	}
+
+	// Makes the block at [block] hold [need] bytes where it is, when what follows it is free.
+	bool growInPlace(nuint block, nuint need)
+	{
+		this.acquire();
+		finally this.unlock();
+		nuint size = debugMemorySize(block);
+		if (need <= size)
+			return true;
+		nuint next = block + size;
+		if (next == this.address(this.top))
+		{
+			nuint more = need - size;
+			if (more > this.length - this.top || !this.commit(this.top, this.top + more))
+				return false;
+			debugMemoryHeader(block).size = need;
+			this.setTop(this.top + more);
+			this.last = need;
+			return true;
+		}
+		if (!debugMemoryIsFree(next) || size + debugMemorySize(next) < need)
+			return false;
+		nuint total = size + debugMemorySize(next);
+		nuint used = total - need >= DEBUG_MEMORY_SMALLEST ? need : total;
+		if (!this.commit(this.offsetOf(next),
+			this.offsetOf(block) + used + (used < total ? DEBUG_MEMORY_SMALLEST : 0)))
+			return false;
+		this.remove(next);
+		debugMemoryHeader(block).size = used;
+		debugMemoryHeader(block + used).before = used;
+		if (used < total)
+			this.add(block + used, total - used);
+		return true;
+	}
+
+	// Lists the free block of [size] bytes at [block]. The block after it learns its size.
+	void add(nuint block, nuint size)
+	{
+		debugMemoryHeader(block).size = size | DEBUG_MEMORY_FREE;
+		if (block + size < this.address(this.top))
+			debugMemoryHeader(block + size).before = size;
+		uint bin = debugMemoryBin(size);
+		DebugMemoryLinks* links = debugMemoryLinks(block);
+		links.next = this.bins[bin];
+		links.previous = null;
+		if (this.bins[bin] != null)
+			debugMemoryLinks((nuint)this.bins[bin]).previous = (escaped void*)block;
+		this.bins[bin] = (escaped void*)block;
+		this.filled[bin / 64] |= 1UL << (bin % 64);
+	}
+
+	void remove(nuint block)
+	{
+		uint bin = debugMemoryBin(debugMemorySize(block));
+		DebugMemoryLinks* links = debugMemoryLinks(block);
+		if (links.next != null)
+			debugMemoryLinks((nuint)links.next).previous = links.previous;
+		if (links.previous != null)
+			debugMemoryLinks((nuint)links.previous).next = links.next;
+		else
+		{
+			this.bins[bin] = (escaped void*)links.next;
+			if (links.next == null)
+				this.filled[bin / 64] &= ~(1UL << (bin % 64));
+		}
+	}
+
+	// Commits every page that holds any of the offsets from [from] up to [to].
+	bool commit(nuint from, nuint to)
+	{
+		if (to > this.length)
+			to = this.length;
+		for (nuint page = from / DEBUG_MEMORY_PAGE; page * DEBUG_MEMORY_PAGE < to; page++)
+		{
+			ulong bit = 1UL << (uint)(page % 64);
+			if ((this.pages[page / 64] & bit) != 0)
+				continue;
+			if (!commitDebugMemory(&this.start[page * DEBUG_MEMORY_PAGE], DEBUG_MEMORY_PAGE))
+				return false;
+			this.pages[page / 64] |= bit;
+		}
+		return true;
+	}
+
+	// Gives back the pages that lie wholly between the offsets [from] and [to].
+	void release(nuint from, nuint to)
+	{
+		for (nuint page = debugMemoryRoundUp(from, DEBUG_MEMORY_PAGE) / DEBUG_MEMORY_PAGE;
+			(page + 1) * DEBUG_MEMORY_PAGE <= to && (page + 1) * DEBUG_MEMORY_PAGE <= this.length; page++)
+		{
+			ulong bit = 1UL << (uint)(page % 64);
+			if ((this.pages[page / 64] & bit) == 0)
+				continue;
+			discardDebugMemory(&this.start[page * DEBUG_MEMORY_PAGE], DEBUG_MEMORY_PAGE);
+			this.pages[page / 64] &= ~bit;
+		}
+	}
+
+	void acquire()
+	{
+		while (atomicCompareExchange(&this.lock, (nuint)0, (nuint)1) != 0)
+		{
+		}
+	}
+
+	void unlock()
+	{
+		atomicExchange(&this.lock, (nuint)0);
+	}
+}
+
+internal escaped byte* reserveDebugMemory(nuint length)
+{
+	if (configured(OS_WINDOWS))
+		return (escaped byte*)debugMemoryVirtualAlloc(null, length, 0x2000, 0x01);
+	else
+	{
+		// Private, anonymous and, on Linux, without swap set aside for it.
+		int flags = configured(OS_MACOSX) ? 0x1002 : 0x4022;
+		void* mapped = debugMemoryMmap(null, length, 0, flags, -1, 0);
+		return (nuint)mapped == nuint.MAX ? null : (escaped byte*)mapped;
+	}
+}
+
+internal bool commitDebugMemory(byte* start, nuint length)
+{
+	if (configured(OS_WINDOWS))
+		return debugMemoryVirtualAlloc(start, length, 0x1000, 0x04) != null;
+	else
+		return debugMemoryMprotect(start, length, 3) == 0;
+}
+
+internal void releaseDebugMemory(byte* start, nuint length)
+{
+	if (configured(OS_WINDOWS))
+		debugMemoryVirtualFree(start, 0, 0x8000);
+	if (configured(!OS_WINDOWS))
+		debugMemoryMunmap(start, length);
+}
+
+// Returns the pages to the operating system. They are committed again before they are used.
+internal void discardDebugMemory(byte* start, nuint length)
+{
+	if (configured(OS_WINDOWS))
+		debugMemoryVirtualFree(start, length, 0x4000);
+	if (configured(!OS_WINDOWS))
+		debugMemoryMadvise(start, length, configured(OS_MACOSX) ? 5 : 4);
+}

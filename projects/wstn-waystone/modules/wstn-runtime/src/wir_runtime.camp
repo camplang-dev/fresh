@@ -284,6 +284,9 @@ public struct WirRuntimeContext
 	// globals or read-only data entries. They are released with releaseRuntimeContextTables.
 	WstnTable<WirRuntimeJumpBuffer> jumpBuffers;
 	escaped Allocator* tableAllocator;
+	// Where the program's stacks and static data come from: the memory it writes. It is the allocator of the module,
+	// unless the host gave the program one of its own.
+	escaped Allocator* programAllocator;
 	// A null allocator selects the default one, so ownership is tracked separately.
 	bool tablesOwned;
 	ulong maxInstructions;
@@ -297,6 +300,9 @@ public struct WirRuntimeContext
 	uint peakFrameDepth;
 	// An access through a pointer below this address traps. A debug session sets it, and it is zero otherwise.
 	ulong guardedBelow;
+	// A write into this range traps: the memory of a debugger that shares the process. The length is zero when none is.
+	ulong protectedStart;
+	ulong protectedLength;
 	escaped long[] globalAddresses;
 	escaped long[] rodataAddresses;
 	/// Normalized per-`LOG` source input limit; see
@@ -679,6 +685,7 @@ public void loadWirRuntimeModuleInto(
 	WirTarget target,
 	WirRuntimeLoadResult* result,
 	bool verify = true,
+	escaped Allocator* programAllocator = null,
 	within allocator)
 {
 	*result = default;
@@ -719,7 +726,8 @@ public void loadWirRuntimeModuleInto(
 		result.diagnostics.add(runtimeLoadError(RESOURCE_LIMIT));
 		return;
 	}
-	initializeRuntimeModule(&result.module, storage, read.image, (escaped WirBoundModule)boundStorage[0].module, &result.diagnostics);
+	initializeRuntimeModule(&result.module, storage, read.image, (escaped WirBoundModule)boundStorage[0].module, &result.diagnostics,
+		default, 0, programAllocator);
 	if (!result.succeeded())
 	{
 		disposeWirRuntimeModule(&result.module);
@@ -748,6 +756,7 @@ internal void loadVerifiedWirRuntimeModuleWithFactsInto(
 	WirRuntimeLoadResult* result,
 	const WirRuntimeGlobalImport[] importedGlobals = default,
 	uint functionValueBase = 0,
+	escaped Allocator* programAllocator = null,
 	within allocator)
 {
 	*result = default;
@@ -781,7 +790,7 @@ internal void loadVerifiedWirRuntimeModuleWithFactsInto(
 		return;
 	}
 	initializeRuntimeModule(&result.module, storage, read.image, (escaped WirBoundModule)boundStorage[0].module, &result.diagnostics,
-		importedGlobals, functionValueBase);
+		importedGlobals, functionValueBase, programAllocator);
 	if (!result.succeeded())
 	{
 		disposeWirRuntimeModule(&result.module);
@@ -1129,6 +1138,8 @@ WirRuntimeDebugStatus startRuntimeDebugFrames(
 	}
 	configureRuntimeExecutionControl(&module.context, options);
 	module.context.guardedBelow = WIR_RUNTIME_NULL_REGION;
+	module.context.protectedStart = debug.protectedStart;
+	module.context.protectedLength = debug.protectedLength;
 	if (entryStrings.length != 0)
 	{
 		debug.entryStackChunk = module.context.stack.current;
@@ -1242,6 +1253,7 @@ void finishRuntimeDebugExecution(
 		module.stackDepth);
 	clearRuntimeExecutionControl(&module.context);
 	module.context.guardedBelow = 0;
+	module.context.protectedLength = 0;
 	WirRuntimeDebugStopReason reason = runtimeDebugTerminalReason(debug.runtimeResult);
 	debug.stoppedSourceFile = (WirSourceFileId)0;
 	debug.stoppedFunction = debug.runtimeResult.trap.function;
@@ -1304,7 +1316,7 @@ internal void releaseRuntimeEntryStrings(WirRuntimeModule* module, WirRuntimeDeb
 	debug.hasEntryStrings = false;
 }
 
-void initializeRuntimeModule(WirRuntimeModule* module, escaped WirRuntimeModuleStorage* storage, unscoped WirImageView image, escaped WirBoundModule bound, WirDiagnosticList* diagnostics, const WirRuntimeGlobalImport[] importedGlobals = default, uint functionValueBase = 0)
+void initializeRuntimeModule(WirRuntimeModule* module, escaped WirRuntimeModuleStorage* storage, unscoped WirImageView image, escaped WirBoundModule bound, WirDiagnosticList* diagnostics, const WirRuntimeGlobalImport[] importedGlobals = default, uint functionValueBase = 0, escaped Allocator* programAllocator = null)
 {
 	*module = default;
 	module.storage = storage;
@@ -1323,7 +1335,8 @@ void initializeRuntimeModule(WirRuntimeModule* module, escaped WirRuntimeModuleS
 	initializeRuntimeGenerationSlots(module, (WirRuntimeModuleId)1);
 	module.nextEventId = 1;
 	WirRuntimeResult initialization = default;
-	within (storage.allocator) initializeRuntimeContext(&module.context, image, &module.bound, &initialization, importedGlobals, functionValueBase);
+	within (storage.allocator) initializeRuntimeContext(&module.context, image, &module.bound, &initialization, importedGlobals, functionValueBase,
+		programAllocator);
 	if (initialization.trapped)
 		diagnostics.add(runtimeLoadError(initialization.trap.code));
 	module.loaded = !diagnostics.hasErrors();
@@ -2080,9 +2093,9 @@ long executeRuntimeFrame(
 						function.id,
 						pc)))
 				return 0;
-			if ((ulong)registers[operandB] < guardedBelow)
+			if ((ulong)registers[operandB] < guardedBelow || (ulong)registers[operandB] - context.protectedStart < context.protectedLength)
 			{
-				trapRuntime(result, image, RUNTIME_NULL_ACCESS, functionId, pc);
+				trapRuntime(result, image, runtimeRefusedWrite(registers[operandB], guardedBelow), functionId, pc);
 				return 0;
 			}
 			long expected = registers[operandA];
@@ -2510,9 +2523,9 @@ long executeRuntimeFrame(
 		{
 			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, operandA, result, function.id, pc) || isRuntimeRegisterUninitialized(loaded, registerInitialized, operandB, result, function.id, pc))
 				return 0;
-			if ((ulong)registers[operandA] < guardedBelow)
+			if ((ulong)registers[operandA] < guardedBelow || (ulong)registers[operandA] - context.protectedStart < context.protectedLength)
 			{
-				trapRuntime(result, image, RUNTIME_NULL_ACCESS, functionId, pc);
+				trapRuntime(result, image, runtimeRefusedWrite(registers[operandA], guardedBelow), functionId, pc);
 				return 0;
 			}
 			writeRuntimeScalar(registers[operandA], registers[operandB], operandC);
@@ -2540,9 +2553,9 @@ long executeRuntimeFrame(
 			if (isRuntimeRegisterUninitialized(loaded, registerInitialized, operandA, result, function.id, pc) || isRuntimeRegisterUninitialized(loaded, registerInitialized, operandB, result, function.id, pc))
 				return 0;
 			ulong size = frameRegisterSize(registerInfo, image, module, functionId, operandB);
-			if ((ulong)registers[operandA] < guardedBelow)
+			if ((ulong)registers[operandA] < guardedBelow || (ulong)registers[operandA] - context.protectedStart < context.protectedLength)
 			{
-				trapRuntime(result, image, RUNTIME_NULL_ACCESS, functionId, pc);
+				trapRuntime(result, image, runtimeRefusedWrite(registers[operandA], guardedBelow), functionId, pc);
 				return 0;
 			}
 			writeRuntimeScalar(registers[operandA], registers[operandB], size);
@@ -2586,9 +2599,9 @@ long executeRuntimeFrame(
 			if (size == 0)
 				size = 4;
 			long address = registers[operandA] + (long)boundFieldOffsetRef(module, field);
-			if ((ulong)address < guardedBelow)
+			if ((ulong)address < guardedBelow || (ulong)address - context.protectedStart < context.protectedLength)
 			{
-				trapRuntime(result, image, RUNTIME_NULL_ACCESS, functionId, pc);
+				trapRuntime(result, image, runtimeRefusedWrite(address, guardedBelow), functionId, pc);
 				return 0;
 			}
 			writeRuntimeScalar(address, registers[operandB], size);
@@ -2630,6 +2643,11 @@ long executeRuntimeFrame(
 						trapRuntime(result, image, RUNTIME_NULL_ACCESS, functionId, pc);
 						return 0;
 					}
+					if (runtimeWriteOverlaps(registers[operandA], copySize, context.protectedStart, context.protectedLength))
+					{
+						trapRuntime(result, image, RUNTIME_DEBUGGER_MEMORY, functionId, pc);
+						return 0;
+					}
 					copyRuntimeBytes(registers[operandA], registers[operandB], copySize);
 				}
 				else
@@ -2660,6 +2678,11 @@ long executeRuntimeFrame(
 				trapRuntime(result, image, RUNTIME_NULL_ACCESS, functionId, pc);
 				return 0;
 			}
+			if (runtimeWriteOverlaps(registers[operandA], (ulong)registers[operandC], context.protectedStart, context.protectedLength))
+			{
+				trapRuntime(result, image, RUNTIME_DEBUGGER_MEMORY, functionId, pc);
+				return 0;
+			}
 			copyRuntimeBytes(registers[operandA], registers[operandB], (ulong)registers[operandC]);
 			pc++;
 		}
@@ -2670,6 +2693,11 @@ long executeRuntimeFrame(
 			if (registers[operandC] != 0 && (ulong)registers[operandA] < guardedBelow)
 			{
 				trapRuntime(result, image, RUNTIME_NULL_ACCESS, functionId, pc);
+				return 0;
+			}
+			if (runtimeWriteOverlaps(registers[operandA], (ulong)registers[operandC], context.protectedStart, context.protectedLength))
+			{
+				trapRuntime(result, image, RUNTIME_DEBUGGER_MEMORY, functionId, pc);
 				return 0;
 			}
 			setRuntimeBytes(registers[operandA], (byte)registers[operandB], (ulong)registers[operandC]);
@@ -3351,10 +3379,12 @@ bool loadRuntimeSignatureIndex(WirRuntimeContext* context, WirImageView image)
 }
 
 void initializeRuntimeContext(WirRuntimeContext* context, WirImageView image, WirBoundModule* module, WirRuntimeResult* result,
-	const WirRuntimeGlobalImport[] importedGlobals = default, uint functionValueBase = 0, within allocator)
+	const WirRuntimeGlobalImport[] importedGlobals = default, uint functionValueBase = 0,
+	escaped Allocator* programAllocator = null, within allocator)
 {
-	context.stack.allocator = allocator;
-	context.staticData.allocator = allocator;
+	context.programAllocator = programAllocator != null ? programAllocator : (escaped Allocator*)allocator;
+	context.stack.allocator = context.programAllocator;
+	context.staticData.allocator = context.programAllocator;
 	context.functionValueBase = functionValueBase;
 	if (!prepareRuntimeContextTables(context, image))
 	{
@@ -6574,6 +6604,14 @@ public bool findWirDebugLine(WirImageView image, WirFunctionId function, uint pc
 	}
 	return found;
 }
+
+// The code of a write that is refused: [address] is near address zero, or in a debugger's memory.
+WirDiagnosticCode runtimeRefusedWrite(long address, ulong guardedBelow)
+	=> (ulong)address < guardedBelow ? RUNTIME_NULL_ACCESS : RUNTIME_DEBUGGER_MEMORY;
+
+// Reports whether writing [count] bytes at [address] reaches into the [length] bytes at [start].
+bool runtimeWriteOverlaps(long address, ulong count, ulong start, ulong length)
+	=> length != 0 && count != 0 && (ulong)address < start + length && (ulong)address + count > start;
 
 internal void trapRuntime(WirRuntimeResult* result, WirImageView image, WirDiagnosticCode code, WirFunctionId function, uint pc)
 {

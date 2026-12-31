@@ -63,6 +63,16 @@ Some bad accesses don't fault, or aren't caught:
 - Only the thread that runs the program is guarded, its callbacks included. A
   fault on a thread that native code started isn't caught.
 
+## The host's own memory
+
+A host runs the program in its own process, so a wild write can reach what the host keeps: images, symbols, and the
+interpreter's frames and registers. `RuntimeExecution.protectMemory(start, length)` names one range that holds such
+data. In a debug run, an interpreted write, copy, fill or atomic that reaches into the range traps before it happens,
+with the reason "the program tried to write into the debugger's memory", and the frames stay readable. Reads aren't checked, and
+nor is native code. Nothing the program may write belongs in the range, so a host that keeps the range in an allocator
+of its own has the program's stacks and static data taken from the heap, with
+`RuntimeLinkRequest.useHeapForProgramMemory`, before it links.
+
 ## Debugging across modules
 
 An execution created from a linked program (`WirRuntimeProgram.createExecution(index)`) debugs every module of the

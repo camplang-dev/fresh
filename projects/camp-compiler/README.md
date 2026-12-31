@@ -37,6 +37,10 @@ campc test app.campbuild                  # run a project's tests
   or not the test catches it. A continue goes on with the run. The adapter's `traps` exception filter covers it.
 - A memory fault stops the program as a trap, with its stack and variables readable. `camp-dap` built for Windows on
   x86 doesn't do this: there the fault ends the adapter.
+- The adapter keeps the compiled project, the symbols and breakpoints, and the interpreter's frames and registers in
+  one block of memory, apart from everything the program may write. A write through a pointer into that block stops the
+  program at its line. Reads aren't checked. An app that uses `camp-lib` gets the same by
+  allocating from a `DebugMemory` and calling `DebugSession.protectMemory`. With an allocator of its own there is no such check.
 
 ## Building and testing
 
