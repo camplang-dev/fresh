@@ -271,7 +271,6 @@ A typical launch configuration is:
   "project": "${workspaceFolder}/app.campbuild",
   "cwd": "${workspaceFolder}",
   "args": ["example"],
-  "inputFile": "${workspaceFolder}/input.txt",
   "stopOnEntry": false
 }
 ```
