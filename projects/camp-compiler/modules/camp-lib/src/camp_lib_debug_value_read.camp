@@ -58,6 +58,21 @@ internal uint projectDebugCollectionField(const Wstn::WirModuleImage* image, con
 	return field;
 }
 
+// A stop-local cursor and occupancy block shared by successive map rows.
+internal struct ProjectDebugMapCursor
+{
+	uint stop;
+	ulong occupied;
+	ulong used;
+	ulong length;
+	bool hasLast;
+	uint lastOrdinal;
+	ulong lastSlot;
+	ulong blockStart;
+	uint blockLength;
+	fixed byte[256] block;
+}
+
 internal struct ProjectDebugValueReader
 {
 	Wstn::RuntimeExecution* execution;
@@ -72,6 +87,7 @@ internal struct ProjectDebugValueReader
 	SemanticTypeId delegateReceiver;
 	ulong delegateContext;
 	const ProjectDebugVariable* sourceVariable;
+	ProjectDebugMapCursor* mapCursor;
 
 	internal Wstn::WirRuntimeInspectionStatus copyObject(const ProjectDebugVariable* variable, byte[] destination,
 		out nuint written, out nuint total, nuint from = 0, within allocator)
@@ -445,21 +461,53 @@ bool projectDebugMapSlot(ProjectDebugValueReader* reader, ProjectDebugMap map, u
 	slot = 0;
 	if ((ulong)ordinal >= map.length)
 		return false;
-	uint seen = 0;
-	for (ulong index = 0; index < map.used; index++)
+	ProjectDebugMapCursor fallback = default;
+	ProjectDebugMapCursor* cursor = reader.mapCursor == null ? &fallback : reader.mapCursor;
+	if (cursor.stop != reader.stop || cursor.occupied != map.occupied || cursor.used != map.used || cursor.length != map.length)
 	{
-		fixed byte[1] bit;
-		if (index > ulong.MAX - map.occupied
-			|| reader.execution.copyPointeeBytes(reader.stop, map.occupied + index, bit[..])
-				!= Wstn::WirRuntimeInspectionStatus.OK)
-			return false;
-		if (bit[0] == 0)
-			continue;
-		if (seen++ == ordinal)
+		*cursor = default;
+		cursor.stop = reader.stop;
+		cursor.occupied = map.occupied;
+		cursor.used = map.used;
+		cursor.length = map.length;
+	}
+	if (cursor.hasLast && cursor.lastOrdinal == ordinal)
+	{
+		slot = cursor.lastSlot;
+		return true;
+	}
+	ulong index = 0;
+	uint seen = 0;
+	if (cursor.hasLast && cursor.lastOrdinal < ordinal)
+	{
+		index = cursor.lastSlot + 1;
+		seen = cursor.lastOrdinal + 1;
+	}
+	while (index < map.used)
+	{
+		if (index < cursor.blockStart || index - cursor.blockStart >= cursor.blockLength)
 		{
-			slot = index;
-			return true;
+			uint count = map.used - index < cursor.block.length ? (uint)(map.used - index) : (uint)cursor.block.length;
+			if (index > ulong.MAX - map.occupied
+				|| reader.execution.copyPointeeBytes(reader.stop, map.occupied + index, cursor.block[..count])
+					!= Wstn::WirRuntimeInspectionStatus.OK)
+				return false;
+			cursor.blockStart = index;
+			cursor.blockLength = count;
 		}
+		if (cursor.block[(nuint)(index - cursor.blockStart)] != 0)
+		{
+			if (seen == ordinal)
+			{
+				cursor.hasLast = true;
+				cursor.lastOrdinal = ordinal;
+				cursor.lastSlot = index;
+				slot = index;
+				return true;
+			}
+			seen++;
+		}
+		index++;
 	}
 	return false;
 }
@@ -582,41 +630,56 @@ uint projectDebugCharacterWidth(const ProjectDebugValueMetadata* metadata, Seman
 	return 0;
 }
 
-// Reads an array unit from a view's target or a fixed array's captured object.
-bool readProjectDebugCharacterUnit(ProjectDebugValueReader* reader, ulong address, ulong offset, uint width,
-	out uint unit, within allocator)
+// Reuses one bounded read while decoding a counted array or fixed buffer.
+struct ProjectDebugCharacterBlock
+{
+	ulong start;
+	uint length;
+	fixed byte[256] bytes;
+}
+
+bool readProjectDebugCharacterUnit(ProjectDebugValueReader* reader, ulong address, ulong offset, ulong end, uint width,
+	ProjectDebugCharacterBlock* block, out uint unit, within allocator)
 {
 	unit = 0;
-	fixed byte[4] raw;
-	if (address != 0)
-	{
-		if (offset > ulong.MAX - address || reader.execution.copyPointeeBytes(reader.stop, address + offset, raw[..width])
-			!= Wstn::WirRuntimeInspectionStatus.OK)
-			return false;
-	}
-	else if (offset >= reader.byteOffset && offset - reader.byteOffset <= reader.bytes.length
-		&& width <= reader.bytes.length - (offset - reader.byteOffset))
-		reader.bytes[(nuint)(offset - reader.byteOffset)..(nuint)(offset - reader.byteOffset) + width].copyTo<byte>(raw[..width]);
-	else if (reader.memoryBase != 0)
-	{
-		if (offset > ulong.MAX - reader.memoryBase
-			|| reader.execution.copyPointeeBytes(reader.stop, reader.memoryBase + offset, raw[..width])
-				!= Wstn::WirRuntimeInspectionStatus.OK)
-			return false;
-	}
-	else if (reader.sourceVariable != null && offset <= nuint.MAX)
-	{
-		nuint written;
-		nuint total;
-		Wstn::WirRuntimeInspectionStatus status = reader.copyObject(reader.sourceVariable, raw[..width],
-			out written, out total, (nuint)offset);
-		if ((status != Wstn::WirRuntimeInspectionStatus.OK && status != Wstn::WirRuntimeInspectionStatus.INCOMPLETE)
-			|| written != width)
-			return false;
-	}
-	else
+	if (offset > end || width > end - offset)
 		return false;
-	for (uint index = 0; index < width; index++) unit |= (uint)raw[index] << (8 * index);
+	if (address == 0 && offset >= reader.byteOffset && offset - reader.byteOffset <= reader.bytes.length
+		&& width <= reader.bytes.length - (offset - reader.byteOffset))
+	{
+		for (uint part = 0; part < width; part++)
+			unit |= (uint)reader.bytes[(nuint)(offset - reader.byteOffset) + part] << (8 * part);
+		return true;
+	}
+	if (offset < block.start || offset - block.start > block.length || width > block.length - (offset - block.start))
+	{
+		uint count = end - offset < block.bytes.length ? (uint)(end - offset) : (uint)block.bytes.length;
+		if (address != 0 || reader.memoryBase != 0)
+		{
+			ulong target = address != 0 ? address : reader.memoryBase;
+			if (offset > ulong.MAX - target
+				|| reader.execution.copyPointeeBytes(reader.stop, target + offset, block.bytes[..count])
+					!= Wstn::WirRuntimeInspectionStatus.OK)
+				return false;
+		}
+		else if (reader.sourceVariable != null && offset <= nuint.MAX)
+		{
+			nuint written;
+			nuint total;
+			Wstn::WirRuntimeInspectionStatus status = reader.copyObject(reader.sourceVariable, block.bytes[..count],
+				out written, out total, (nuint)offset);
+			if ((status != Wstn::WirRuntimeInspectionStatus.OK && status != Wstn::WirRuntimeInspectionStatus.INCOMPLETE)
+				|| written < width)
+				return false;
+			count = (uint)written;
+		}
+		else
+			return false;
+		block.start = offset;
+		block.length = count;
+	}
+	for (uint part = 0; part < width; part++)
+		unit |= (uint)block.bytes[(nuint)(offset - block.start) + part] << (8 * part);
 	return true;
 }
 
@@ -628,11 +691,13 @@ bool captureProjectDebugCharacterArray(ProjectDebugValueReader* reader, ulong ad
 		|| (!fixedBuffer && length != 0 && address == 0))
 		return false;
 	value.textUnits = fixedBuffer ? 0 : length;
+	ulong end = offset + length * width;
+	ProjectDebugCharacterBlock block = default;
 	ulong index = 0;
 	while (index < length)
 	{
 		uint unit;
-		if (!readProjectDebugCharacterUnit(reader, address, offset + index * width, width, out unit))
+		if (!readProjectDebugCharacterUnit(reader, address, offset + index * width, end, width, &block, out unit))
 			return false;
 		if (fixedBuffer && unit == 0)
 			break;
@@ -647,7 +712,7 @@ bool captureProjectDebugCharacterArray(ProjectDebugValueReader* reader, ulong ad
 			for (uint part = 1; part < count; part++)
 			{
 				uint next;
-				if (!readProjectDebugCharacterUnit(reader, address, offset + index + part, 1, out next)
+				if (!readProjectDebugCharacterUnit(reader, address, offset + index + part, end, 1, &block, out next)
 					|| next < 0x80 || next > 0xBF)
 					return false;
 				encoded[part] = (byte)next;
@@ -666,7 +731,7 @@ bool captureProjectDebugCharacterArray(ProjectDebugValueReader* reader, ulong ad
 			if (width == 2 && unit >= 0xD800 && unit < 0xDC00)
 			{
 				uint low = 0;
-				if (index < length && !readProjectDebugCharacterUnit(reader, address, offset + index * width, width, out low))
+				if (index < length && !readProjectDebugCharacterUnit(reader, address, offset + index * width, end, width, &block, out low))
 					return false;
 				if (low >= 0xDC00 && low < 0xE000)
 				{
