@@ -35,12 +35,12 @@ static void release(void *context, void *memory)
 
 static const char first[] =
 	"struct Pair { int left; int right; } Pair shared = { .left = 4, .right = 6 }; "
-    "public int value() {\n    int oldValue = 35;\n    return oldValue;\n}\n"
+    "public int value() {\n    int oldValue = 35 + shared.left - 4;\n    return oldValue;\n}\n"
     "export int main() {\n    int before = value();\n    return before + value();\n}\n";
 
 static const char second[] =
 	"struct Pair { int left; int right; } Pair shared = { .left = 4, .right = 6 }; "
-    "public int value() {\n\n    int newValue = 7;\n    return newValue;\n}\n"
+    "public int value() {\n\n    int newValue = 7 + shared.left - 4;\n    return newValue;\n}\n"
     "export int main() {\n    int before = value();\n    return before + value();\n}\n";
 
 static const char incompatible[] =
@@ -103,10 +103,14 @@ int main(int argc, char **argv)
         return 7;
     CampDebugExpressionResult evaluated;
     const char aggregate_expression[] = "shared";
-    if (CampDebugSession_evaluate(session, stop.identifier, 0, aggregate_expression, strlen(aggregate_expression),
-            &evaluated, &session_memory.methods) != CampOperationStatus_OK ||
-        evaluated.status != CampDebugEvaluationStatus_OK || evaluated.aggregate == 0)
+    CampOperationStatus aggregate_status = CampDebugSession_evaluate(session, stop.identifier, 0, aggregate_expression,
+        strlen(aggregate_expression), &evaluated, &session_memory.methods);
+    if (aggregate_status != CampOperationStatus_OK || evaluated.status != CampDebugEvaluationStatus_OK
+        || evaluated.aggregate == 0) {
+        fprintf(stderr, "aggregate status %d, evaluation %d, id %u\n", (int)aggregate_status,
+            (int)evaluated.status, evaluated.aggregate);
         return 24;
+    }
     uint32_t old_aggregate = evaluated.aggregate;
     CampDebugProgram *bad = prepare(project, incompatible, 2, &document, &candidate_memory);
     if (bad == NULL)
