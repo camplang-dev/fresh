@@ -19,6 +19,9 @@ internal inline uint DAP_PATH_LIMIT = 8;
 internal inline uint DAP_PATH_CAPACITY = 256;
 /// About how many instructions the program runs before the adapter looks for what the client sent: a few milliseconds.
 internal inline ulong DAP_SLICE_INSTRUCTIONS = 1000000;
+// The most a property's getter runs for an expression, and when the properties of a value are listed.
+internal inline ulong DAP_GETTER_INSTRUCTIONS = 50000000;
+internal inline ulong DAP_LIST_GETTER_INSTRUCTIONS = 1000000;
 
 /// Where the adapter is in its life.
 public enum DapState
@@ -52,6 +55,8 @@ internal struct DapReference
 	uint aggregate;
 	uint pathLength;
 	fixed uint[DAP_PATH_LIMIT] path;
+	/// A property that is read only when the client asks for what this reference holds.
+	bool lazy;
 }
 
 /// A source breakpoint the client asked for, kept across restarts and reloads.
@@ -105,6 +110,7 @@ public escaped class DapServer
 	uint outgoing;
 	bool stopOnEntry;
 	bool linesStartAt1;
+	bool invalidatedEvents;
 	bool columnsStartAt1;
 	escaped Project* input;
 	escaped BuildOptions* build;
@@ -436,6 +442,8 @@ public escaped class DapServer
 				this.linesStartAt1 = value;
 			if (readDapBool(request.arguments, "columnsStartAt1", out value))
 				this.columnsStartAt1 = value;
+			if (readDapBool(request.arguments, "supportsInvalidatedEvent", out value))
+				this.invalidatedEvents = value;
 		}
 		this.state = INITIALIZED;
 		JsonWriter writer = default;
@@ -516,6 +524,7 @@ public escaped class DapServer
 			if (!session.enableNativeCallbackDebugging())
 				return this.launchFailure(null, "could not allocate the native callback debugger worker");
 			session.setSegmentGuard(this.faultGuard);
+			this.dapReadProperties(session, false);
 			if (this.guarded != null)
 				session.protectMemory(this.guarded);
 			if (this.runExchange != null)
@@ -1039,11 +1048,62 @@ public escaped class DapServer
 			this.state = EXITED;
 			return;
 		}
-		if (incoming.getLength() == 0)
+		if (incoming.getLength() != 0)
+		{
+			const char[] bytes = { .elements = incoming.getAddressOf(0), .length = incoming.getLength() };
+			this.reader.append(bytes);
+		}
+		// What arrived while a getter ran is waiting too.
+		this.handleMessages(this.runBody);
+	}
+
+	// Asked while a property's getter runs, which nothing else can: whether the client wants it ended. What arrived is
+	// handled afterwards, in its turn.
+	// Says how [session] reads properties; [readMutable] while the client asks for one that was listed as unread.
+	void dapReadProperties(DebugSession* session, bool readMutable)
+	{
+		DebugPropertyReads reads = { .evaluationInstructions = DAP_GETTER_INSTRUCTIONS,
+			.listInstructions = DAP_LIST_GETTER_INSTRUCTIONS, .readMutable = readMutable,
+			.output = dapCompilerWriter(this.runtimeOutput),
+			.interrupt = (unsafe escaped DebugCallInterrupt)this.endsGetter };
+		session.readProperties(&reads);
+	}
+
+	// Tells the client that a getter may have changed what it shows.
+	void dapInvalidateVariables()
+	{
+		if (!this.invalidatedEvents)
 			return;
+		JsonWriter writer = default;
+		this.startEvent(&writer, "invalidated");
+		writer.writeName("body");
+		writer.writeObjectStart();
+		writer.writeName("areas");
+		writer.writeArrayStart();
+		writer.write("variables");
+		writer.writeArrayEnd();
+		writer.writeObjectEnd();
+		this.finishMessage(&writer);
+	}
+
+	// Asked while a getter runs; true ends it, as a pause or the end of the session asks.
+	bool endsGetter() => within (this.allocator) this.exchangeDuringGetter();
+
+	// Passes on the program's output while a getter runs, and keeps what the client sent for later.
+	bool exchangeDuringGetter(within allocator)
+	{
+		if (this.runExchange == null)
+			return false;
+		List<char>* incoming = new List<char>() finally delete;
+		if (!this.runExchange.exchange(this.pendingOutput(), incoming))
+			return true;
+		this.clearOutput();
+		if (incoming.getLength() == 0)
+			return false;
 		const char[] bytes = { .elements = incoming.getAddressOf(0), .length = incoming.getLength() };
 		this.reader.append(bytes);
-		this.handleMessages(this.runBody);
+		return dapMentions(bytes, "\"pause\"") || dapMentions(bytes, "\"disconnect\"")
+			|| dapMentions(bytes, "\"terminate\"");
 	}
 
 	// Turns the end of a run command into the events the client waits for.
@@ -1944,7 +2004,24 @@ public escaped class DapServer
 		dapWriteValueText(writer, value);
 		writer.writeName("type");
 		writer.write(type[..value.typeLength]);
-		uint id = value.childCount != 0 && reference.pathLength < DAP_PATH_LIMIT ? this.dapAddReference(reference) : 0;
+		uint id = 0;
+		if (value.deferred)
+		{
+			writer.writeName("presentationHint");
+			writer.writeObjectStart();
+			writer.writeName("lazy");
+			writer.write(true);
+			writer.writeObjectEnd();
+			reference.lazy = true;
+			id = this.dapAddReference(reference);
+		}
+		else if (value.aggregate != 0)
+		{
+			DapReference kept = { .frame = reference.frame, .aggregate = value.aggregate };
+			id = value.childCount != 0 ? this.dapAddReference(kept) : 0;
+		}
+		else if (value.childCount != 0 && reference.pathLength < DAP_PATH_LIMIT)
+			id = this.dapAddReference(reference);
 		writer.writeName("variablesReference");
 		writer.write(id);
 		writer.writeObjectEnd();
@@ -2019,13 +2096,23 @@ public escaped class DapServer
 		writer.writeObjectStart();
 		writer.writeName("variables");
 		writer.writeArrayStart();
-		if (reference.scope)
+		if (reference.lazy)
+		{
+			// The client asks for the value of a property that was listed as unread: one variable.
+			this.dapReadProperties(this.debug, true);
+			reference.lazy = false;
+			this.dapWriteVariable(&writer, reference);
+			this.dapReadProperties(this.debug, false);
+		}
+		else if (reference.scope)
 			this.dapWriteLocals(&writer, reference, start, count);
 		else
 			this.dapWriteChildren(&writer, reference, start, count);
 		writer.writeArrayEnd();
 		writer.writeObjectEnd();
 		this.finishMessage(&writer);
+		if (this.references[slot].lazy)
+			this.dapInvalidateVariables();
 	}
 
 
@@ -2048,6 +2135,16 @@ public escaped class DapServer
 		}
 		if (!this.dapResolveFrame(request, (uint)frameId.asInt(), out frame))
 			return;
+		// A getter typed at the console may have changed what the variables view shows. A watch that invalidated
+		// the view would be evaluated again, and call the getter again without end.
+		List<char>* purpose = new List<char>() finally delete;
+		bool console = readDapString(request.arguments, "context", purpose) && purpose.view().compareTo("repl") == 0;
+		ulong calls = this.debug.countPropertyCalls();
+		finally
+		{
+			if (console && this.debug.countPropertyCalls() != calls)
+				this.dapInvalidateVariables();
+		}
 		DebugExpressionResult result;
 		if (this.debug.evaluate(this.stopId, frame, expression.view(), out result) != OK)
 		{
@@ -2196,6 +2293,16 @@ void dapRenderScalar(Std::CharWriter writer, DebugScalar value)
 	}
 }
 
+bool dapMentions(const char[] text, const char[] word)
+{
+	if (word.length > text.length)
+		return false;
+	for (nuint start = 0; start <= text.length - word.length; start++)
+		if (text[start..start + word.length].compareTo(word) == 0)
+			return true;
+	return false;
+}
+
 CharWriter dapCompilerWriter(List<char>* destination) => { dapWriteCompilerText, (void*)destination };
 
 nuint dapWriteCompilerText(void* context, const char* buffer, nuint length, thrown IoError error)
@@ -2271,7 +2378,17 @@ uint dapReadCount(JsonView object, const char[] name, uint fallback)
 // Writes what a value shows when it is not simply available.
 void dapWriteValueText(JsonWriter* writer, DebugValueInfo value)
 {
-	if (value.availability == DebugVariableAvailability.OUT_OF_SCOPE)
+	if (value.deferred)
+		writer.write("<not read>");
+	else if (value.failure != DebugEvaluationStatus.OK)
+	{
+		List<char>* failure = new List<char>() finally delete;
+		failure.add('<');
+		failure.addRange(dapEvaluationMessage(value.failure));
+		failure.add('>');
+		writer.write(failure.view());
+	}
+	else if (value.availability == DebugVariableAvailability.OUT_OF_SCOPE)
 		writer.write("<declaration has not run>");
 	else if (value.availability == DebugVariableAvailability.UNREADABLE)
 		writer.write("<unreadable>");
@@ -2321,6 +2438,14 @@ const char[] dapEvaluationMessage(DebugEvaluationStatus status)
 		return "an index lies outside its array";
 	if (status == DebugEvaluationStatus.UNREADABLE)
 		return "a value the expression needs could not be read";
+	if (status == DebugEvaluationStatus.GETTER_TRAPPED)
+		return "a property's getter trapped";
+	if (status == DebugEvaluationStatus.GETTER_UNFINISHED)
+		return "a property's getter did not return: it ran too long or was paused";
+	if (status == DebugEvaluationStatus.GETTER_FAILED)
+		return "a property's getter reported an error";
+	if (status == DebugEvaluationStatus.GETTER_MISSING)
+		return "the property's getter is not in this build";
 	return "the expression is over the evaluation limits";
 }
 

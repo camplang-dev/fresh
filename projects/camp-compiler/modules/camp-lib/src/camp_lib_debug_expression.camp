@@ -220,6 +220,10 @@ internal struct ProjectDebugExpressionValue
 	escaped ProjectDebugValueMetadata* metadata;
 	uint module;
 	escaped byte[] bytes;
+	/// For a property's value: the getter, the object it was called on, and why it couldn't be read.
+	uint getter;
+	ulong receiver;
+	DebugEvaluationStatus failure;
 }
 
 internal struct ProjectDebugEvaluationContext
@@ -553,6 +557,13 @@ bool readProjectDebugMember(ProjectDebugEvaluationContext* context, const Projec
 		return evaluator.fail(DebugEvaluationStatus.UNREADABLE, expression);
 	reader.bytes = bytes[..written];
 	ProjectDebugValueNode node = { variable.row.type, 0, size };
+	if (!variable.row.captureReference && variable.row.storage == CampWirVariableStorage.LOCAL_OBJECT)
+	{
+		ulong address;
+		if (within (context.allocator) context.execution.readFrameObjectAddress(context.stop, context.frame,
+			variable.row.index, out address) == Wstn::WirRuntimeInspectionStatus.OK)
+			node.address = address;
+	}
 	return readProjectDebugValueMembers(context, reader, node, bytes[..], members, expression, depth, out result);
 }
 
@@ -562,6 +573,14 @@ bool readProjectDebugValueMembers(ProjectDebugEvaluationContext* context, Projec
 {
 	result = default;
 	DebugScalarEvaluator* evaluator = context.evaluator;
+	// The class behind an interface can belong to another module, whose types the rest of the chain then names.
+	ProjectDebugValueMetadata* operandMetadata = context.metadata;
+	uint operandModule = context.module;
+	finally
+	{
+		context.metadata = operandMetadata;
+		context.module = operandModule;
+	}
 	uint memberOrdinal = 0;
 	foreach (ProjectDebugOperandPart member in members)
 	{
@@ -602,6 +621,72 @@ bool readProjectDebugValueMembers(ProjectDebugEvaluationContext* context, Projec
 		}
 		bool address = type != null && (type.kind == SemanticTypeKind.POINTER || type.kind == SemanticTypeKind.CLASS
 			|| (type.kind == SemanticTypeKind.GENERIC_INSTANCE && isProjectDebugAddressType(context.metadata, type)));
+		// A member that is no field can be a property, which its getter reads. It takes the object's address, so an
+		// object that a reference names isn't read first.
+		const DebugPropertyReads* reads = context.session == null ? null : &context.session.propertyReads;
+		if (reads != null && reads.evaluationInstructions != 0 && member.index.id == (SyntaxId)0 && !member.dereference)
+		{
+			const ProjectDebugType* element = type != null && type.kind == SemanticTypeKind.POINTER
+				? context.metadata.findType(type.element) : null;
+			if (element != null && element.kind == SemanticTypeKind.INTERFACE)
+			{
+				ProjectDebugValueMetadata* entry = context.module == context.session.entryModule ? context.metadata
+					: context.session.core.valueMetadata;
+				ProjectDebugValueMetadata* concreteMetadata;
+				uint concreteModule;
+				SemanticTypeId concrete;
+				ulong object;
+				if (!within (context.allocator) resolveProjectDebugInterface(context.session, entry, &reader, node,
+					out concreteMetadata, out concreteModule, out concrete, out object))
+					return evaluator.fail(DebugEvaluationStatus.UNREADABLE, member.name);
+				if (concreteMetadata != null
+					&& concreteMetadata.findProperty(concrete, evaluator.tree.viewSource(member.name)) != null)
+				{
+					context.metadata = (escaped ProjectDebugValueMetadata*)concreteMetadata;
+					context.module = concreteModule;
+					reader.metadata = (escaped ProjectDebugValueMetadata*)concreteMetadata;
+					reader.module = concreteModule;
+					for (uint part = 0; (nuint)part < sizeof(nuint); part++)
+						bytes[part] = (byte)(object >> (part * 8));
+					reader.bytes = bytes[..sizeof(nuint)];
+					reader.byteOffset = 0;
+					reader.memoryBase = 0;
+					node = { concrete, 0, sizeof(nuint) };
+					type = context.metadata.findType(concrete);
+					address = true;
+				}
+			}
+			SemanticTypeId owner = type != null && type.kind == SemanticTypeKind.POINTER ? type.element : node.type;
+			const char[] written = evaluator.tree.viewSource(member.name);
+			const ProjectDebugProperty* property = context.metadata.fieldOrdinal(owner, written) != uint.MAX ? null
+				: context.metadata.findProperty(owner, written);
+			if (property != null)
+			{
+				ulong receiver = node.address;
+				const byte[] held = default;
+				// A value the session holds only as bytes, such as a structure a getter returned, is passed as a copy.
+				if (!address && receiver == 0)
+					held = projectDebugHeldBytes(&reader, node);
+				DebugScalar reference;
+				if (address)
+				{
+					if (!reader.scalar(node, out reference) || reference.kind != DebugScalarKind.POINTER)
+						return evaluator.fail(DebugEvaluationStatus.UNREADABLE, member.name);
+					receiver = (ulong)reference.bits;
+				}
+				ulong size;
+				context.session.propertyCalls++;
+				ProjectDebugGetterOutcome outcome = within (context.allocator) callProjectDebugGetter(&reader, property,
+					receiver, held, reads.evaluationInstructions, reads, bytes[..], out size);
+				if (outcome != READ)
+					return evaluator.fail(projectDebugGetterStatus(outcome), member.name);
+				node = { property.result, 0, size };
+				reader.bytes = bytes[..(nuint)size];
+				reader.byteOffset = 0;
+				reader.memoryBase = 0;
+				continue;
+			}
+		}
 		if (member.dereference || (member.index.id == (SyntaxId)0 && address))
 		{
 			if (!address)
@@ -655,7 +740,7 @@ bool readProjectDebugValueMembers(ProjectDebugEvaluationContext* context, Projec
 				if (within (context.allocator) reader.execution.copyPointeeBytes(reader.stop, elementAddress,
 					bytes[..(nuint)elementSize]) != Wstn::WirRuntimeInspectionStatus.OK)
 					return evaluator.fail(DebugEvaluationStatus.UNREADABLE, location);
-				node = { type.element, 0, elementSize };
+				node = { type.element, 0, elementSize, elementAddress };
 				reader.bytes = bytes[..(nuint)elementSize];
 				reader.byteOffset = 0;
 				continue;
@@ -684,7 +769,7 @@ bool readProjectDebugValueMembers(ProjectDebugEvaluationContext* context, Projec
 		if (node.offset >= reader.bytes.length && node.size != 0)
 			return evaluator.fail(DebugEvaluationStatus.UNREADABLE, expression);
 		ProjectDebugExpressionCapture* value = context.aggregate;
-		value.node = { node.type, 0, node.size };
+		value.node = { node.type, 0, node.size, node.address };
 		value.metadata = context.metadata;
 		value.module = context.module;
 		value.length = 0;
@@ -774,7 +859,7 @@ internal bool readProjectDebugPointee(ProjectDebugValueReader* reader, ProjectDe
 	if (reader.execution.copyPointeeBytes(reader.stop, address, destination[..(nuint)size])
 		!= Wstn::WirRuntimeInspectionStatus.OK)
 		return false;
-	*node = { pointee, 0, size };
+	*node = { pointee, 0, size, address };
 	return true;
 }
 

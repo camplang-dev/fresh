@@ -15,6 +15,12 @@ export struct DebugValueInfo
 	/// The source length, or ulong.MAX when a terminated string exceeds the 64 KB inspection limit.
 	ulong textUnits;
 	fixed char[192] text;
+	/// A property whose getter can change the object: it is read only when asked for.
+	bool deferred;
+	/// Why a property couldn't be read, or OK.
+	DebugEvaluationStatus failure;
+	/// A property's value, whose children `readEvaluatedPath` reads; zero for any other value.
+	uint aggregate;
 }
 
 internal inline uint PROJECT_DEBUG_VALUE_BYTES = 4096;
@@ -25,6 +31,8 @@ internal struct ProjectDebugValueNode
 	SemanticTypeId type;
 	ulong offset;
 	ulong size;
+	/// Where the program keeps the value, or zero when that isn't known. A property's getter takes it.
+	ulong address;
 }
 
 // Fields are identities in the linked Std image; offsets are obtained from the runtime at each stop.
@@ -176,7 +184,8 @@ internal struct ProjectDebugValueReader
 			if (ordinal >= type.elementCount)
 				return false;
 			ulong width = parent.size / type.elementCount;
-			child = { type.element, parent.offset + width * ordinal, width };
+			child = { type.element, parent.offset + width * ordinal, width,
+				parent.address == 0 ? 0 : parent.address + width * ordinal };
 			return true;
 		}
 		const ProjectDebugField* field = this.metadata.findField(type.canonical, ordinal);
@@ -187,7 +196,7 @@ internal struct ProjectDebugValueReader
 		if (this.execution.readFieldExtent(this.stop, this.module, field.row.wirField, out offset, out size)
 			!= Wstn::WirRuntimeInspectionStatus.OK || offset > parent.size || size > parent.size - offset)
 			return false;
-		child = { field.row.type, parent.offset + offset, size };
+		child = { field.row.type, parent.offset + offset, size, parent.address == 0 ? 0 : parent.address + offset };
 		fieldName = field.name;
 		return true;
 	}
@@ -305,7 +314,7 @@ internal struct ProjectDebugValueReader
 		if (!this.address(flag, out bits))
 			return false;
 		specified = bits != 0;
-		payload = { type.element, node.offset, size };
+		payload = { type.element, node.offset, size, node.address };
 		return true;
 	}
 }
@@ -1100,6 +1109,10 @@ internal OperationStatus describeProjectDebugValue(DebugSession* session, Projec
 					|| isProjectDebugAddressType(local.metadata, selectedType)))
 					|| (selectedRepresentation != null && selectedRepresentation.kind == SemanticTypeKind.DELEGATE))
 					break;
+				const ProjectDebugType* canonical = selectedType == null ? null : local.metadata.findType(selectedType.canonical);
+				// A property follows the fields, and is read from the object as a whole.
+				if (canonical != null && selectedType.kind != SemanticTypeKind.FIXED_ARRAY && path[index] >= canonical.fieldCount)
+					break;
 				ProjectDebugValueNode child;
 				const char[] field;
 				if (!local.member(selected, path[index], out child, out field))
@@ -1132,7 +1145,7 @@ internal OperationStatus describeProjectDebugValue(DebugSession* session, Projec
 }
 
 // Resolves an interface view to the concrete class and its owning module at this stop.
-bool resolveProjectDebugInterface(DebugSession* session, ProjectDebugValueMetadata* entryMetadata, ProjectDebugValueReader* reader, ProjectDebugValueNode node,
+internal bool resolveProjectDebugInterface(DebugSession* session, ProjectDebugValueMetadata* entryMetadata, ProjectDebugValueReader* reader, ProjectDebugValueNode node,
 	out escaped ProjectDebugValueMetadata* metadata, out uint module, out SemanticTypeId concrete,
 	out ulong object, within allocator)
 {
@@ -1392,13 +1405,31 @@ internal OperationStatus describeCapturedProjectDebugValue(DebugSession* session
 				return NOT_FOUND;
 			const ProjectDebugType* target = active.metadata.findType(node.type);
 			const ProjectDebugType* canonical = target == null ? null : active.metadata.findType(target.canonical);
-			if (canonical == null || canonical.fieldCount == 0)
+			if (canonical == null || projectDebugMemberCount(session, &active, node, canonical) == 0)
 			{
 				if (path[index] != 0 || index + 1 != path.length)
 					return NOT_FOUND;
 				label = "*";
 				continue;
 			}
+		}
+		const ProjectDebugType* owner = active.metadata.findType(node.type);
+		const ProjectDebugType* ownerCanonical = owner == null ? null : active.metadata.findType(owner.canonical);
+		if (ownerCanonical != null && owner.kind != SemanticTypeKind.FIXED_ARRAY && path[index] >= ownerCanonical.fieldCount)
+		{
+			// The properties follow the fields. What a property holds is read through its kept value, not a path.
+			if (index + 1 != path.length || session == null || session.propertyReads.listInstructions == 0)
+				return NOT_FOUND;
+			const ProjectDebugProperty* property = active.metadata.propertyAt(node.type,
+				path[index] - ownerCanonical.fieldCount);
+			if (property == null)
+				return NOT_FOUND;
+			ulong receiver = projectDebugObjectAddress(&active, node);
+			const byte[] held = default;
+			if (receiver == 0)
+				held = projectDebugHeldBytes(&active, node);
+			return describeProjectDebugProperty(session, entryMetadata, &active, property, receiver, held,
+				name, spelling, out value);
 		}
 		ProjectDebugValueNode child;
 		const char[] field;
@@ -1530,9 +1561,10 @@ internal OperationStatus describeCapturedProjectDebugValue(DebugSession* session
 				{
 					const ProjectDebugType* targetType = active.metadata.findType(target.type);
 					const ProjectDebugType* targetCanonical = targetType == null ? null : active.metadata.findType(targetType.canonical);
+					uint members = targetCanonical == null ? 0
+						: projectDebugMemberCount(session, &probe, target, targetCanonical);
 					value.childCount = targetType != null && targetType.kind == SemanticTypeKind.FIXED_ARRAY
-						? targetType.elementCount : targetCanonical != null && targetCanonical.fieldCount != 0
-						? targetCanonical.fieldCount : 1;
+						? targetType.elementCount : members != 0 ? members : 1;
 				}
 			}
 		}
@@ -1544,13 +1576,113 @@ internal OperationStatus describeCapturedProjectDebugValue(DebugSession* session
 				value.availability = DebugVariableAvailability.UNREADABLE;
 		}
 		else if (canonical != null && (type.kind == SemanticTypeKind.STRUCT || type.kind == SemanticTypeKind.GENERIC_INSTANCE))
-			value.childCount = canonical.fieldCount;
+			value.childCount = projectDebugMemberCount(session, &active, node, canonical);
 		if (value.childCount == 0 && !value.hasText && !value.hasScalar
 			&& value.availability == DebugVariableAvailability.AVAILABLE
 			&& !(representation != null && representation.kind == SemanticTypeKind.DELEGATE))
 			value.hasScalar = active.scalar(node, out value.scalar);
 	}
 	return finishProjectDebugValue(&active, node, label, fallbackType, fieldLabel, name, spelling, &value);
+}
+
+// The address of the object that [node] is, or zero where the session holds only a copy of its bytes.
+ulong projectDebugObjectAddress(ProjectDebugValueReader* reader, ProjectDebugValueNode node, within allocator)
+{
+	if (node.address != 0)
+		return node.address;
+	if (reader.memoryBase != 0)
+		return reader.memoryBase + node.offset;
+	ulong address;
+	if (reader.sourceVariable == null || reader.execution.readFrameObjectAddress(reader.stop, reader.frame,
+		reader.sourceVariable.row.index, out address) != Wstn::WirRuntimeInspectionStatus.OK)
+		return 0;
+	return address + node.offset;
+}
+
+// The bytes of [node] where the session holds all of them, such as those of a structure a getter returned.
+internal scoped(reader) const byte[] projectDebugHeldBytes(ProjectDebugValueReader* reader, ProjectDebugValueNode node)
+{
+	if (node.size == 0 || node.offset < reader.byteOffset || node.offset - reader.byteOffset > reader.bytes.length
+		|| node.size > reader.bytes.length - (node.offset - reader.byteOffset))
+		return default;
+	nuint start = (nuint)(node.offset - reader.byteOffset);
+	return reader.bytes[start..start + (nuint)node.size];
+}
+
+// The fields of the object [node] is, of the type [canonical], and after them the properties the session lists.
+uint projectDebugMemberCount(DebugSession* session, ProjectDebugValueReader* reader, ProjectDebugValueNode node,
+	const ProjectDebugType* canonical, within allocator)
+{
+	if (session == null || session.propertyReads.listInstructions == 0)
+		return canonical.fieldCount;
+	uint properties = reader.metadata.countProperties(node.type);
+	if (properties == 0
+		|| (projectDebugObjectAddress(reader, node) == 0 && projectDebugHeldBytes(reader, node).length == 0))
+		return canonical.fieldCount;
+	return canonical.fieldCount + properties;
+}
+
+// Describes a property of the object at [receiver], or of a value held as [held], calling its getter unless it must
+// wait to be asked.
+OperationStatus describeProjectDebugProperty(DebugSession* session, ProjectDebugValueMetadata* entryMetadata,
+	ProjectDebugValueReader* owner, const ProjectDebugProperty* property, ulong receiver, const byte[] held,
+	char[] name, char[] spelling, out DebugValueInfo value, within allocator)
+{
+	value = default;
+	const DebugPropertyReads* reads = &session.propertyReads;
+	fixed byte[PROJECT_DEBUG_VALUE_BYTES] bytes;
+	ProjectDebugValueReader result = { owner.execution, owner.metadata, owner.stop, owner.module, owner.frame,
+		default };
+	result.collections = owner.collections;
+	result.mapCursor = owner.mapCursor;
+	// What is kept is found again by the object; a value with no address is known by what it holds.
+	ulong object = receiver;
+	if (object == 0)
+	{
+		object = 14695981039346656037ul;
+		foreach (byte part in held)
+			object = (object ^ part) * 1099511628211ul;
+		object |= (ulong)1 << 63;
+	}
+	ProjectDebugExpressionValue read = { .frame = session.describedFrame, .node = { property.result, 0, 0 },
+		.metadata = (escaped ProjectDebugValueMetadata*)owner.metadata, .module = owner.module,
+		.getter = property.function, .receiver = object };
+	uint aggregate = property.constReceiver || reads.readMutable ? 0
+		: session.findReadProperty(owner.module, property.function, object);
+	bool deferred = aggregate == 0 && !property.constReceiver && !reads.readMutable && property.function != 0;
+	if (aggregate != 0)
+	{
+		const ProjectDebugExpressionValue* kept = session.readKeptValue(aggregate);
+		read = *kept;
+		kept.bytes.copyTo<byte>(bytes[..kept.bytes.length]);
+		result.bytes = bytes[..kept.bytes.length];
+	}
+	else if (!deferred)
+	{
+		ulong size;
+		if (property.function != 0)
+			session.propertyCalls++;
+		ProjectDebugGetterOutcome outcome = callProjectDebugGetter(owner, property, receiver, held,
+			property.constReceiver ? reads.listInstructions : reads.evaluationInstructions, reads, bytes[..], out size);
+		read.failure = projectDebugGetterStatus(outcome);
+		read.node.size = size;
+		result.bytes = bytes[..(nuint)size];
+		aggregate = session.keepReadProperty(&read, bytes[..(nuint)size]);
+	}
+	if (deferred || read.failure != DebugEvaluationStatus.OK)
+	{
+		value.deferred = deferred;
+		value.failure = read.failure;
+		value.availability = deferred ? DebugVariableAvailability.AVAILABLE : DebugVariableAvailability.UNREADABLE;
+		return finishProjectDebugValue(&result, read.node, property.name, default, false, name, spelling, &value);
+	}
+	OperationStatus status = describeCapturedProjectDebugValue(session, entryMetadata, &result, read.node,
+		property.name, default, default, name, spelling, out value);
+	if (value.childCount != 0)
+		value.aggregate = aggregate;
+	if (aggregate == 0)
+		value.childCount = 0;
+	return status;
 }
 
 internal OperationStatus finishProjectDebugValue(ProjectDebugValueReader* reader, ProjectDebugValueNode node,

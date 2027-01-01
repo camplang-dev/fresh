@@ -6,6 +6,7 @@ export WirRuntimeDebugStatus;
 export WirRuntimeDebugStopReason;
 export WirRuntimeBreakpointStatus;
 export WirRuntimeInspectionStatus;
+export WirRuntimeDebugCallStatus;
 export WirRuntimeInspectionAvailability;
 
 /// The inputs of one native call, borrowed for the native callback.
@@ -56,6 +57,44 @@ export struct RuntimeInvocationResult
 /// length of the call; the library installs nothing. What catches it calls `owns` with `state`, on the thread that runs
 /// `segment`, and leaves `segment` only when `owns` returns true.
 export newtype RuntimeSegmentGuard: fn bool(fn void(void*) segment, fn bool(void*) owns, void* state);
+
+/// Asked now and then while a call in a stopped program runs; true ends the call.
+export newtype RuntimeCallInterrupt: delegate bool();
+
+/// One function to run in a stopped program.
+export struct RuntimeCall
+{
+	uint function;
+	/// The module of the program that the function belongs to, by its index in the program.
+	uint module;
+	/// The scalar arguments in declaration order. The addresses of the out slots follow them.
+	fixed long[8] arguments;
+	byte argumentCount;
+	/// Bytes that the call gets a copy of, or null: the first argument is then the copy's address.
+	const byte* receiver;
+	ulong receiverSize;
+	/// The number of zeroed eight-byte slots that the call gets an address of, each as a further argument.
+	byte outSlots;
+	/// The most instructions the call runs, or zero for no limit.
+	ulong maxInstructions;
+	escaped RuntimeCallInterrupt interrupt;
+}
+
+/// What a call in a stopped program did.
+export struct RuntimeCallResult
+{
+	WirRuntimeDebugCallStatus status;
+	/// The returned value, or the address of a returned structure.
+	long value;
+	/// What the function left in the out slots.
+	fixed long[3] outs;
+	/// Why the call ended, when it did not return, and where.
+	WirDiagnosticCode diagnostic;
+	uint function;
+	uint pc;
+	/// The size of a returned structure, or zero.
+	ulong resultSize;
+}
 
 /// The outcome of a segment of cooperative execution.
 export struct RuntimeDebugStop
@@ -380,6 +419,33 @@ export escaped class RuntimeExecution
 		return summarizeRuntimeDebugStop(&result);
 	}
 
+	/// Runs one function on top of the paused program and leaves the stop as it was.
+	/// @remarks The function's own changes stay. Breakpoints don't stop it. A returned structure is copied to
+	/// [resultBytes]. Callbacks are borrowed until the call returns.
+	export RuntimeCallResult callFunction(this, uint stop, const RuntimeCall* call, byte[] resultBytes,
+		const RuntimeCallbacks* callbacks, within allocator)
+	{
+		WirRuntimeStopLease lease = this.execution.getStopLease();
+		if (stop == 0 || stop != (uint)lease.stopId || !this.execution.validateStopLease(lease))
+			return { .status = NOT_PAUSED };
+		RuntimeCallbackAdapter* adapter = this.beginCallbacks(callbacks);
+		finally this.endCallbacks(adapter);
+		if (callbacks != null && adapter == null)
+			return { .status = FAILED };
+		WirRuntimeHost host = adapter == null ? default : adapter.host();
+		host.targetContext = this.target;
+		host.nativeImportSession = this.nativeImports;
+		WirRuntimeDebugCallRequest request = { .function = (WirFunctionId)call.function,
+			.module = call.module, .argumentCount = call.argumentCount, .receiver = call.receiver,
+			.receiverSize = call.receiverSize, .outSlots = call.outSlots, .maxInstructions = call.maxInstructions,
+			.interrupt = (unsafe WirRuntimeDeadlineProbe)call.interrupt };
+		for (uint index = 0; index < call.argumentCount && index < request.arguments.length; index++)
+			request.arguments[index] = call.arguments[index];
+		WirRuntimeDebugCallResult result = this.execution.debugCall(&request, resultBytes, &host);
+		return { result.status, result.value, { result.outs[0], result.outs[1], result.outs[2] }, result.trap.code,
+			result.trap.function.raw(), result.trap.pc, result.resultSize };
+	}
+
 	/// Copies frames from a paused stop, starting at the innermost frame, without exposing live views.
 	export WirRuntimeInspectionStatus readFrames(this, uint stop, uint start, RuntimeFrame[] destination,
 		out uint count, out uint total, within allocator)
@@ -489,6 +555,37 @@ export escaped class RuntimeExecution
 		WirRuntimeBytePage page = copyRuntimeObjectBytes(snapshot, info.view, destination[..count], offset);
 		written = page.count;
 		return page.status;
+	}
+
+	/// Reads the address of a frame local object under the current stop lease.
+	export WirRuntimeInspectionStatus readFrameObjectAddress(this, uint stop, uint frame, uint index, out ulong address,
+		within allocator)
+	{
+		address = 0;
+		WirRuntimeStopLease lease = this.execution.getStopLease();
+		if (stop == 0 || stop != (uint)lease.stopId || !this.execution.validateStopLease(lease))
+			return STALE_STOP;
+		WirRuntimePauseSnapshotCreateResult created = this.execution.snapshotPause();
+		if (!created.succeeded())
+			return created.status;
+		WirRuntimePauseSnapshot* snapshot = created.snapshot;
+		finally releaseWirRuntimePauseSnapshot(snapshot);
+		WirRuntimeValueInfo info;
+		if (!snapshot.findFrameValue(frame, LOCALS, index, out info))
+			return INVALID_ID;
+		if (info.summary.availability != WirRuntimeInspectionAvailability.AVAILABLE)
+			return UNREADABLE;
+		WirRuntimeInspectionOptions options = { .rawMemoryPolicy = WirRuntimeRawMemoryPolicy.VALUE_BYTES,
+			.maxBytes = info.summary.byteSize };
+		WirRuntimeValueInspectionCreateResult inspected = snapshot.inspectValue(info.view, &options);
+		if (!inspected.succeeded())
+			return inspected.status;
+		finally releaseWirRuntimeValueInspection(inspected.inspection);
+		WirRuntimeMemoryInfo memory;
+		WirRuntimeInspectionStatus status = inspected.inspection.readRawMemory(out memory);
+		if (status == OK)
+			address = memory.address;
+		return status;
 	}
 
 	/// Reads a field's selected layout in a module of the paused execution.

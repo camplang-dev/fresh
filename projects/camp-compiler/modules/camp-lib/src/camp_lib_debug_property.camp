@@ -1,0 +1,128 @@
+namespace Camp;
+
+/// Asked now and then while a property's getter runs; true ends it.
+export newtype DebugCallInterrupt: delegate bool();
+
+/// How a session reads properties: through their getters, which run in the stopped program.
+export struct DebugPropertyReads
+{
+	/// The most instructions a getter runs for an expression, or zero to call none.
+	ulong evaluationInstructions;
+	/// The most instructions a getter runs when the properties of a value are listed.
+	ulong listInstructions;
+	/// Listing also calls the getters that can change their object. Otherwise such a property is listed as unread.
+	bool readMutable;
+	/// Receives what a getter writes.
+	CharWriter output;
+	escaped DebugCallInterrupt interrupt;
+}
+
+internal enum ProjectDebugGetterOutcome
+{
+	READ,
+	MISSING,
+	TRAPPED,
+	UNFINISHED,
+	FAILED,
+	UNREADABLE,
+}
+
+// The size of a property's value in memory: an optional has a byte that says whether there is one.
+internal ulong projectDebugPropertySize(ProjectDebugValueReader* reader, const ProjectDebugProperty* property,
+	within Allocator* allocator)
+{
+	const ProjectDebugType* type = reader.metadata.findType(property.result);
+	if (type == null)
+		return 0;
+	if (type.kind != SemanticTypeKind.OPTIONAL)
+		return projectDebugPointeeSize(reader, property.result, 0);
+	ulong payload = projectDebugPointeeSize(reader, type.element, 0);
+	return payload == 0 || payload == ulong.MAX ? 0 : payload + 1;
+}
+
+// Calls the getter of [property] on the object at [receiver], or on a copy of [held] where that is not empty, and writes the bytes of its value to [destination], as
+// the program would keep it in memory.
+internal ProjectDebugGetterOutcome callProjectDebugGetter(ProjectDebugValueReader* reader,
+	const ProjectDebugProperty* property, ulong receiver, const byte[] held, ulong maxInstructions,
+	const DebugPropertyReads* reads, byte[] destination, out ulong size, within Allocator* allocator)
+{
+	size = 0;
+	if (property.function == 0)
+		return MISSING;
+	if (receiver == 0 && held.length == 0)
+		return UNREADABLE;
+	const ProjectDebugType* type = reader.metadata.findType(property.result);
+	ulong total = projectDebugPropertySize(reader, property);
+	if (type == null || total == 0 || total > destination.length)
+		return UNREADABLE;
+	bool optional = type.kind == SemanticTypeKind.OPTIONAL;
+	SemanticTypeId payload = optional ? type.element : property.result;
+	ulong payloadSize = optional ? total - 1 : total;
+	const ProjectDebugType* payloadType = reader.metadata.findType(payload);
+	if (payloadType == null)
+		return UNREADABLE;
+	bool view = payloadType.kind == SemanticTypeKind.ARRAY;
+	// What the getter takes after its receiver: a place for an error, then for the parts of its result that a
+	// register doesn't hold.
+	byte slots = 0;
+	byte errorSlot = property.hasError ? slots++ : 0;
+	byte lengthSlot = view ? slots++ : 0;
+	byte specifiedSlot = optional ? slots++ : 0;
+	Wstn::RuntimeCall call = { .function = property.function, .module = reader.module, .argumentCount = 1,
+		.outSlots = slots, .maxInstructions = maxInstructions,
+		.interrupt = (unsafe Wstn::RuntimeCallInterrupt)reads.interrupt };
+	call.arguments[0] = (long)receiver;
+	if (held.length != 0)
+	{
+		call.receiver = held.elements;
+		call.receiverSize = held.length;
+	}
+	DebugLogOutput output = { reads.output, IoError.OK };
+	Wstn::RuntimeCallbacks callbacks = { &output, default, (fn bool(void*, const char*, nuint))writeDebugLog };
+	// The value can replace the bytes that the call got a copy of, so it is cleared only where there is none.
+	if (held.length == 0)
+		for (nuint index = 0; index < (nuint)total; index++)
+			destination[index] = 0;
+	Wstn::RuntimeCallResult result = reader.execution.callFunction(reader.stop, &call, destination[..(nuint)payloadSize],
+		reads.output == default ? null : &callbacks);
+	if (result.status == Wstn::WirRuntimeDebugCallStatus.TRAPPED)
+		return TRAPPED;
+	if (result.status == Wstn::WirRuntimeDebugCallStatus.INSTRUCTION_LIMIT
+		|| result.status == Wstn::WirRuntimeDebugCallStatus.INTERRUPTED)
+		return UNFINISHED;
+	if (result.status != Wstn::WirRuntimeDebugCallStatus.RETURNED)
+		return UNREADABLE;
+	if (property.hasError && result.outs[errorSlot] != 0)
+		return FAILED;
+	// A returned structure is copied already.
+	if (result.resultSize == 0)
+	{
+		ulong width = view ? sizeof(nuint) : payloadSize;
+		if (width > 8)
+			return UNREADABLE;
+		for (uint index = 0; index < width; index++)
+			destination[index] = (byte)((ulong)result.value >> (index * 8));
+		if (view)
+			for (uint index = 0; index < sizeof(nuint); index++)
+				destination[sizeof(nuint) + index] = (byte)((ulong)result.outs[lengthSlot] >> (index * 8));
+	}
+	if (optional)
+		destination[(nuint)payloadSize] = (byte)(result.outs[specifiedSlot] != 0 ? 1 : 0);
+	size = total;
+	return READ;
+}
+
+internal DebugEvaluationStatus projectDebugGetterStatus(ProjectDebugGetterOutcome outcome)
+{
+	if (outcome == READ)
+		return DebugEvaluationStatus.OK;
+	if (outcome == MISSING)
+		return DebugEvaluationStatus.GETTER_MISSING;
+	if (outcome == TRAPPED)
+		return DebugEvaluationStatus.GETTER_TRAPPED;
+	if (outcome == UNFINISHED)
+		return DebugEvaluationStatus.GETTER_UNFINISHED;
+	if (outcome == FAILED)
+		return DebugEvaluationStatus.GETTER_FAILED;
+	return DebugEvaluationStatus.UNREADABLE;
+}

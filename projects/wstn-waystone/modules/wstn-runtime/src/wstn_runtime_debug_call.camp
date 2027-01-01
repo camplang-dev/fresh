@@ -1,0 +1,199 @@
+namespace Wstn;
+
+/// How a call that a debugger makes in a stopped program ended.
+public enum WirRuntimeDebugCallStatus
+{
+	/// The function returned.
+	RETURNED,
+	/// The function trapped, or memory it reached faulted.
+	TRAPPED,
+	/// The function ran as many instructions as the call allows.
+	INSTRUCTION_LIMIT,
+	/// The host's probe ended the call.
+	INTERRUPTED,
+	/// The program isn't stopped, or it is stopped inside a callback from native code.
+	NOT_PAUSED,
+	/// The function could not be entered.
+	FAILED,
+}
+
+/// The most out slots one call has.
+public inline uint WIR_RUNTIME_DEBUG_CALL_SLOTS = 3;
+/// The most arguments one call takes, the out slots included.
+public inline uint WIR_RUNTIME_DEBUG_CALL_ARGUMENTS = 8;
+
+/// One function to run in a stopped program.
+public struct WirRuntimeDebugCallRequest
+{
+	WirFunctionId function;
+	/// The module of the program that the function belongs to, by its index in the program.
+	uint module;
+	/// The scalar arguments in declaration order. The addresses of the out slots follow them.
+	fixed long[8] arguments;
+	byte argumentCount;
+	/// Bytes that the call gets a copy of, or null: the first argument is then the copy's address.
+	const byte* receiver;
+	ulong receiverSize;
+	/// The number of zeroed eight-byte slots that the call gets an address of, each as a further argument.
+	byte outSlots;
+	/// The most instructions the call runs, or zero for no limit.
+	ulong maxInstructions;
+	/// Asked now and then while the call runs; true ends it. It runs on the calling thread.
+	escaped WirRuntimeDeadlineProbe interrupt;
+}
+
+/// What a call in a stopped program did.
+public struct WirRuntimeDebugCallResult
+{
+	WirRuntimeDebugCallStatus status;
+	/// The returned value, or the address of a returned structure.
+	long value;
+	/// What the function left in the out slots.
+	fixed long[3] outs;
+	/// Where and why the call ended, when it did not return.
+	WirRuntimeTrap trap;
+	/// The size of a returned structure, which the call copied as far as its destination reaches, or zero.
+	ulong resultSize;
+}
+
+inline uint WIR_RUNTIME_DEBUG_CALL_FRAMES = 256;
+inline uint WIR_RUNTIME_DEBUG_CALL_INTERRUPT_INTERVAL = 65536;
+
+// Runs one function on top of the paused run, in a debug run of its own that has no breakpoints. The paused run's
+// controller and frames aren't touched, so its stop stays what it was.
+internal WirRuntimeDebugCallResult runRuntimeDebugCall(
+	WirRuntimeModule* module,
+	WirRuntimeDebugController* paused,
+	const WirRuntimeDebugCallRequest* request,
+	byte[] resultBytes,
+	WirRuntimeHost* host,
+	within allocator)
+{
+	WirRuntimeDebugCallResult outcome = { .status = FAILED };
+	uint slots = request.outSlots;
+	if (slots > WIR_RUNTIME_DEBUG_CALL_SLOTS
+		|| (uint)request.argumentCount + slots > WIR_RUNTIME_DEBUG_CALL_ARGUMENTS)
+		return outcome;
+	WirRuntimeModule* target = module;
+	if (request.module != 0)
+	{
+		if (request.module >= module.context.programModules.length)
+			return outcome;
+		target = module.context.programModules[request.module].module;
+		if (target == null)
+			return outcome;
+	}
+	WirRuntimeDebugController call = default;
+	initializeRuntimeDebugController(&call);
+	call.guard = paused.guard;
+	call.protectedStart = paused.protectedStart;
+	call.protectedLength = paused.protectedLength;
+	call.runState = WIR_DEBUG_STATE_RUNNING;
+	call.frameLimit = WIR_RUNTIME_DEBUG_CALL_FRAMES;
+	call.frames = new WirRuntimeExecutionFrame[call.frameLimit];
+	if (call.frames.elements == null)
+		return outcome;
+	finally delete call.frames;
+
+	// The paused run's limits, counts and position come back after the call.
+	WirRuntimeContext* context = &module.context;
+	ulong maxInstructions = context.maxInstructions;
+	uint checkInterval = context.instructionCheckInterval;
+	ulong executed = context.executedInstructions;
+	ulong guardedBelow = context.guardedBelow;
+	ulong protectedStart = context.protectedStart;
+	ulong protectedLength = context.protectedLength;
+	nuint cancellation = context.cancellationAddress;
+	WirRuntimeDeadlineProbe deadline = context.deadlineProbe;
+	WirFunctionId activeFunction = context.activeFunction;
+	uint activePc = context.activePc;
+	uint activeDepth = context.activeFrameDepth;
+	uint peakDepth = context.peakFrameDepth;
+	uint stackChunk = context.stack.current;
+	ulong stackUsed = context.stack.used;
+
+	context.maxInstructions = request.maxInstructions;
+	context.instructionCheckInterval = WIR_RUNTIME_DEBUG_CALL_INTERRUPT_INTERVAL;
+	context.executedInstructions = 0;
+	context.guardedBelow = WIR_RUNTIME_NULL_REGION;
+	context.protectedStart = call.protectedStart;
+	context.protectedLength = call.protectedLength;
+	context.cancellationAddress = 0;
+	context.deadlineProbe = request.interrupt;
+
+	fixed long[8] arguments;
+	for (uint index = 0; index < request.argumentCount; index++)
+		arguments[index] = request.arguments[index];
+	long slotBytes = slots == 0 ? 0 : allocateRuntimeStack(context, slots * sizeof(long), &call.runtimeResult);
+	long* slot = (long*)(nuint)slotBytes;
+	for (uint index = 0; slot != null && index < slots; index++)
+	{
+		slot[index] = 0;
+		arguments[(uint)request.argumentCount + index] = slotBytes + (long)(index * sizeof(long));
+	}
+
+	if (request.receiver != null && request.argumentCount != 0)
+	{
+		long copy = allocateRuntimeStack(context, request.receiverSize, &call.runtimeResult);
+		byte* destination = (byte*)(nuint)copy;
+		for (ulong index = 0; destination != null && index < request.receiverSize; index++)
+			destination[index] = request.receiver[index];
+		arguments[0] = copy;
+	}
+
+	WirRuntimeContext* targetContext = &target.context;
+	if (targetContext != context)
+		lendRuntimeExecutionControl(targetContext, context);
+	if (!call.runtimeResult.trapped
+		&& initializeRuntimeExecutionFrame(&call.frames[0], targetContext, target.image, &target.bound, target,
+			request.function, &arguments[0], (byte)((uint)request.argumentCount + slots), 0, null, &call.runtimeResult))
+	{
+		call.frames[0].owner = target == module ? null : (escaped WirRuntimeModule*)target;
+		call.frameCount = 1;
+		ulong resultSize = call.frames[0].resultSize;
+		runRuntimeDebugSegment(module, &call, host);
+		if (!call.runtimeResult.trapped)
+		{
+			outcome.status = RETURNED;
+			outcome.value = call.finalValue;
+			outcome.resultSize = resultSize;
+			const byte* returned = (const byte*)(nuint)call.finalValue;
+			for (nuint index = 0; returned != null && index < resultSize && index < resultBytes.length; index++)
+				resultBytes[index] = returned[index];
+			for (uint index = 0; slot != null && index < slots; index++)
+				outcome.outs[index] = slot[index];
+		}
+	}
+	if (call.runtimeResult.trapped)
+	{
+		WirRuntimeStopReason reason = call.runtimeResult.stopReason;
+		outcome.status = reason == INSTRUCTION_LIMIT ? INSTRUCTION_LIMIT
+			: reason == DEADLINE_EXCEEDED ? INTERRUPTED : TRAPPED;
+		outcome.trap = call.runtimeResult.trap;
+	}
+
+	while (call.frameCount > 0)
+	{
+		WirRuntimeExecutionFrame* unfinished = &call.frames[--call.frameCount];
+		WirRuntimeModule* owner = unfinished.owner == null ? module : unfinished.owner;
+		rewindRuntimeStackToFrame(&owner.context, unfinished);
+		popRuntimeFrame(owner);
+		releaseRuntimeExecutionFrame(unfinished);
+	}
+	releaseRuntimeDebugCode(&call);
+	context.stack.current = stackChunk;
+	context.stack.used = stackUsed;
+	context.maxInstructions = maxInstructions;
+	context.instructionCheckInterval = checkInterval;
+	context.executedInstructions = executed;
+	context.guardedBelow = guardedBelow;
+	context.protectedStart = protectedStart;
+	context.protectedLength = protectedLength;
+	context.cancellationAddress = cancellation;
+	context.deadlineProbe = deadline;
+	context.activeFunction = activeFunction;
+	context.activePc = activePc;
+	context.activeFrameDepth = activeDepth;
+	context.peakFrameDepth = peakDepth;
+	return outcome;
+}
