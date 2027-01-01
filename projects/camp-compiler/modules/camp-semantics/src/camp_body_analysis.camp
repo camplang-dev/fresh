@@ -5,6 +5,7 @@ internal struct SemanticBodyLifetimeUse
 	SemanticSignatureId body;
 	SyntaxId syntax;
 	SemanticLifetimeLevels levels;
+	uint next;
 }
 
 /// A local named by one written lifetime anchor of a body expression.
@@ -15,6 +16,7 @@ internal struct SemanticBodyLifetimeLocalAnchor
 	uint level;
 	uint writtenAnchor;
 	uint local;
+	uint next;
 }
 
 /// Owns compact summaries, diagnostics, and a deterministic demand trace for
@@ -29,6 +31,10 @@ public escaped class SemanticBodyAnalysis
 	Table<SemanticBoundExpressionDescriptor> expressions;
 	Table<SemanticBodyLifetimeUse> lifetimeUses;
 	Table<SemanticBodyLifetimeLocalAnchor> lifetimeLocalAnchors;
+	Table<uint> lifetimeUseHeads;
+	Table<uint> lifetimeAnchorHeads;
+	uint lifetimeUseBuckets;
+	uint lifetimeAnchorBuckets;
 	// The locals and parameters of every bound body, in body order, for editor queries.
 	Table<SemanticLocalDescriptor> localRecords;
 	// A hash index of the expressions by body and syntax node: each bucket holds the newest expression
@@ -102,6 +108,8 @@ public escaped class SemanticBodyAnalysis
 			this.expressionHeads.release();
 			this.expressionLinks.release();
 			this.expressions.release();
+			this.lifetimeUseHeads.release();
+			this.lifetimeAnchorHeads.release();
 			this.lifetimeUses.release();
 			this.lifetimeLocalAnchors.release();
 			this.localRecords.release();
@@ -229,45 +237,115 @@ public escaped class SemanticBodyAnalysis
 	/// Returns lifetimes written on a cast or allocation in [body], or an empty range.
 	public SemanticLifetimeLevels getExpressionLifetimeLevels(SemanticSignatureId body, SyntaxId syntax)
 	{
-		for (uint index = 0; index < this.lifetimeUses.count; index++)
+		if (this.lifetimeUseBuckets == 0) return default;
+		SemanticLifetimeLevels found = default;
+		uint entry = *this.lifetimeUseHeads.view(SemanticBodyAnalysis.expressionHash(body, syntax)
+			& (this.lifetimeUseBuckets - 1));
+		while (entry != 0)
 		{
-			SemanticBodyLifetimeUse use = *this.lifetimeUses.view(index);
+			SemanticBodyLifetimeUse use = *this.lifetimeUses.view(entry - 1);
 			if (use.body == body && use.syntax == syntax)
-				return use.levels;
+				found = use.levels;
+			entry = use.next;
 		}
-		return default;
+		return found;
 	}
 
-	internal bool appendExpressionLifetimeLevels(SemanticSignatureId body, SyntaxId syntax, SemanticLifetimeLevels levels) =>
-		within (this.ownerAllocator) this.lifetimeUses.append({ body, syntax, levels });
+	internal bool appendExpressionLifetimeLevels(SemanticSignatureId body, SyntaxId syntax, SemanticLifetimeLevels levels)
+	{
+		if (!(within (this.ownerAllocator) this.lifetimeUses.append({ body, syntax, levels }))) return false;
+		uint index = this.lifetimeUses.count - 1;
+		if (this.lifetimeUses.count > this.lifetimeUseBuckets)
+		{
+			uint buckets = this.lifetimeUseBuckets == 0 ? 16 : this.lifetimeUseBuckets * 2;
+			this.lifetimeUseHeads.clear();
+			if (!(within (this.ownerAllocator) this.lifetimeUseHeads.extend(buckets, 0)))
+			{
+				this.lifetimeUseBuckets = 0;
+				return false;
+			}
+			this.lifetimeUseBuckets = buckets;
+			for (uint entry = 0; entry < this.lifetimeUses.count; entry++)
+			{
+				SemanticBodyLifetimeUse* use = this.lifetimeUses.at(entry);
+				uint bucket = SemanticBodyAnalysis.expressionHash(use.body, use.syntax) & (buckets - 1);
+				use.next = *this.lifetimeUseHeads.at(bucket);
+				*this.lifetimeUseHeads.at(bucket) = entry + 1;
+			}
+			return true;
+		}
+		uint bucket = SemanticBodyAnalysis.expressionHash(body, syntax) & (this.lifetimeUseBuckets - 1);
+		this.lifetimeUses.at(index).next = *this.lifetimeUseHeads.at(bucket);
+		*this.lifetimeUseHeads.at(bucket) = index + 1;
+		return true;
+	}
 
 	/// Returns the body-local index named by a written anchor, or uint.MAX when it is not a local.
 	/// [writtenAnchor] is the zero-based position in the source anchor list.
 	public uint getExpressionLifetimeLocalAnchor(SemanticSignatureId body, SyntaxId syntax, uint level, uint writtenAnchor)
 	{
-		for (uint index = 0; index < this.lifetimeLocalAnchors.count; index++)
+		if (this.lifetimeAnchorBuckets == 0) return uint.MAX;
+		uint result = uint.MAX;
+		uint entry = *this.lifetimeAnchorHeads.view(SemanticBodyAnalysis.lifetimeAnchorHash(body, syntax, level, writtenAnchor)
+			& (this.lifetimeAnchorBuckets - 1));
+		while (entry != 0)
 		{
-			SemanticBodyLifetimeLocalAnchor anchor = *this.lifetimeLocalAnchors.view(index);
+			SemanticBodyLifetimeLocalAnchor anchor = *this.lifetimeLocalAnchors.view(entry - 1);
 			if (anchor.body == body && anchor.syntax == syntax && anchor.level == level
-				&& anchor.writtenAnchor == writtenAnchor) return anchor.local;
+				&& anchor.writtenAnchor == writtenAnchor) result = anchor.local;
+			entry = anchor.next;
 		}
-		return uint.MAX;
+		return result;
 	}
 
 	/// Returns one local or parameter by its index within [body], or an empty descriptor.
 	public SemanticLocalDescriptor getBodyLocal(SemanticSignatureId body, uint local)
 	{
-		uint seen = 0;
-		for (uint index = 0; index < this.localRecords.count; index++)
-		{
-			SemanticLocalDescriptor value = *this.localRecords.view(index);
-			if (value.body == body && seen++ == local) return value;
-		}
-		return default;
+		uint record = this.findBodyRecord(body);
+		if (record == 0) return default;
+		SemanticBodyRecord* entry = this.bodies.at(record - 1);
+		if (local >= entry.summary.localCount || entry.localStart + local >= this.localRecords.count) return default;
+		return *this.localRecords.view(entry.localStart + local);
 	}
 
-	internal bool appendExpressionLifetimeLocalAnchor(SemanticBodyLifetimeLocalAnchor anchor) =>
-		within (this.ownerAllocator) this.lifetimeLocalAnchors.append(anchor);
+	static uint lifetimeAnchorHash(SemanticSignatureId body, SyntaxId syntax, uint level, uint writtenAnchor)
+	{
+		uint hash = SemanticBodyAnalysis.expressionHash(body, syntax);
+		hash ^= level * 0xC2B2AE35;
+		hash ^= writtenAnchor * 0x27D4EB2F;
+		return hash ^ (hash >> 15);
+	}
+
+	internal bool appendExpressionLifetimeLocalAnchor(SemanticBodyLifetimeLocalAnchor anchor)
+	{
+		if (!(within (this.ownerAllocator) this.lifetimeLocalAnchors.append(default))) return false;
+		uint index = this.lifetimeLocalAnchors.count - 1;
+		*this.lifetimeLocalAnchors.at(index) = anchor;
+		if (this.lifetimeLocalAnchors.count > this.lifetimeAnchorBuckets)
+		{
+			uint buckets = this.lifetimeAnchorBuckets == 0 ? 16 : this.lifetimeAnchorBuckets * 2;
+			this.lifetimeAnchorHeads.clear();
+			if (!(within (this.ownerAllocator) this.lifetimeAnchorHeads.extend(buckets, 0)))
+			{
+				this.lifetimeAnchorBuckets = 0;
+				return false;
+			}
+			this.lifetimeAnchorBuckets = buckets;
+			for (uint entry = 0; entry < this.lifetimeLocalAnchors.count; entry++)
+			{
+				SemanticBodyLifetimeLocalAnchor* item = this.lifetimeLocalAnchors.at(entry);
+				uint bucket = SemanticBodyAnalysis.lifetimeAnchorHash(item.body, item.syntax, item.level, item.writtenAnchor) & (buckets - 1);
+				item.next = *this.lifetimeAnchorHeads.at(bucket);
+				*this.lifetimeAnchorHeads.at(bucket) = entry + 1;
+			}
+			return true;
+		}
+		uint bucket = SemanticBodyAnalysis.lifetimeAnchorHash(anchor.body, anchor.syntax, anchor.level, anchor.writtenAnchor)
+			& (this.lifetimeAnchorBuckets - 1);
+		this.lifetimeLocalAnchors.at(index).next = *this.lifetimeAnchorHeads.at(bucket);
+		*this.lifetimeAnchorHeads.at(bucket) = index + 1;
+		return true;
+	}
 
 	/// Returns the number of retained locals and parameters of all bound bodies.
 	public uint getLocalCount() => this.localRecords.count;
