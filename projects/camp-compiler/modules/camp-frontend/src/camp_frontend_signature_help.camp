@@ -226,9 +226,11 @@ public OperationStatus analysisFindCallCandidates(
 
 /// Finds the callable type of the value called at [offset] of [document] (a delegate, a function value, a once or an
 /// async callable held in a local, a parameter or a field), or a default id when the call is not of such a value.
-SemanticTypeId analysisCalleeCallableType(const CompilationQueryView* compilation, DocumentId document, uint offset, out uint activeParameter)
+SemanticTypeId analysisCalleeCallableType(const CompilationQueryView* compilation, DocumentId document, uint offset,
+	out uint activeParameter, out SemanticBoundExpressionDescriptor foundExpression)
 {
 	activeParameter = 0;
+	foundExpression = default;
 	SyntaxTree* tree = compilation == null ? null : compilation.getTreeOf(document);
 	if (tree == null || compilation.bodies == null || compilation.types == null)
 		return default;
@@ -256,6 +258,7 @@ SemanticTypeId analysisCalleeCallableType(const CompilationQueryView* compilatio
 				|| kind == SemanticTypeKind.ASYNC)
 			{
 				found = type;
+				foundExpression = expression;
 				bestLength = span.length;
 				break;
 			}
@@ -267,12 +270,81 @@ SemanticTypeId analysisCalleeCallableType(const CompilationQueryView* compilatio
 	return found;
 }
 
+/// Finds the written callable type of the value used at a call when it still has that type.
+SyntaxNodeDescriptor analysisCalleeWrittenType(const CompilationQueryView* compilation,
+	SemanticBoundExpressionDescriptor expression, out SyntaxTree* sourceTree)
+{
+	sourceTree = null;
+	SemanticLifetimeLevels levels = default;
+	if (expression.localDeclaration.length != 0)
+	{
+		uint index = uint.MAX;
+		for (uint candidate = 0; candidate < compilation.bodies.getLocalCount(); candidate++)
+		{
+			SemanticLocalDescriptor local = compilation.bodies.getLocal(candidate);
+			if (local.body == expression.body && local.declarationSpan.start == expression.localDeclaration.start
+				&& local.declarationSpan.length == expression.localDeclaration.length) { index = candidate; break; }
+		}
+		if (index != uint.MAX)
+		{
+			SemanticLocalDescriptor local = compilation.bodies.getLocal(index);
+			if (local.type != expression.type) return default;
+			if (local.parameterOrdinal != 0)
+				levels = compilation.signatures.getParameter(expression.body, local.parameterOrdinal - 1).getLifetimeLevels();
+			else
+			{
+				DocumentId document = compilation.signatures.getSignature(expression.body).getDocument();
+				SyntaxTree* tree = compilation.getTreeOf(document);
+				if (tree == null) return default;
+				SyntaxNodeDescriptor best = default;
+				uint first = 0;
+				uint end = 0;
+				tree.nodeIndexWindow(local.declarationSpan, out first, out end);
+				for (uint node = first; node < end; node++)
+				{
+					SyntaxNodeDescriptor candidate = default;
+					if (!tree.getNode(node, out candidate) || candidate.kind != SyntaxNodeKind.CALLABLE_TYPE
+						|| candidate.span.start < local.declarationSpan.start
+						|| candidate.span.start + candidate.span.length > local.declarationSpan.start + local.declarationSpan.length
+						|| candidate.span.length <= best.span.length) continue;
+					best = candidate;
+				}
+				if (best.id != (SyntaxId)0) sourceTree = tree;
+				return best;
+			}
+		}
+	}
+	if (levels.getWrittenType() == (SyntaxId)0)
+	{
+		SymbolId symbol = (uint)expression.memberDefinition != 0 ? expression.memberDefinition : expression.referencedSymbol;
+		uint field = compilation.types.findFieldBySymbol(symbol);
+		if (field != uint.MAX && compilation.types.findFieldBySymbol(symbol, field + 1) == uint.MAX)
+			levels = compilation.types.getField(field).getLifetimeLevels();
+	}
+	if (levels.getWrittenType() == (SyntaxId)0 || levels.getSourceType() != expression.type) return default;
+	SyntaxTree* tree = compilation.getTreeOf(levels.getDocument());
+	SyntaxNodeDescriptor written = default;
+	if (tree == null || !tree.findNode(levels.getWrittenType(), out written)
+		|| written.kind != SyntaxNodeKind.CALLABLE_TYPE) return default;
+	sourceTree = tree;
+	return written;
+}
+
+bool analysisCalleeHasWrittenLifetimes(SyntaxTree* tree, SyntaxNodeDescriptor written)
+{
+	return tree != null && written.id != (SyntaxId)0
+		&& (tree.nodeContainsWord(written.id, SyntaxWord.ESCAPED)
+			|| tree.nodeContainsWord(written.id, SyntaxWord.SCOPED)
+			|| tree.nodeContainsWord(written.id, SyntaxWord.UNSCOPED));
+}
+
 /// Reports the signature help of a call of a callable value: how many parameters its type has, and which one is being written.
 public OperationStatus analysisFindCalleeSignature(const CompilationQueryView* compilation, DocumentId document, uint offset,
 	out uint parameterCount, out uint activeParameter)
 {
 	parameterCount = 0;
-	SemanticTypeId callable = analysisCalleeCallableType(compilation, document, offset, out activeParameter);
+	SemanticBoundExpressionDescriptor expression = default;
+	SemanticTypeId callable = analysisCalleeCallableType(compilation, document, offset, out activeParameter, out expression);
 	if (callable.isNone())
 		return NOT_FOUND;
 	SemanticTypeDescriptor descriptor = compilation.types.getType(callable);
@@ -286,11 +358,17 @@ public OperationStatus analysisCalleeLabel(const CompilationQueryView* compilati
 {
 	required = 0;
 	uint active = 0;
-	SemanticTypeId callable = analysisCalleeCallableType(compilation, document, offset, out active);
+	SemanticBoundExpressionDescriptor expression = default;
+	SemanticTypeId callable = analysisCalleeCallableType(compilation, document, offset, out active, out expression);
 	if (callable.isNone())
 		return NOT_FOUND;
 	QueryTextWriter writer = { destination, 0 };
-	analysisWriteType(compilation, &writer, callable);
+	SyntaxTree* sourceTree = null;
+	SyntaxNodeDescriptor written = analysisCalleeWrittenType(compilation, expression, out sourceTree);
+	if (analysisCalleeHasWrittenLifetimes(sourceTree, written))
+		analysisWriteSourceTokens(&writer, sourceTree, written.span);
+	else
+		analysisWriteType(compilation, &writer, callable);
 	required = writer.length;
 	return required <= (uint)destination.length ? OK : BUFFER_TOO_SMALL;
 }
@@ -301,13 +379,39 @@ public OperationStatus analysisCalleeParameterLabel(const CompilationQueryView* 
 {
 	required = 0;
 	uint active = 0;
-	SemanticTypeId callable = analysisCalleeCallableType(compilation, document, offset, out active);
+	SemanticBoundExpressionDescriptor expression = default;
+	SemanticTypeId callable = analysisCalleeCallableType(compilation, document, offset, out active, out expression);
 	if (callable.isNone())
 		return NOT_FOUND;
 	SemanticTypeDescriptor descriptor = compilation.types.getType(callable);
 	if (ordinal >= descriptor.componentCount)
 		return NOT_FOUND;
 	QueryTextWriter writer = { destination, 0 };
+	SyntaxTree* sourceTree = null;
+	SyntaxNodeDescriptor written = analysisCalleeWrittenType(compilation, expression, out sourceTree);
+	if (analysisCalleeHasWrittenLifetimes(sourceTree, written))
+	{
+		for (uint childIndex = 0; childIndex < written.childCount; childIndex++)
+		{
+			SyntaxChildDescriptor child = default;
+			if (!sourceTree.getChild(written.id, childIndex, out child) || child.kind != SyntaxChildKind.NODE
+				|| child.node.kind != SyntaxNodeKind.PARAMETER_LIST) continue;
+			uint seen = 0;
+			for (uint index = 0; index < child.node.childCount; index++)
+			{
+				SyntaxChildDescriptor parameter = default;
+				if (!sourceTree.getChild(child.node.id, index, out parameter) || parameter.kind != SyntaxChildKind.NODE
+					|| (parameter.node.kind != SyntaxNodeKind.VALUE_PARAMETER
+						&& parameter.node.kind != SyntaxNodeKind.WITHIN_PARAMETER
+						&& parameter.node.kind != SyntaxNodeKind.THIS_PARAMETER
+						&& parameter.node.kind != SyntaxNodeKind.EXPLICIT_THIS_PARAMETER)) continue;
+				if (seen++ != ordinal) continue;
+				analysisWriteSourceTokens(&writer, sourceTree, parameter.node.span);
+				required = writer.length;
+				return required <= (uint)destination.length ? OK : BUFFER_TOO_SMALL;
+			}
+		}
+	}
 	if (ordinal + 1 == descriptor.getPrepSlot())
 		queryAppend(&writer, "prep ");
 	if (descriptor.isWithinParameter(ordinal))
