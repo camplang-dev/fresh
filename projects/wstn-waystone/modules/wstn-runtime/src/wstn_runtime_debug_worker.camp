@@ -1,7 +1,20 @@
 namespace Wstn;
 
+// How long a native call runs before a sliced command returns and leaves it running.
+inline uint WIR_RUNTIME_NATIVE_WAIT_MILLISECONDS = 50;
+
+// Where the worker is. It is interpreting unless a native call runs on it; the command's thread can leave while one does,
+// and then the worker waits, once the call returns or calls back, until a command takes it up again.
+inline nuint WIR_RUNTIME_WORKER_INTERPRETING = 0;
+inline nuint WIR_RUNTIME_WORKER_NATIVE = 1;
+inline nuint WIR_RUNTIME_WORKER_LEFT = 2;
+inline nuint WIR_RUNTIME_WORKER_WAITING = 3;
+
 // A mixed debugger command normally returns by joining its worker. A stop inside a callback
-// keeps that worker alive until another debugger command lets the same native call continue.
+// keeps that worker alive until another debugger command lets the same native call continue,
+// and so does a sliced command that returned while a native call still runs.
+// Only one of the two threads works on the run's data at a time: interpreted code runs while a
+// command waits for the worker, and otherwise the worker is in native code or waits.
 internal escaped class WirRuntimeDebugWorker
 {
 	TargetThreadEntry entry;
@@ -21,6 +34,14 @@ internal escaped class WirRuntimeDebugWorker
 	nuint thread;
 	bool ready;
 	bool waitingForCallback;
+	// One of the `WIR_RUNTIME_WORKER_` places, and how many outermost native calls the worker has entered. A call that a
+	// callback makes doesn't count, so a native loop that keeps calling back is one call that runs on.
+	nuint place;
+	nuint nativeEntries;
+	// How many callbacks the worker is inside, which only the worker reads.
+	uint callbacks;
+	// Whether the last command returned with a native call still running.
+	bool left;
 
 	internal WirRuntimeDebugWorker(WirRuntimeDebugController* debug, within this.allocator)
 	{
@@ -53,6 +74,49 @@ internal escaped class WirRuntimeDebugWorker
 
 	internal bool callbackPaused() => this.waitingForCallback;
 
+	internal bool callRunning() => this.left;
+
+	internal void enterNative()
+	{
+		if (this.callbacks == 0)
+			atomicExchange(&this.nativeEntries, atomicCompareExchange(&this.nativeEntries, 0, 0) + 1);
+		atomicExchange(&this.place, WIR_RUNTIME_WORKER_NATIVE);
+	}
+
+	internal void enterCallback()
+	{
+		this.leaveNative();
+		this.callbacks++;
+	}
+
+	internal void leaveCallback()
+	{
+		this.callbacks--;
+		atomicExchange(&this.place, WIR_RUNTIME_WORKER_NATIVE);
+	}
+
+	// A fault left every native call and callback at once.
+	internal void abandonNative()
+	{
+		this.leaveNative();
+		this.callbacks = 0;
+	}
+
+	internal void leaveNative()
+	{
+		if (atomicCompareExchange(&this.place, WIR_RUNTIME_WORKER_NATIVE, WIR_RUNTIME_WORKER_INTERPRETING)
+			!= WIR_RUNTIME_WORKER_LEFT)
+			return;
+		// A command can take the worker up again between the two looks.
+		if (atomicCompareExchange(&this.place, WIR_RUNTIME_WORKER_LEFT, WIR_RUNTIME_WORKER_WAITING)
+			!= WIR_RUNTIME_WORKER_LEFT)
+		{
+			atomicExchange(&this.place, WIR_RUNTIME_WORKER_INTERPRETING);
+			return;
+		}
+		this.resumeSignal.wait();
+	}
+
 	// The adapter may inspect the paused frames as soon as it consumes this notification.
 	internal void pauseCallback()
 	{
@@ -69,11 +133,24 @@ internal escaped class WirRuntimeDebugWorker
 		this.entryStrings = (escaped const void*)entryStrings.elements;
 		this.entryStringCount = entryStrings.length;
 		this.starting = true;
+		this.callbacks = 0;
 		return this.runSegment(module, host);
 	}
 
 	internal WirRuntimeDebugStatus resume(WirRuntimeModule* module, WirRuntimeStepMode mode, WirRuntimeHost* host)
 	{
+		// The command that returned early goes on, with its own mode and host: this one only waits for it.
+		if (this.left)
+		{
+			this.left = false;
+			if (atomicCompareExchange(&this.place, WIR_RUNTIME_WORKER_LEFT, WIR_RUNTIME_WORKER_NATIVE)
+				!= WIR_RUNTIME_WORKER_LEFT)
+			{
+				atomicExchange(&this.place, WIR_RUNTIME_WORKER_INTERPRETING);
+				this.resumeSignal.wake();
+			}
+			return this.waitForStop();
+		}
 		if (this.callbackPaused())
 		{
 			if (!prepareRuntimeDebugResume(this.debug, mode))
@@ -99,7 +176,25 @@ internal escaped class WirRuntimeDebugWorker
 
 	WirRuntimeDebugStatus waitForStop()
 	{
-		this.adapterSignal.wait();
+		// A host that takes its commands in slices also gets one back while a native call goes on.
+		if (this.debug.sliceInstructions == 0)
+			this.adapterSignal.wait();
+		else
+		{
+			nuint seen = atomicCompareExchange(&this.nativeEntries, 0, 0);
+			while (!this.adapterSignal.waitFor(WIR_RUNTIME_NATIVE_WAIT_MILLISECONDS))
+			{
+				nuint entries = atomicCompareExchange(&this.nativeEntries, 0, 0);
+				// The same call ran for the whole of the wait.
+				if (entries == seen && atomicCompareExchange(&this.place, WIR_RUNTIME_WORKER_NATIVE,
+					WIR_RUNTIME_WORKER_LEFT) == WIR_RUNTIME_WORKER_NATIVE)
+				{
+					this.left = true;
+					return OK;
+				}
+				seen = entries;
+			}
+		}
 		if (this.callbackPaused())
 			return OK;
 		targetJoinThread(this.thread);
@@ -124,6 +219,49 @@ internal escaped class WirRuntimeDebugWorker
 		atomicExchange(&this.debug.nativeThread, 0);
 		this.adapterSignal.wake();
 	}
+}
+
+// The worker that [debug]'s run is on, when this is its thread: what other threads do doesn't count.
+WirRuntimeDebugWorker* currentRuntimeDebugWorker(WirRuntimeDebugController* debug)
+	=> debug != null && debug.nativeWorker != null && atomicCompareExchange(&debug.nativeThread, 0, 0) == targetThreadId()
+		? debug.nativeWorker : null;
+
+// Tells the command's thread that native code runs on the worker until [leaveRuntimeDebugNative].
+internal void enterRuntimeDebugNative(WirRuntimeDebugController* debug)
+{
+	WirRuntimeDebugWorker* worker = currentRuntimeDebugWorker(debug);
+	if (worker != null)
+		worker.enterNative();
+}
+
+// Waits, when the command that watched the native call has returned, until another takes the worker up.
+internal void leaveRuntimeDebugNative(WirRuntimeDebugController* debug)
+{
+	WirRuntimeDebugWorker* worker = currentRuntimeDebugWorker(debug);
+	if (worker != null)
+		worker.leaveNative();
+}
+
+// Marks a callback from native code, which runs interpreted until [leaveRuntimeDebugCallback].
+internal void enterRuntimeDebugCallback(WirRuntimeDebugController* debug)
+{
+	WirRuntimeDebugWorker* worker = currentRuntimeDebugWorker(debug);
+	if (worker != null)
+		worker.enterCallback();
+}
+
+internal void leaveRuntimeDebugCallback(WirRuntimeDebugController* debug)
+{
+	WirRuntimeDebugWorker* worker = currentRuntimeDebugWorker(debug);
+	if (worker != null)
+		worker.leaveCallback();
+}
+
+internal void abandonRuntimeDebugNative(WirRuntimeDebugController* debug)
+{
+	WirRuntimeDebugWorker* worker = currentRuntimeDebugWorker(debug);
+	if (worker != null)
+		worker.abandonNative();
 }
 
 void runWirRuntimeDebugWorker(void* argument)

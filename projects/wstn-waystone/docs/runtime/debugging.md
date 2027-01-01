@@ -138,13 +138,29 @@ Native imports are not suspension points. A pause requested during a native
 call remains pending until the call returns; the runtime never claims that the
 native function itself is paused. As with ordinary execution control, debugger
 pauses are cooperative and are not a hostile-code isolation mechanism.
-`camp-dap` reads requests between slices, so its client's `pause` and
-`disconnect` wait too: a native call that does not return, such as a long
-`sleep`, holds them until it does.
+
+A native call that runs on would hold a command with it. After
+`enableNativeCallbackDebugging()` and `limitSlice()`, a command also returns
+`SLICE_END` once a native call has run for about 50 ms, with
+`getNativeCallRunning()` true. Only the outermost call counts, so a native loop
+that keeps calling back is one call that runs on. Nothing is paused then, and no
+frames can be read. The host can set breakpoints and `requestPause()`, and goes
+on with `continueDebug()`, which waits for the same command: a step finishes as a
+step. Interpreted code runs only while a command waits, so a call that returns or
+calls back in the meantime waits for the next one. The call can't be
+interrupted. A host that has to end the session while it runs ends its process:
+the program must not be released. A host without these two calls waits for the
+native call, as above.
+
+`camp-dap` does this. While native code runs on, or waits on a stopped callback,
+it takes back its `supportsRestartRequest` capability, and `terminate` and
+`disconnect` end its process.
 
 Debugger commands are synchronous run segments. A `WirRuntimeHost` passed to
 one segment is borrowed only for that segment; pass it again when a later
-continue or step can invoke native imports.
+continue or step can invoke native imports. The exception is a command that
+returns with a native call still running: its host stays borrowed until the
+command that finds the call returned.
 
 ## Stop-scoped views
 

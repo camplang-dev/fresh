@@ -247,3 +247,156 @@ void dapHoldsManyBreakpoints(within Allocator* allocator, thrown Assertion*)
 	char[] trace = requestDap(server, 5, "stackTrace", "{\"threadId\":1}") finally delete;
 	assert(containsDapText(trace, "\"name\":\"App::main\"") && containsDapText(trace, "\"line\":52"));
 }
+
+// Answers once: sends [message] when the server has sent [marker].
+internal sealed class DapNativeWaitClient: DapRunExchange
+{
+	const char[] marker;
+	List<char>* message;
+	List<char>* sent;
+	uint looks;
+
+	bool exchange(const char[] output, List<char>* destination) : DapRunExchange
+	{
+		this.sent.addRange(output);
+		if (this.message.getLength() != 0 && containsDapText(this.sent.view(), this.marker))
+		{
+			destination.addRange(this.message.view());
+			this.message.clear();
+		}
+		return ++this.looks < 100000;
+	}
+}
+
+// Writes a program whose main calls into a native library that waits in the host's `sleep` for [milliseconds].
+internal string writeDapWaitingProject(const char[] name, uint milliseconds, within Allocator* allocator, thrown Assertion*)
+{
+	string source = new $"namespace App;\nexport int main()\n{{\n\tint total = 1;\n\tLeaf::rest({milliseconds});\n\ttotal = total + 1;\n\tfor (int turn = 0; turn < 100; turn++)\n\t\ttotal = total + 0;\n\treturn total;\n}}\n" finally delete;
+	string root = writeDapTestProjectWith(name,
+		"--artifact exec\n--name app\n--nostdlib\n--project-reference lib/lib.campbuild:shared\nmain.camp\n", source);
+	writeDapTestReference(root,
+		"--name leaf\n--nostdlib\n--import{SYSABI_DARWIN} natlib=System\n\"--import{!OS_WINDOWS && !SYSABI_DARWIN}\" natlib=c\nlib.camp\n",
+		"namespace Leaf;\nrequires (OS_WINDOWS)\n@import(\"kernel32\") @symbol(\"Sleep\") extern void hostSleep(uint milliseconds);\nrequires (!OS_WINDOWS)\n@import(\"natlib\") @symbol(\"usleep\") extern int hostSleepMicros(uint microseconds);\nexport void rest(uint milliseconds)\n{\n\tif (configured(OS_WINDOWS))\n\t\thostSleep(milliseconds);\n\tif (configured(!OS_WINDOWS))\n\t\thostSleepMicros(milliseconds * 1000);\n}\n");
+	return root;
+}
+
+// Starts the waiting program with a client that sends [request] once the adapter has taken back its restart, and returns
+// everything the adapter sent up to the next stop or the end.
+internal escaped char[] runDapWaiting(DapServer* server, const char[] root, const char[] request, within Allocator* allocator,
+	thrown Assertion*)
+{
+	DapNativeWaitClient* client = new DapNativeWaitClient() finally delete;
+	client.marker = "\"supportsRestartRequest\":false";
+	client.message = new List<char>() finally delete;
+	client.sent = new List<char>() finally delete;
+	if (request.length != 0)
+		queueDapMessage(client.message, request);
+	server.setRunExchange(client);
+	assert(launchDapProgram(server, root, ",\"nativeTargets\":[\"leaf:host\"]"));
+	char[] last = requestDap(server, 3, "configurationDone", "") finally delete;
+	client.sent.addRange(last);
+	server.setRunExchange(null);
+	return (escaped char[])client.sent.copyArray();
+}
+
+// Purpose: While a native call runs on, the adapter takes requests and offers no restart of its own. A breakpoint set then
+// is hit and a pause asked then stops once the call has returned, and the restart is offered again.
+@test
+void dapTakesRequestsWhileNativeCodeRuns(within Allocator* allocator, thrown Assertion*)
+{
+	string root = writeDapWaitingProject("native-wait", 600) finally delete;
+	{
+		DapServer* server = new DapServer() finally delete;
+		string request = new $"{{\"seq\":90,\"type\":\"request\",\"command\":\"setBreakpoints\",\"arguments\":{{\"source\":{{\"path\":\"{root}/main.camp\"}},\"breakpoints\":[{{\"line\":6}}]}}}}" finally delete;
+		char[] seen = runDapWaiting(server, root, request) finally delete;
+		assert(containsDapText(seen, "\"request_seq\":90") && containsDapText(seen, "\"supportsRestartRequest\":true"));
+		assert(containsDapText(seen, "\"reason\":\"breakpoint\""));
+		char[] trace = requestDap(server, 4, "stackTrace", "{\"threadId\":1}") finally delete;
+		assert(numberAfterDapPair(trace, "\"name\":\"App::main\"", "\"line\":") == 6);
+		char[] ended = requestDap(server, 5, "continue", "{\"threadId\":1}") finally delete;
+		assert(containsDapText(ended, "\"exitCode\":2"));
+	}
+	{
+		DapServer* server = new DapServer() finally delete;
+		char[] seen = runDapWaiting(server, root, "{\"seq\":91,\"type\":\"request\",\"command\":\"pause\",\"arguments\":{\"threadId\":1}}") finally delete;
+		assert(containsDapText(seen, "\"request_seq\":91") && containsDapText(seen, "\"reason\":\"pause\""));
+		assert(!server.needsImmediateExit());
+	}
+	{
+		DapServer* server = new DapServer() finally delete;
+		char[] seen = runDapWaiting(server, root, "{\"seq\":92,\"type\":\"request\",\"command\":\"restart\"}") finally delete;
+		assert(containsDapText(seen, "restart is unavailable while a native call runs"));
+		assert(containsDapText(seen, "\"exitCode\":2"));
+	}
+}
+
+// Purpose: A step over a native call that runs on finishes as a step once the call has returned.
+@test
+void dapStepsOverALongNativeCall(within Allocator* allocator, thrown Assertion*)
+{
+	string root = writeDapWaitingProject("native-step", 300) finally delete;
+	DapServer* server = new DapServer() finally delete;
+	DapNativeWaitClient* client = new DapNativeWaitClient() finally delete;
+	client.message = new List<char>() finally delete;
+	client.sent = new List<char>() finally delete;
+	server.setRunExchange(client);
+	assert(launchDapProgram(server, root, ",\"nativeTargets\":[\"leaf:host\"],\"stopOnEntry\":true"));
+	char[] entry = requestDap(server, 3, "configurationDone", "") finally delete;
+	// Steps from the entry, over the call, to the line after it.
+	uint seq = 4;
+	int line = 0;
+	while (line != 6 && seq < 12)
+	{
+		char[] stepped = requestDap(server, seq++, "next", "{\"threadId\":1}") finally delete;
+		assert(containsDapText(stepped, "\"reason\":\"step\""));
+		char[] trace = requestDap(server, seq++, "stackTrace", "{\"threadId\":1}") finally delete;
+		line = numberAfterDapPair(trace, "\"name\":\"App::main\"", "\"line\":");
+	}
+	assert(line == 6);
+	assert(containsDapText(client.sent.view(), "\"supportsRestartRequest\":false"));
+	server.setRunExchange(null);
+}
+
+// Purpose: A session can be ended while a native call that won't return runs: the adapter answers, says that the program
+// ended, and leaves its process to be ended.
+@test
+void dapEndsDuringANativeCall(within Allocator* allocator, thrown Assertion*)
+{
+	string root = writeDapWaitingProject("native-stuck", 3600000) finally delete;
+	// The native call doesn't return, so neither server can be deleted: its thread is still in it. They live in the
+	// debugger's own memory, which is released as a whole. The threads sleep far longer than the tests run.
+	DebugMemory* memory = DebugMemory.begin() finally delete;
+	assert(memory != null);
+	DapServer* disconnected = within (memory.getAllocator()) new DapServer();
+	char[] seen = runDapWaiting(disconnected, root, "{\"seq\":93,\"type\":\"request\",\"command\":\"disconnect\"}") finally delete;
+	assert(containsDapText(seen, "\"request_seq\":93") && containsDapText(seen, "\"event\":\"terminated\""));
+	assert(disconnected.hasExited() && disconnected.needsImmediateExit());
+	DapServer* terminated = within (memory.getAllocator()) new DapServer();
+	char[] ended = runDapWaiting(terminated, root, "{\"seq\":94,\"type\":\"request\",\"command\":\"terminate\"}") finally delete;
+	assert(containsDapText(ended, "\"request_seq\":94") && containsDapText(ended, "\"event\":\"terminated\""));
+	assert(terminated.hasExited() && terminated.needsImmediateExit());
+}
+
+// Purpose: A native loop that keeps calling back into the program, whose callback calls native code too, is a call that
+// runs on: a breakpoint set during it is hit in the callback, and the session can be ended there.
+@test
+void dapTakesRequestsWhileNativeCodeCallsBack(within Allocator* allocator, thrown Assertion*)
+{
+	string root = writeDapTestProjectWith("native-loop",
+		"--artifact exec\n--name app\n--nostdlib\n--project-reference lib/lib.campbuild:shared\nmain.camp\n",
+		"namespace App;\nint total = 0;\nvoid turn(int value)\n{\n\ttotal = total + 1;\n\tLeaf::rest(1);\n}\nexport int main()\n{\n\tLeaf::repeat(turn, 300);\n\treturn total;\n}\n") finally delete;
+	writeDapTestReference(root,
+		"--name leaf\n--nostdlib\n--import{SYSABI_DARWIN} natlib=System\n\"--import{!OS_WINDOWS && !SYSABI_DARWIN}\" natlib=c\nlib.camp\n",
+		"namespace Leaf;\nrequires (OS_WINDOWS)\n@import(\"kernel32\") @symbol(\"Sleep\") extern void hostSleep(uint milliseconds);\nrequires (!OS_WINDOWS)\n@import(\"natlib\") @symbol(\"usleep\") extern int hostSleepMicros(uint microseconds);\nexport void rest(uint milliseconds)\n{\n\tif (configured(OS_WINDOWS))\n\t\thostSleep(milliseconds);\n\tif (configured(!OS_WINDOWS))\n\t\thostSleepMicros(milliseconds * 1000);\n}\nexport void repeat(fn void(int) callback, int count)\n{\n\tfor (int turn = 0; turn < count; turn++)\n\t{\n\t\tcallback(turn);\n\t\trest(5);\n\t}\n}\n");
+	// The session ends inside a callback, with the native loop waiting, so the server can't be deleted.
+	DebugMemory* memory = DebugMemory.begin() finally delete;
+	assert(memory != null);
+	DapServer* server = within (memory.getAllocator()) new DapServer();
+	string request = new $"{{\"seq\":95,\"type\":\"request\",\"command\":\"setBreakpoints\",\"arguments\":{{\"source\":{{\"path\":\"{root}/main.camp\"}},\"breakpoints\":[{{\"line\":5}}]}}}}" finally delete;
+	char[] seen = runDapWaiting(server, root, request) finally delete;
+	assert(containsDapText(seen, "\"request_seq\":95") && containsDapText(seen, "\"reason\":\"breakpoint\""));
+	char[] trace = requestDap(server, 4, "stackTrace", "{\"threadId\":1}") finally delete;
+	assert(containsDapText(trace, "App::turn") && containsDapText(trace, "App::main"));
+	char[] ended = requestDap(server, 5, "disconnect", "") finally delete;
+	assert(containsDapText(ended, "\"event\":\"terminated\"") && server.needsImmediateExit());
+}
