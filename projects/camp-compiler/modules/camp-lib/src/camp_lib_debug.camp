@@ -536,6 +536,8 @@ export escaped class DebugSession
 		if (!this.tryEnter())
 			return 0;
 		finally this.leave();
+		if (stop == this.lastStop.stopId && projectDebugStopReason(this.lastStop.stopReason) != DebugStopReason.BREAKPOINT)
+			return 0;
 		uint hit = this.execution.stopBreakpoint(stop);
 		for (uint index = 0; hit != 0 && index < this.breakpoints.count; index++)
 			if (this.breakpoints.items[index].runtimeId == hit)
@@ -802,43 +804,61 @@ export escaped class DebugSession
 			return { .status = BUSY };
 		finally this.leave();
 		DebugStop event = this.runSegment(action, stopAtEntry, writer, sourceStep, arguments);
-		while (event.status == OK && event.reason == DebugStopReason.BREAKPOINT && event.identifier != 0)
+		while (!sourceStep && action != DebugAdvance.STEP_IN && action != DebugAdvance.STEP_OVER
+			&& action != DebugAdvance.STEP_OUT && event.status == OK
+			&& event.reason == DebugStopReason.BREAKPOINT && event.identifier != 0)
 		{
-			uint runtimeId = this.execution.stopBreakpoint(event.identifier);
-			uint identifier = 0;
-			for (uint index = 0; index < this.breakpoints.count; index++)
-				if (this.breakpoints.items[index].runtimeId == runtimeId)
-					identifier = this.breakpoints.items[index].identifier;
-			ProjectDebugBreakpointPolicy* policy = null;
-			for (uint index = 0; index < this.breakpointPolicies.count; index++)
-				if (this.breakpointPolicies.items[index].identifier == identifier)
-					policy = &this.breakpointPolicies.items[index];
-			if (policy == null)
+			bool shouldStop;
+			OperationStatus filtered = this.filterBreakpoint(event.identifier, out shouldStop);
+			if (filtered != OK)
+				return { .status = filtered };
+			if (shouldStop)
 				break;
-			bool matches = true;
-			if (policy.condition != null)
-			{
-				DebugExpressionResult value;
-				OperationStatus status = this.evaluateParsed(event.identifier, 0, policy.condition.parsed, true, out value);
-				DebugEvaluationStatus problem = status != OK ? DebugEvaluationStatus.UNREADABLE : value.status;
-				if (problem == DebugEvaluationStatus.OK && value.value.kind != DebugScalarKind.BOOL)
-					problem = DebugEvaluationStatus.TYPE_ERROR;
-				if (!this.setBreakpointProblem(policy, problem))
-					return { .status = RESOURCE_LIMIT };
-				matches = problem == DebugEvaluationStatus.OK && value.value.bits != 0;
-			}
-			if (matches && policy.hits != uint.MAX)
-				policy.hits++;
-			if (matches && (policy.hitTarget == 0 || policy.hits >= policy.hitTarget))
-			{
-				if (!policy.logPoint)
-					break;
-				if (!this.appendBreakpointLog(policy, event.identifier))
-					break;
-			}
-			event = this.runSegment(sourceStep ? action : DebugAdvance.CONTINUE, false, writer, sourceStep);
+			event = this.runSegment(DebugAdvance.CONTINUE, false, writer);
 		}
 		return event;
+	}
+
+	// Evaluates the policy once at the current runtime breakpoint stop.
+	OperationStatus filterBreakpoint(uint stop, out bool shouldStop, within allocator)
+	{
+		shouldStop = true;
+		uint runtimeId = this.execution.stopBreakpoint(stop);
+		uint identifier = 0;
+		for (uint index = 0; index < this.breakpoints.count; index++)
+			if (this.breakpoints.items[index].runtimeId == runtimeId)
+				identifier = this.breakpoints.items[index].identifier;
+		ProjectDebugBreakpointPolicy* policy = null;
+		for (uint index = 0; index < this.breakpointPolicies.count; index++)
+			if (this.breakpointPolicies.items[index].identifier == identifier)
+				policy = &this.breakpointPolicies.items[index];
+		if (policy == null)
+			return OK;
+		bool matches = true;
+		if (policy.condition != null)
+		{
+			DebugExpressionResult value;
+			OperationStatus status = this.evaluateParsed(stop, 0, policy.condition.parsed, true, out value);
+			DebugEvaluationStatus problem = status != OK ? DebugEvaluationStatus.UNREADABLE : value.status;
+			if (problem == DebugEvaluationStatus.OK && value.value.kind != DebugScalarKind.BOOL)
+				problem = DebugEvaluationStatus.TYPE_ERROR;
+			if (!this.setBreakpointProblem(policy, problem))
+				return RESOURCE_LIMIT;
+			matches = problem == DebugEvaluationStatus.OK && value.value.bits != 0;
+		}
+		if (matches && policy.hits != uint.MAX)
+			policy.hits++;
+		if (!matches || (policy.hitTarget != 0 && policy.hits < policy.hitTarget))
+		{
+			shouldStop = false;
+			return OK;
+		}
+		if (!policy.logPoint)
+			return OK;
+		if (!this.appendBreakpointLog(policy, stop))
+			return RESOURCE_LIMIT;
+		shouldStop = false;
+		return OK;
 	}
 
 	bool appendBreakpointLog(ProjectDebugBreakpointPolicy* policy, uint stop, within allocator)
@@ -962,7 +982,7 @@ export escaped class DebugSession
 			case DebugAdvance.STEP_OUT:
 				Wstn::RuntimeStepKind kind = action == DebugAdvance.STEP_IN ? Wstn::RuntimeStepKind.INTO
 					: action == DebugAdvance.STEP_OVER ? Wstn::RuntimeStepKind.OVER : Wstn::RuntimeStepKind.OUT;
-				stopped = sourceStep ? this.stepBetweenStatements(kind, callback) : this.execution.step(kind, callback);
+				stopped = sourceStep ? this.stepBetweenStatements(kind, callback) : this.stepInstructionWithPolicies(kind, callback);
 				break;
 			default:
 				return { .status = INVALID_ARGUMENT };
@@ -1077,6 +1097,43 @@ export escaped class DebugSession
 		return OK;
 	}
 
+	// Preserves the original depth target when a hidden breakpoint interrupts an instruction step.
+	Wstn::RuntimeDebugStop stepInstructionWithPolicies(Wstn::RuntimeStepKind kind, const Wstn::RuntimeCallbacks* callback,
+		within allocator)
+	{
+		uint written;
+		uint startDepth;
+		if (!this.lastStop.paused || this.execution.readFrames(this.lastStop.stopId, 0, default, out written, out startDepth)
+			!= Wstn::WirRuntimeInspectionStatus.OK)
+			return this.execution.step(kind, callback);
+		Wstn::RuntimeStepKind next = kind;
+		for (uint guard = 0; guard < 200000; guard++)
+		{
+			uint depth;
+			Wstn::RuntimeDebugStop stopped = this.execution.stepWithDepth(next, callback, out depth);
+			if (!stopped.paused)
+				return stopped;
+			DebugStopReason reason = projectDebugStopReason(stopped.stopReason);
+			if (reason == DebugStopReason.BREAKPOINT)
+			{
+				bool shouldStop;
+				if (this.filterBreakpoint(stopped.stopId, out shouldStop) != OK)
+					return { .status = Wstn::WirRuntimeDebugStatus.ALLOCATION_FAILED };
+				if (shouldStop)
+					return stopped;
+				stopped.stopReason = Wstn::WirRuntimeDebugStopReason.STEP;
+			}
+			else if (reason != DebugStopReason.STEP)
+				return stopped;
+			if (kind == Wstn::RuntimeStepKind.INTO
+				|| (kind == Wstn::RuntimeStepKind.OVER && depth <= startDepth)
+				|| (kind == Wstn::RuntimeStepKind.OUT && depth < startDepth))
+				return stopped;
+			next = Wstn::RuntimeStepKind.OUT;
+		}
+		return { .status = Wstn::WirRuntimeDebugStatus.OK, .stopReason = Wstn::WirRuntimeDebugStopReason.INSTRUCTION_LIMIT };
+	}
+
 	Wstn::RuntimeDebugStop stepBetweenStatements(Wstn::RuntimeStepKind kind, const Wstn::RuntimeCallbacks* callback,
 		within allocator)
 	{
@@ -1094,7 +1151,19 @@ export escaped class DebugSession
 		{
 			uint depth;
 			Wstn::RuntimeDebugStop stopped = this.execution.stepWithDepth(next, callback, out depth);
-			if (!stopped.paused || projectDebugStopReason(stopped.stopReason) != DebugStopReason.STEP)
+			if (!stopped.paused)
+				return stopped;
+			DebugStopReason reason = projectDebugStopReason(stopped.stopReason);
+			if (reason == DebugStopReason.BREAKPOINT)
+			{
+				bool shouldStop;
+				if (this.filterBreakpoint(stopped.stopId, out shouldStop) != OK)
+					return { .status = Wstn::WirRuntimeDebugStatus.ALLOCATION_FAILED };
+				if (shouldStop)
+					return stopped;
+				stopped.stopReason = Wstn::WirRuntimeDebugStopReason.STEP;
+			}
+			else if (reason != DebugStopReason.STEP)
 				return stopped;
 			DebugSourceLocation location = this.statementLocation(stopped);
 			if (depth > startDepth)

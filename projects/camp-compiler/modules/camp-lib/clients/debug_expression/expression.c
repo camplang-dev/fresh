@@ -32,6 +32,71 @@ static void release(void *context, void *memory)
     free(memory);
 }
 
+static int check_filtered_instruction_step(CampProject *project, const char *source, CampAllocator **allocator)
+{
+    const char edit[] = "int helper(int input)\n{\n    int value = input + 1;\n    return value;\n}\n"
+                        "export int main()\n{\n    int before = 1;\n    int result = helper(before);\n    return result;\n}\n";
+    CampDocumentId document;
+    if (CampProject_setText(project, source, strlen(source), edit, sizeof edit - 1, 2, &document) != CampOperationStatus_OK)
+        return 41;
+    CampOperationStatus status;
+    CampCompilerDiagnosticSet *diagnostics = NULL;
+    CampDebugProgram *program = CampProject_prepareDebug(project, &status, &diagnostics, allocator);
+    if (program == NULL || status != CampOperationStatus_OK || diagnostics != NULL)
+        return 42;
+    CampDebugSession *session = CampDebugProgram_openSession(program, &status, allocator);
+    CampDebugProgram_destroy(program);
+    if (session == NULL || status != CampOperationStatus_OK)
+        return 43;
+    CampDebugBreakpoint first = CampDebugSession_addStatementBreakpoint(session, document, 8);
+    CampDebugBreakpoint logpoint = CampDebugSession_addStatementBreakpoint(session, document, 9);
+    CampDebugBreakpoint inner = CampDebugSession_addStatementBreakpoint(session, document, 3);
+    CampDebugEvaluationStatus problem;
+    const char message[] = "before={before}";
+    const char inner_message[] = "input={input}";
+    if (first.status != CampOperationStatus_OK || logpoint.status != CampOperationStatus_OK ||
+        inner.status != CampOperationStatus_OK ||
+        CampDebugSession_configureBreakpoint(session, logpoint.identifier, NULL, 0, 0, 1,
+            message, sizeof message - 1, &problem) != CampOperationStatus_OK || problem != CampDebugEvaluationStatus_OK ||
+        CampDebugSession_configureBreakpoint(session, inner.identifier, NULL, 0, 0, 1,
+            inner_message, sizeof inner_message - 1, &problem) != CampOperationStatus_OK || problem != CampDebugEvaluationStatus_OK)
+        return 44;
+    CampCharWriter writer = {0};
+    CampDebugStop stop = CampDebugSession_advance(session, CampDebugAdvance_START, writer, NULL, allocator);
+    if (stop.status != CampOperationStatus_OK || stop.reason != CampDebugStopReason_BREAKPOINT || stop.line != 8)
+        return 45;
+    int observed = 0;
+    for (unsigned index = 0; index < 200 && observed < 2; ++index) {
+        CampDebugAdvance step = observed == 0 ? CampDebugAdvance_STEP_IN : CampDebugAdvance_STEP_OVER;
+        stop = CampDebugSession_advance(session, step, writer, NULL, allocator);
+        if (stop.status != CampOperationStatus_OK || stop.reason != CampDebugStopReason_STEP ||
+            CampDebugSession_stopBreakpoint(session, stop.identifier) != 0)
+            return 46;
+        char output[64];
+        uintptr_t length = 0;
+        if (CampDebugSession_takeBreakpointLog(session, output, sizeof output, &length) != CampOperationStatus_OK)
+            return 47;
+        if (length != 0) {
+            const char expected_first[] = "before=1\n";
+            const char expected_inner[] = "input=1\n";
+            if (observed == 0) {
+                if (stop.line != 9 || length != sizeof expected_first - 1 || memcmp(output, expected_first, length) != 0)
+                    return 48;
+            } else {
+                CampDebugFrame frames[4];
+                uint32_t count, total;
+                if (length != sizeof expected_inner - 1 || memcmp(output, expected_inner, length) != 0 ||
+                    CampDebugSession_readFrames(session, stop.identifier, 0, frames, 4, &count, &total, allocator)
+                        != CampOperationStatus_OK || count != 1)
+                    return 48;
+            }
+            ++observed;
+        }
+    }
+    CampDebugSession_destroy(session);
+    return observed == 2 ? 0 : 49;
+}
+
 static int check_structured_expressions(CampProject *project, const char *source, CampAllocator **allocator)
 {
     const char edit[] =
@@ -171,12 +236,15 @@ int main(int argc, char **argv)
     int structured = check_structured_expressions(project, source, &session_memory.methods);
     if (structured != 0)
         return structured;
+    int stepping = check_filtered_instruction_step(project, source, &session_memory.methods);
+    if (stepping != 0)
+        return stepping;
     const char edit[] = "public int add() {\n    int value = 35;\n    return value + 2;\n}\n"
                         "export int main() {\n    return add();\n}\n";
     CampDocumentId document;
     char logical[128];
     uintptr_t logical_length;
-    if (CampProject_setText(project, source, strlen(source), edit, strlen(edit), 2, &document)
+    if (CampProject_setText(project, source, strlen(source), edit, strlen(edit), 3, &document)
             != CampOperationStatus_OK || document == 0 ||
         CampProject_pathOf(project, document, logical, sizeof logical, &logical_length) != CampOperationStatus_OK) {
         fprintf(stderr, "missing project document %s\n", source);
