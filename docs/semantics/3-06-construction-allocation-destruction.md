@@ -214,7 +214,7 @@ Write `int n = 4;`. Integer carriers and integer-represented parameters also use
 
 ## 6.9 Heap allocation with `new`
 
-`new` selects an allocator, obtains escaped storage and initializes the concrete type directly in that storage. `new` and pointer deletion use the current allocator. That is the one selected by the innermost `within`, or the function's own `within` parameter. If there is none, or it is null, they call `malloc` and `free`. Ordinary name lookup must find these functions where the operation is written, even if an allocator is selected, because it can be null at run time. Otherwise the operation is an error. Local values and `stackalloc` need neither function. The selected `malloc` or `alloc` operation must promise an escaped result. For a class, establish the initial field state and dispatch tables, execute construction and apply any trailing initializer before converting the pointer to a base or interface type.
+`new` selects an allocator, obtains escaped storage and initializes the concrete type directly in that storage. The selected `malloc` or `alloc` operation must promise an escaped result. For a class, establish the initial field state and dispatch tables, execute construction and apply any trailing initializer before converting the pointer to a base or interface type.
 
 An extern class needs an exposed native constructor or creation method. A shadow class needs `new` or the corresponding creation operation. A [new array][array-initialization] supplies a pointer and count. The returned view alone does not grant ownership to every slice or copy.
 

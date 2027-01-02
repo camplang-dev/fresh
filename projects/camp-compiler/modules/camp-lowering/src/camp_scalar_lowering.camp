@@ -24,8 +24,6 @@ internal struct ScalarLoweringState
 	SemanticConstantSet* constants;
 	AbiExpansion* expansion;
 	SyntaxConfigurationValue[] buildValues;
-	bool nativeConfiguration;
-	SyntaxConfigurationValue[] nativeValues;
 	SymbolIndexInput[] inputs;
 	SymbolIndex* symbols;
 	LoweringFailureSet* failures;
@@ -54,12 +52,13 @@ internal struct ScalarLoweringState
 	Table<ScalarInterfaceTable> interfaceTables;
 	Table<ScalarInterfaceAdapter> interfaceAdapters;
 	Table<ScalarStaticCallable> staticCallables;
-	// Selected per lexical body, plus the functions emitted by bodies and wrappers.
+	// The accessible global `malloc` and `free` that heap allocation and release call (camp_scalar_heap.camp), found
+	// on first use, and how often lowering has emitted a call of each.
 	bool heapResolved;
-	SemanticSignatureId heapScope;
 	SemanticSignatureId heapAllocate;
 	SemanticSignatureId heapRelease;
-	Table<SemanticSignatureId> heapDependencies;
+	uint heapAllocateUses;
+	uint heapReleaseUses;
 	// The build is a library: its first root body also gives every exportable static field its storage.
 	bool libraryRoots;
 	ModuleId libraryRootModule;
@@ -236,10 +235,6 @@ public struct SemanticScalarLoweringOptions
 	/// The entry of a debug build, or none. Such a build also lowers the getters of the types in use, which a debugger
 	/// calls to read a property.
 	SemanticSignatureId keepGettersFor;
-	/// Whether buildValues are the settled native configuration.
-	bool nativeConfiguration;
-	/// Settled native facts and flags, used only to check native availability.
-	SyntaxConfigurationValue[] nativeValues;
 }
 
 /// Lowers exactly [root] and its reachable direct-call dependencies into one
@@ -274,8 +269,6 @@ public SemanticLoweringResult lowerSemanticScalarBody(
 		.constants = options.constants,
 		.expansion = options.expansion,
 		.buildValues = options.buildValues,
-		.nativeConfiguration = options.nativeConfiguration,
-		.nativeValues = options.nativeValues,
 		.inputs = inputs,
 		.symbols = symbols,
 		.failures = options.failures,
@@ -284,7 +277,6 @@ public SemanticLoweringResult lowerSemanticScalarBody(
 		.demandLimit = effectiveDemandLimit,
 	};
 	scalarBeginDemandTables(&state);
-	scalarCheckInterfaceHeapFunctions(&state);
 	// Worker count is intentionally absent from the fragment.  Body requests are
 	// normalized by signature identity before this single transaction is committed.
 	lowerScalarDemand(&state, root, LoweringDemandKind.REQUESTED, (SemanticSignatureId)0);
@@ -434,8 +426,6 @@ public SemanticLoweringResult lowerSemanticScalarModule(
 		.constants = options.constants,
 		.expansion = options.expansion,
 		.buildValues = options.buildValues,
-		.nativeConfiguration = options.nativeConfiguration,
-		.nativeValues = options.nativeValues,
 		.inputs = inputs,
 		.symbols = symbols,
 		.failures = options.failures,
@@ -446,7 +436,6 @@ public SemanticLoweringResult lowerSemanticScalarModule(
 		.libraryRootModule = options.libraryRootModule,
 	};
 	scalarBeginDemandTables(&state);
-	scalarCheckInterfaceHeapFunctions(&state);
 	uint requestedCount = 0;
 	for (uint signatureIndex = 0;
 		signatureIndex < signatures.getSignatureCount() && !state.failed;
@@ -523,8 +512,7 @@ public SemanticLoweringResult lowerSemanticScalarModule(
 	}
 	if (!options.keepGettersFor.isNone())
 		scalarDemandPropertyGetters(&state, options.keepGettersFor);
-	if (requestedCount == 0 && !state.failed && !scalarHasRecordedFailures(&state)
-		&& !(libraryRoots && options.imageRequired))
+	if (requestedCount == 0 && !(libraryRoots && options.imageRequired))
 	{
 		scalarReleaseDemandTables(&state);
 		// A library with no function builds: its module holds types and constants and no code.
@@ -759,16 +747,13 @@ bool scalarFailureIsBodyLocal(LoweringDiagnosticCode code) =>
 	|| code == LoweringDiagnosticCode.MISSING_STRING_LENGTH
 	|| code == LoweringDiagnosticCode.ALLOCATION_REQUIRES_MALLOC
 	|| code == LoweringDiagnosticCode.CREATE_REQUIRES_MALLOC
-	|| code == LoweringDiagnosticCode.DESTROY_REQUIRES_FREE
-	|| code == LoweringDiagnosticCode.INTERFACE_CREATE_REQUIRES_MALLOC
-	|| code == LoweringDiagnosticCode.INTERFACE_DESTROY_REQUIRES_FREE
 	|| code == LoweringDiagnosticCode.STRUCT_CREATE_REQUIRES_MALLOC
 	|| code == LoweringDiagnosticCode.DEALLOCATION_REQUIRES_FREE
 	|| code == LoweringDiagnosticCode.IMPORTED_DELETE_ALLOCATOR_UNAVAILABLE;
 
 /// Moves a body-local failure into the failure set and clears it, so lowering
 /// continues with the next demanded body.
-internal void scalarRecoverBodyFailure(ScalarLoweringState* state)
+void scalarRecoverBodyFailure(ScalarLoweringState* state)
 {
 	if (state == null || !state.failed || state.failures == null
 		|| !scalarFailureIsBodyLocal(state.diagnostic))
@@ -829,16 +814,17 @@ bool lowerScalarDemandBodyCollect(ScalarLoweringState* state, SemanticSignatureI
 			scalarFail(state, CAPACITY_EXCEEDED, body);
 			return false;
 		}
-		uint wrapperHeapFirst = state.heapDependencies.count;
+		uint wrapperAllocates = state.heapAllocateUses;
+		uint wrapperReleases = state.heapReleaseUses;
 		if (scalarLowerExpandedWrapper(state, body, kind, requestedBy))
 		{
-			uint wrapperHeapEnd = state.heapDependencies.count;
-			for (uint index = wrapperHeapFirst; !state.failed && index < wrapperHeapEnd; index++)
-			{
-				SemanticSignatureId dependency = *state.heapDependencies.at(index);
-				if (!scalarSignatureIsNative(state, dependency))
-					lowerScalarDemand(state, dependency, LoweringDemandKind.DECLARED_DEPENDENCY, body);
-			}
+			// A generated wrapper that calls `malloc` or `free` needs their bodies when they have any.
+			if (!state.failed && state.heapAllocateUses != wrapperAllocates
+				&& !state.heapAllocate.isNone() && !scalarSignatureIsNative(state, state.heapAllocate))
+				lowerScalarDemand(state, state.heapAllocate, LoweringDemandKind.DECLARED_DEPENDENCY, body);
+			if (!state.failed && state.heapReleaseUses != wrapperReleases
+				&& !state.heapRelease.isNone() && !scalarSignatureIsNative(state, state.heapRelease))
+				lowerScalarDemand(state, state.heapRelease, LoweringDemandKind.DECLARED_DEPENDENCY, body);
 			// The functions the carriers of a created object name are demanded with the wrapper.
 			while (!state.failed && state.objectDependenciesTaken < state.objectDependencies.ids.count)
 				lowerScalarDemand(state, (SemanticSignatureId)(*state.objectDependencies.ids.at(
@@ -1024,7 +1010,8 @@ bool lowerScalarDemandBodyCollect(ScalarLoweringState* state, SemanticSignatureI
 				.factoryBody = factoryBody, .factoryInterrupted = factoryInterrupted,
 				.finallyTries = finallyTries, .finallySelectors = finallySelectors,
 				.finallyDispatch = finallyDispatch, .crossedScratch = crossedScratch, .finallyNextCodes = finallyNextCodes };
-		uint bodyHeapFirst = state.heapDependencies.count;
+		uint bodyAllocates = state.heapAllocateUses;
+		uint bodyReleases = state.heapReleaseUses;
 		if (state.libraryRoots && !state.linkableGlobalsDone && kind == LoweringDemandKind.REQUESTED)
 		{
 			state.linkableGlobalsDone = true;
@@ -1041,7 +1028,7 @@ bool lowerScalarDemandBodyCollect(ScalarLoweringState* state, SemanticSignatureI
 		}
 		if (state.failed || dispatchStub)
 			return false;
-		if (!scalarAddHeapDependencies(state, bodyHeapFirst, dependencies))
+		if (!scalarAddHeapDependencies(state, bodyAllocates, bodyReleases, dependencies))
 			return false;
 		while (state.objectDependenciesTaken < state.objectDependencies.ids.count)
 			if (!scalarAddDependency(state, dependencies, (SemanticSignatureId)(*state
@@ -1216,7 +1203,6 @@ void scalarReleaseDemandTables(ScalarLoweringState* state)
 		state.interfaceTables.release();
 		state.interfaceAdapters.release();
 		state.staticCallables.release();
-		state.heapDependencies.release();
 	}
 }
 

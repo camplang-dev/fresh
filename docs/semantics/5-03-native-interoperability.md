@@ -828,8 +828,6 @@ For an ordinary class, initialization and teardown work on existing storage. Com
 | `op_delete` | Run destruction and cleanup without freeing the storage |
 | `destroy` | Run the required destruction and release owned storage once |
 
-`create` allocates as `new` does, and `destroy` releases as `delete` does. So a class needs `malloc` in scope at its declaration if other modules can create it, and `free` if they can delete it. A type that implements an interface constructor needs `malloc`, and one that implements an interface destructor needs `free`. Other classes need neither.
-
 Append an underscore and the operation name to the effective class symbol. For example, the default creation entry for `Box` is `Box_create`. The storage-only helpers are file-private for a file-private class and module-internal otherwise. The latter visibility allows a derived class in another file of the same module to initialize its base. These helpers and destructor bodies remain inside the module.
 
 The same suffixes identify the corresponding operations on a struct. For example, constructing a `Box` in existing storage can call `Box_op_initnew`. The owning operation `Box_create` returns a pointer to allocated storage. Teardown alone and teardown with release likewise use distinct entries. With a visible `Box(int x)` constructor and `~Box()` destructor, `auto b = Box.create(7);` obtains an owned pointer. A call to `b.destroy()` destroys the object and releases the allocation.
