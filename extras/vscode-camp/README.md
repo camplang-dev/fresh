@@ -73,7 +73,7 @@ From the Camp repository:
 cd extras/vscode-camp
 npm install
 npm run package
-code --install-extension vscode-camp-0.17.0.vsix --force
+code --install-extension vscode-camp-0.17.1.vsix --force
 ```
 
 A language server that answers definitions with `camp-metadata:` URIs (a referenced module that has no source, such as
