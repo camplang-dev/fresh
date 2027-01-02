@@ -30,9 +30,9 @@ namespace Leaf;
 requires (!OS_WINDOWS)
 @import("natlib") @symbol("read") extern nint readInput(int fd, void* data, nuint size);
 requires (OS_WINDOWS)
-@import("natlib") @symbol("GetStdHandle") extern void* getInput(uint kind);
+@import("natlib") @symbol("GetStdHandle") extern _stdcall void* getInput(uint kind);
 requires (OS_WINDOWS)
-@import("natlib") @symbol("ReadFile") extern int readInputWindows(void* file, void* data, uint size, out uint count, void* overlapped);
+@import("natlib") @symbol("ReadFile") extern _stdcall int readInputWindows(void* file, void* data, uint size, out uint count, void* overlapped);
 export int readOne()
 {
     fixed char[1] data = default;
